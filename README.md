@@ -53,6 +53,9 @@ global sidebar as **焦点台 / Focus Board**.
 - **Big directions (大方向).** Archive a one-line goal — "keep upgrading the UI" is enough — plus a
   schedule (daily / weekly / every N minutes). When the time comes the board sends a composed prompt
   into the session: investigate first (project docs & code, DSH memory, web), then dispatch the plan.
+  **Collisions are handled**: one run at a time, at least 10 minutes apart (five directions set to
+  00:00 fire at 0:00 / 0:10 / 0:20 …), queued by their scheduled time; machine items are served
+  least-recently-run first.
 - **Machine lane (机机).** Work dispatched by a direction lands in its own tab (`lane:'auto'`), never
   in your to-do list, counts or morning advice. The machine drives it round by round (each round is a
   separate job, so several directions interleave). Caps: 6 rounds per item, 12 per day, and a stop

@@ -5178,7 +5178,11 @@ async function rejudgeRoute(req, res) {
 
 const DIRECTION_TYPES = new Set(['daily', 'weekly', 'interval']);
 const DIRECTION_MAX = 20;
-const DIRECTION_PER_TICK = 2;
+// 多条大方向撞在同一个点（比如都设 0 点）时不许打架：
+// 一次只放一条、队列里只留一条、两条之间至少隔 DIRECTION_GAP_MIN 分钟。
+const DIRECTION_PER_TICK = 1;
+const DIRECTION_GAP_MIN = 10;
+const DIRECTION_MAX_PENDING = 1;
 // 机机车道（lane=auto）：大方向派出来的活由机器自己往下推。
 // 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 12 轮、
 // 连续两轮没带来新回答就判空转停下，把条目交回人看（但不进人的待办）。
@@ -5367,16 +5371,20 @@ function publicDirections(board, now = Date.now()) {
 function directionDue(board, cfg, now = Date.now()) {
   const dirs = normalizeDirections(board && board.directions);
   const jobs = [];
-  const pending = new Set(
-    (cfg && Array.isArray(cfg.jobs) ? cfg.jobs : [])
-      .filter((job) => job && job.kind === 'direction')
-      .map((job) => job.directionId),
-  );
-  for (const dir of dirs) {
+  const pending = (cfg && Array.isArray(cfg.jobs) ? cfg.jobs : []).filter((job) => job && job.kind === 'direction');
+  const pendingIds = new Set(pending.map((job) => job.directionId));
+  // 一轮只发一条：上一条还没被面板执行掉，就别再往里塞，否则几条大方向会在同一分钟里互相踩。
+  if (pending.length >= DIRECTION_MAX_PENDING) return { directions: dirs, jobs };
+  // 两条大方向之间留间隔：0 点撞车的五条 → 0:00 / 0:10 / 0:20 …，各自跑各自的。
+  const lastAt = Number((board && board.sched && board.sched.lastDirectionAt) || 0);
+  if (lastAt && now - lastAt < DIRECTION_GAP_MIN * 60 * 1000) return { directions: dirs, jobs };
+  // 排队顺序：先按「原定几点」（早的优先），同一时刻的按创建顺序 —— 每天轮到的次序都是可预期的。
+  const clockOf = (dir) => (dir.schedule.type === 'interval' ? 24 * 60 : clockMinutes(dir.schedule.time));
+  const due = dirs
+    .filter((dir) => dir.enabled && dir.prompt && !pendingIds.has(dir.id) && directionIsDue(dir, now))
+    .sort((a, b) => clockOf(a) - clockOf(b) || Number(a.createdAt || 0) - Number(b.createdAt || 0));
+  for (const dir of due) {
     if (jobs.length >= DIRECTION_PER_TICK) break;
-    if (!dir.enabled || !dir.prompt) continue;
-    if (pending.has(dir.id)) continue;
-    if (!directionIsDue(dir, now)) continue;
     const jobId = `j-${Number((cfg && cfg.seq) || 0) + jobs.length + 1}`;
     jobs.push({
       id: jobId,
@@ -5602,6 +5610,7 @@ function schedTick(now = Date.now()) {
   // ── 大方向：到点就是到点，不受 tickSec 拖累（0 点不能拖到 1 点才发）。
   const dir = directionDue(board, cfg, now);
   board.directions = dir.directions;
+  const lastDirectionAt = dir.jobs.length ? now : Number((board.sched && board.sched.lastDirectionAt) || 0);
   if (dir.jobs.length) {
     cfg.seq = Number(cfg.seq || 0) + dir.jobs.length;
     cfg.jobs = [...cfg.jobs, ...dir.jobs];
@@ -5628,7 +5637,14 @@ function schedTick(now = Date.now()) {
   // 机机不看人机节奏（夜里 minGap 是 60 分钟，那会把机器活拖成一天两轮）。
   const autoGap = AUTO_GAP_MIN * 60 * 1000;
   let autoQueued = 0;
-  for (const item of open) {
+  // 机机车道：多条大方向派出来的活轮着来 —— 上一次推进得最早的先排，别让一条霸占预算。
+  const machineQueue = open
+    .filter((item) => item.lane === 'auto')
+    .sort(
+      (a, b) =>
+        Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0),
+    );
+  for (const item of machineQueue) {
     if (item.lane !== 'auto') continue;
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
@@ -5699,6 +5715,7 @@ function schedTick(now = Date.now()) {
       scanAt: needScan ? now : scanAt,
       autoDay,
       autoAt: autoReport ? now : autoAt,
+      lastDirectionAt,
       ...extra,
     };
     saveBoard(board);

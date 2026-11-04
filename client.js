@@ -5495,6 +5495,11 @@ window.__ModuleLoader__.load({
             { style: { marginTop: 6 } },
             '执行需要焦点台面板开着（任务由页面消费）；浏览器关着时它会一直排队，不会静默丢掉。',
           ),
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '几条撞在同一时间也没关系：一次只放一条，两条之间至少隔 10 分钟（都设 0 点就是 0:00 / 0:10 / 0:20…），排队顺序按原定时间。',
+          ),
         ),
         mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
         list.length
