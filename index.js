@@ -82,7 +82,8 @@ const RULES = `## 焦点台（Focus Board）
 22. **判定「接口/能力做不到」之前先查文档再换两种形状**：至少 （a）查官方 API 文档拿到准确端点与必填参数，（b）换 2 组端点/参数重试，（c）把错误码原文（404/405/400 的 message）贴出来。2026-11-04 的分支保护就是这样：我先用错端点拿到 405、缺 mode 拿 400，就下结论「API 不支持、只能人手工」，实际是 PUT /branches/{branch}/setting + mode=standard + 角色关键字 developer。一次失败不等于做不到。
 23. **客户端组件的 hook 必须全部写在第一个 return 之前**：React 里「条件分支之后再出现 useState/useEffect/useRef」会让该组件整体渲染失败，slot 会静默弃用它 —— 表现为整块面板或条带凭空消失。这个坑到 2026-11-04 已发生三次（sessionOf 少定义、条带折叠、条带量宽度）。改完 client 后先跑语法检查，再确认新加钩子的行号 **小于** 组件里第一个 return 的行号。
 24. **授权判定必须同时按 category 与 scope**：只看 category 会把「全局那条」盖过「项目那条」；只看 scope 会让 g-1(git-push, scope 写死了几个项目) 把那些项目的部署查询判成 allow。正确做法：给了 category 就只比同 category 且（该条无 scope 或 scope 命中）的记录，scope 单独命中只在没给 category 时成立。2026-11-04 按项目授权时踩到，实测修好后 supercompute 部署 ASK、superportal 部署 ALLOW。
-25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。`;
+25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
+26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -552,6 +553,39 @@ function linkGraph(open) {
   return { edges, inbound };
 }
 
+/**
+ * 机机条目（lane:'auto'）不许向人要东西：不建选择题 / 澄清题、不挂「等授权」、
+ * 不进「待定」（那是人的搁置区）。收敛成机器自己的三种结局：继续 / 停下 / 放弃。
+ * 返回是否改动过（调用方负责落盘）。
+ */
+function enforceMachineLane(item) {
+  if (!item || item.lane !== 'auto') return false;
+  let changed = false;
+  const kind = item.kind || 'task';
+  if (kind === 'choice' || kind === 'clarify') {
+    item.kind = 'task';
+    item.options = [];
+    item.issues = [];
+    changed = true;
+  }
+  const owner = (item.stall && item.stall.owner) || 'machine';
+  if (owner === 'human' || owner === 'authorization') {
+    const why = textOf(item.stall && item.stall.note);
+    item.stall = {
+      owner: 'machine',
+      note: `${why ? `原卡点：${why}；` : ''}机器车道不向人要授权，自己重试或放弃`,
+    };
+    changed = true;
+  }
+  if (item.status === 'pending') {
+    item.status = 'blocked';
+    item.next = textOf(item.next) || '机器自己停下（机机不往「待定」里放东西）';
+    changed = true;
+  }
+  if (changed) item.updatedAt = Date.now();
+  return changed;
+}
+
 function openAction(board, args, sessionId, now) {
   const title = textOf(args.title);
   if (!title) return { ok: false, text: 'open 需要 title（一句话任务名）。' };
@@ -596,6 +630,8 @@ function openAction(board, args, sessionId, now) {
   // 车道路径：auto = 机器自留地（大方向派出来的活），单独一页、由调度器自己推进，不占人的待办。
   if (textOf(args.lane) === 'auto') item.lane = 'auto';
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
+  // 机机条目一建出来就按机器车道的规矩收敛（否则一个 choice 就能把整条路堵死）。
+  enforceMachineLane(item);
   board.items.push(item);
   saveBoard(board);
   if (textOf(args.grant)) {
@@ -663,6 +699,8 @@ function updateAction(board, args, now) {
   if (args.source !== undefined) item.source = textOf(args.source).slice(0, 20);
   markStep(item, args.step);
   touch(item);
+  // 机机条目：任何一次 update 之后都按机器车道的规矩收敛（不建选择题 / 不挂等授权 / 不进待定）。
+  enforceMachineLane(item);
   saveBoard(board);
   // 声明了授权项却不在台账里 → 先补一条，卡片里才有东西可改。
   if (args.grant !== undefined) {
@@ -4524,7 +4562,7 @@ function composeDirectionPrompt(dir, now) {
     '本轮按这个顺序做，别跳步：',
     '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
     '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
-    `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板** —— 所以不要建 kind:'choice'；碰到必须人授权的事（push / 部署 / 生产库写 / 花钱）就写进 next 并在这轮答复里说明，然后继续做别的，别停下来等人。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
+    `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板，也不许向人要东西** —— 不要建 kind:'choice' / 'clarify'，不要在条目里写「等你授权」。碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就绕开：换一条不需要授权的实现路径；绕不过就把这条标成停下并写清「绕不过什么」，然后去做别的。别来问我。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
     '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
     '5. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
     '6. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
@@ -4803,6 +4841,13 @@ function schedTick(now = Date.now()) {
     board.sched && board.sched.autoDay && board.sched.autoDay.day === dayKey
       ? { day: dayKey, count: Number(board.sched.autoDay.count || 0) }
       : { day: dayKey, count: 0 };
+  // 机器车道规矩：不向人要授权、不建选择题、不进待定。
+  // 注意要扫全部条目（不是只扫未收尾的）—— 被误放进「待定」的机机条目本来就不在 open 里。
+  for (const item of board.items) {
+    if (item.lane === 'auto' && enforceMachineLane(item)) {
+      logAction(board, 'scheduler', 'auto-normalized', { itemId: item.id });
+    }
+  }
   // 机机不看人机节奏（夜里 minGap 是 60 分钟，那会把机器活拖成一天两轮）。
   const autoGap = AUTO_GAP_MIN * 60 * 1000;
   let autoQueued = 0;

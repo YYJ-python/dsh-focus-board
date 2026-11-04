@@ -56,7 +56,9 @@ global sidebar as **焦点台 / Focus Board**.
 - **Machine lane (机机).** Work dispatched by a direction lands in its own tab (`lane:'auto'`), never
   in your to-do list, counts or morning advice. The machine drives it round by round (each round is a
   separate job, so several directions interleave). Caps: 6 rounds per item, 12 per day, and a stop
-  after two rounds with no new progress — the card says why it stopped (authorization, policy, idle).
+  after two rounds with no new progress. **It never asks you for authorization and never hands a
+  decision back to you** — the only endings are continue / wait for a condition / abandon; actions
+  that need authorization are either routed around or parked with "what blocked it" written down.
   The human appears twice: writing the direction, and pressing "stop" if needed.
 - **Sub-boards:** items / machine / directions / pending ideas / deploy / human-only work / Gitee /
   scheduler / grants / credentials / habits / outline.
