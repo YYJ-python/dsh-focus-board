@@ -1271,8 +1271,43 @@ async function hostDispatch() {
   try {
     const board = loadBoard();
     const cfg = schedCfg(board);
-    const job = cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host');
+    // 先跑大方向那一轮（它负责派活），再跑机机（它负责把派出来的活推下去）。
+    const job =
+      cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host') ||
+      cfg.jobs.find((entry) => entry.kind === 'auto' && entry.executor === 'host');
     if (!job) return { ok: true, ran: false };
+    if (job.kind === 'auto') {
+      const item = board.items.find((entry) => entry.id === job.itemId);
+      if (!item) {
+        schedReport(job.id, 'dropped', '账本里没有这条了');
+        return { ok: true, ran: false };
+      }
+      const sessionId = textOf(item.sessionId);
+      if (!sessionId) {
+        schedReport(job.id, 'skipped', '没有会话归属');
+        return { ok: true, ran: false };
+      }
+      const text = resumePromptOf(item);
+      try {
+        const signal = new AbortController().signal;
+        const result = await controller.prompt(
+          {
+            requestId: `fb-${job.id}-${Date.now()}`,
+            sessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text }],
+          },
+          signal,
+        );
+        if (!result || result.accepted !== true) throw new Error('会话没有接收');
+        schedReport(job.id, 'done', `host-auto:${sessionId}`);
+        logAction(loadBoard(), 'scheduler', 'host-auto', { itemId: item.id, sessionId });
+        return { ok: true, ran: true, itemId: item.id, sessionId };
+      } catch (error) {
+        schedReport(job.id, 'failed', `宿主推不动：${String((error && error.message) || error)}`);
+        return { ok: false, reason: 'auto-prompt-failed' };
+      }
+    }
     const dirs = normalizeDirections(board.directions);
     const dir = dirs.find((entry) => entry.id === job.directionId);
     if (!dir) {
@@ -5787,6 +5822,8 @@ function schedTick(now = Date.now()) {
       generation,
       round: rounds + 1,
       title: item.title,
+      // 机机也走宿主：浏览器关着同样能推（宿主直接往它那条会话里发下一轮）。
+      executor: hostExecEnabled() ? 'host' : 'client',
     });
     autoQueued += 1;
     runs[item.id] = {
