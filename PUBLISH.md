@@ -1,6 +1,6 @@
 # 发布到 dsh 市场 —— 交接清单
 
-> 代码侧已经全部就绪（v0.62.0，本机实测过）。剩下的三步都要用到你的账号，我这边没有
+> 代码侧已经全部就绪（v0.62.1，本机实测过）。剩下的三步都要用到你的账号，我这边没有
 > npm / GitHub 的登录态，也不该替你对外发送。
 
 ## 渠道是怎么走的
@@ -23,7 +23,7 @@ dshmarket（你已装的插件市场） / 插件市场「发现」页 / plugin_m
 | 项 | 状态 |
 | --- | --- |
 | 包名 | `dsh-focus-board`（无作用域，npm 上目前没被占） |
-| 版本 | `0.62.0`（0.x = 早期版本，不吹稳定） |
+| 版本 | `0.62.1`（0.x = 早期版本，不吹稳定） |
 | `dsh.bundle` 清单 | ✅ `cordis.patch.yml` + client 注入 |
 | 去个人化 | 本机路径与主人名改走 `config.json` / 环境变量，代码里不再写死 |
 | 文档 | `README.md`（英）/ `README.zh.md`（中）/ `LICENSE`（MIT） |
@@ -58,7 +58,7 @@ npm publish --registry https://registry.npmjs.org
 - 首次发布一个 `dsh-*` 包名不需要审批，但 npm 会要求两步验证码/_TOKEN；`dsh-focus-board`
   这个名字目前是空的（我查过 npm 与镜像都 404）。
 
-发完自查：`npm view dsh-focus-board version` 应回 `0.62.0`。
+发完自查：`npm view dsh-focus-board version` 应回 `0.62.1`。
 
 ## 第三步：提 PR 加一行
 
@@ -80,8 +80,8 @@ PR 标题：`Add dsh-focus-board (cross-session task ledger)`。
 ## 可选：发布前先私下试装一次
 
 ```sh
-npm pack                        # 生成 dsh-focus-board-0.62.0.tgz
-dsh plugin --profile <另一个 profile> add ./dsh-focus-board-0.62.0.tgz
+npm pack                        # 生成 dsh-focus-board-0.62.1.tgz
+dsh plugin --profile <另一个 profile> add ./dsh-focus-board-0.62.1.tgz
 ```
 
 这样能在不公开的情况下确认「别人机器上装得上」。
