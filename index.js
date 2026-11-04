@@ -485,9 +485,17 @@ function updateAction(board, args, now) {
   const status = textOf(args.status);
   if (status) {
     if (!ALL_STATUSES.has(status) || status === 'done' || status === 'dropped') {
-      return { ok: false, text: `update 只接受 open / doing / blocked；收尾用 close，放弃用 drop。` };
+      return { ok: false, text: `update 只接受 open / doing / blocked / pending；收尾用 close，放弃用 drop。` };
     }
-    item.status = status;
+    if (status === 'pending') {
+      // 与面板的「待定」按钮一致：搁置但没放弃，记下时间和原因。
+      item.status = 'pending';
+      item.parkedAt = now;
+      item.parkReason = textOf(args.parkReason) || textOf(args.note) || '人工置为待定';
+    } else {
+      item.status = status;
+      if (item.parkedAt) item.parkedAt = 0;
+    }
   }
   const note = textOf(args.note);
   if (note) {

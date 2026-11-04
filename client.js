@@ -4289,6 +4289,18 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /** 一键待定：搁置但没放弃，不进已收尾、不参与自动调度（望月 2026-11-04 要求）。 */
+      const park = async (item) => {
+        const next = await postItem({ id: item.id, status: 'pending', reason: '人工在卡片上点「待定」' });
+        diag({ event: 'panel-park', id: item.id, ok: Boolean(next) });
+        if (next) {
+          setBoard(next);
+          say(`「${item.id}」已放进待定（没放弃，随时可恢复）`);
+        } else {
+          say(`置为待定失败：「${item.id}」未能写入账本`);
+        }
+      };
+
       /** 就地改授权：卡在授权的条目不用跳去「授权」页。 */
       const setGrantMode = async (grant, mode) => {
         const next = await postGrant({
@@ -5032,6 +5044,25 @@ window.__ModuleLoader__.load({
                 },
               },
               '✓ 收尾',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => park(item),
+                title: '不着急做、但还没放弃：放进「待定」子看板，随时能恢复',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-base)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  cursor: 'pointer',
+                },
+              },
+              '⏸ 待定',
             ),
           ),
               )
