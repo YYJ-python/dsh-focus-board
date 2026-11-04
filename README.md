@@ -60,8 +60,12 @@ global sidebar as **焦点台 / Focus Board**.
   decision back to you** — the only endings are continue / wait for a condition / abandon; actions
   that need authorization are either routed around or parked with "what blocked it" written down.
   The human appears twice: writing the direction, and pressing "stop" if needed.
-- **Sub-boards:** items / machine / directions / pending ideas / deploy / human-only work / Gitee /
-  scheduler / grants / credentials / habits / outline.
+- **Lessons → skills (经验).** Record a trap or a settled practice with `lesson add`: a one-line
+  title, what happens / how to tell / the right move / why, and mandatory evidence. Only titles are
+  injected each step (details come from `lesson list`), so the board stays cheap. `lesson promote`
+  writes a real `~/.dsh/skills/<name>/SKILL.md`, which later sessions can select as a skill.
+- **Sub-boards:** items / machine / directions / lessons / pending ideas / deploy / human-only work /
+  Gitee / scheduler / grants / credentials / habits / outline.
 
 ## Tools
 

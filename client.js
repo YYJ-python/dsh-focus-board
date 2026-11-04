@@ -409,6 +409,16 @@ window.__ModuleLoader__.load({
       cursor: 'pointer',
     };
 
+    const INPUT_STYLE = {
+      padding: '6px 8px',
+      borderRadius: 6,
+      border: '1px solid var(--dsw-alias-border-l2)',
+      background: 'var(--dsw-alias-bg-base)',
+      color: 'var(--dsw-alias-label-primary)',
+      fontFamily: 'inherit',
+      fontSize: 13,
+    };
+
     /**
      * 提示词先露出、可改，点一下就送达。
      * 审核发生在点击之前（话摆在按钮旁边），点击本身就是发送，不再有「复制→粘贴→回车」。
@@ -4339,6 +4349,324 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 经验：踩过的坑 / 定下来的做法。攒够了可以升级成真正的 skill
+     * （Host 写 ~/.dsh/skills/<name>/SKILL.md，下个会话的技能目录里就出现）。
+     */
+    function LessonsPanel(props) {
+      const board = props.board;
+      const rows = board && Array.isArray(board.lessons) ? board.lessons : [];
+      const say = props.say || (() => {});
+      const refresh = props.refresh || (() => {});
+      const [mode, setMode] = React.useState('');
+      const [title, setTitle] = React.useState('');
+      const [body, setBody] = React.useState('');
+      const [tags, setTags] = React.useState('');
+      const [evidence, setEvidence] = React.useState('');
+      const [query, setQuery] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+      const [showRetired, setShowRetired] = React.useState(false);
+
+      const startNew = () => {
+        setMode('new');
+        setTitle('');
+        setBody('');
+        setTags('');
+        setEvidence('');
+      };
+      const startEdit = (lesson) => {
+        setMode(lesson.id);
+        setTitle(lesson.title || '');
+        setBody(lesson.body || '');
+        setTags((lesson.tags || []).join(' '));
+        setEvidence(lesson.evidence || '');
+      };
+      const send = async (payload, note) => {
+        setBusy(true);
+        let data = null;
+        try {
+          const response = await fetch(`${API}lesson`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (response.ok) data = await response.json();
+        } catch {
+          data = null;
+        }
+        setBusy(false);
+        if (!data || data.ok === false) {
+          say((data && data.text) || '没成功（Host 没重载？）');
+          return null;
+        }
+        say(note || data.text || '已更新');
+        refresh();
+        return data;
+      };
+      const save = async () => {
+        if (!title.trim()) return say('先给这条经验一个标题');
+        const payload = {
+          action: mode === 'new' ? 'add' : 'update',
+          id: mode === 'new' ? undefined : mode,
+          title: title.trim(),
+          body: body.trim(),
+          tags: tags.split(/[\s,，]+/).map((tag) => tag.trim()).filter(Boolean),
+          evidence: evidence.trim(),
+        };
+        const data = await send(payload, '经验已保存');
+        if (data) setMode('');
+      };
+
+      const keyword = query.trim().toLowerCase();
+      const visible = rows
+        .filter((lesson) => showRetired || lesson.status === 'active')
+        .filter(
+          (lesson) =>
+            !keyword ||
+            `${lesson.title}\n${lesson.body}\n${(lesson.tags || []).join(' ')}`.toLowerCase().includes(keyword),
+        )
+        .slice()
+        .reverse();
+
+      const form = h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 12,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            borderRadius: 10,
+            background: 'var(--dsw-alias-bg-layer-2)',
+          },
+        },
+        h('div', { style: { fontSize: 13, fontWeight: 600 } }, mode === 'new' ? '沉淀一条经验' : `改经验 ${mode}`),
+        h('input', {
+          value: title,
+          onChange: (event) => setTitle(event.target.value),
+          placeholder: '标题：一句话说清（会被注入到每一步，能一眼看懂）',
+          style: INPUT_STYLE,
+        }),
+        h('textarea', {
+          value: body,
+          onChange: (event) => setBody(event.target.value),
+          rows: 5,
+          placeholder: '正文：什么时候会遇到 / 怎么判断 / 正确做法 / 为什么',
+          style: { ...INPUT_STYLE, resize: 'vertical' },
+        }),
+        h('input', {
+          value: tags,
+          onChange: (event) => setTags(event.target.value),
+          placeholder: '标签（空格分隔）：dsh-plugin git postgres',
+          style: INPUT_STYLE,
+        }),
+        h('input', {
+          value: evidence,
+          onChange: (event) => setEvidence(event.target.value),
+          placeholder: '证据：文件:行 / commit / 命令输出 —— 没证据的经验容易变成迷信',
+          style: INPUT_STYLE,
+        }),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8 } },
+          h('button', { type: 'button', onClick: save, disabled: busy, style: { ...BUTTON_STYLE, fontWeight: 600 } }, busy ? '保存中…' : '保存'),
+          h('button', { type: 'button', onClick: () => setMode(''), style: BUTTON_STYLE }, '取消'),
+        ),
+      );
+
+      const cards = visible.map((lesson) => {
+        const promoted = lesson.promoted && lesson.promoted.path;
+        return h(
+          'div',
+          {
+            key: lesson.id,
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              padding: 12,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              borderRadius: 10,
+              background: 'var(--dsw-alias-bg-layer-1)',
+              opacity: lesson.status === 'active' ? 1 : 0.65,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, lesson.id),
+            h('span', { style: { fontSize: 13, fontWeight: 600 } }, lesson.title),
+            ...(lesson.tags || []).map((tag) =>
+              h(
+                'span',
+                {
+                  key: tag,
+                  style: {
+                    fontSize: 11,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    color: 'var(--dsw-alias-label-secondary)',
+                  },
+                },
+                tag,
+              ),
+            ),
+            lesson.status !== 'active'
+              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, '已退役')
+              : null,
+            promoted
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)' }, title: promoted },
+                  `→ skill ${lesson.promoted.name}`,
+                )
+              : null,
+          ),
+          lesson.body
+            ? h(
+                'div',
+                {
+                  style: {
+                    fontSize: 12,
+                    lineHeight: 1.6,
+                    whiteSpace: 'pre-wrap',
+                    maxHeight: 150,
+                    overflowY: 'auto',
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'var(--dsw-alias-bg-base)',
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                  },
+                },
+                lesson.body,
+              )
+            : null,
+          lesson.evidence
+            ? h(
+                'div',
+                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                `证据：${lesson.evidence}`,
+              )
+            : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h('button', { type: 'button', onClick: () => startEdit(lesson), style: BUTTON_STYLE }, '编辑'),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                onClick: () =>
+                  send(
+                    lesson.status === 'active'
+                      ? { action: 'retire', id: lesson.id }
+                      : { action: 'update', id: lesson.id, status: 'active' },
+                    lesson.status === 'active' ? '已退役（还查得到）' : '已恢复',
+                  ),
+                style: BUTTON_STYLE,
+              },
+              lesson.status === 'active' ? '退役' : '恢复',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy || lesson.status !== 'active',
+                onClick: async () => {
+                  setBusy(true);
+                  let data = null;
+                  try {
+                    const response = await fetch(`${API}lesson`, {
+                      method: 'POST',
+                      headers: { 'content-type': 'application/json' },
+                      body: JSON.stringify({ action: 'promote', id: lesson.id }),
+                    });
+                    if (response.ok) data = await response.json();
+                  } catch {
+                    data = null;
+                  }
+                  setBusy(false);
+                  say((data && data.text) || '升级失败');
+                  refresh();
+                },
+                style: { ...BUTTON_STYLE, fontWeight: 600 },
+                title: '写成 ~/.dsh/skills/<name>/SKILL.md，下个会话就能被选中',
+              },
+              promoted ? '重新生成 skill' : '升级成 skill',
+            ),
+            promoted
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      if (navigator.clipboard) navigator.clipboard.writeText(promoted);
+                      say('路径已复制');
+                    },
+                    style: BUTTON_STYLE,
+                  },
+                  '复制路径',
+                )
+              : null,
+          ),
+        );
+      });
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h(
+          'div',
+          {
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          h(
+            'div',
+            { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
+            `经验库 · ${rows.filter((lesson) => lesson.status === 'active').length} 条在用`,
+          ),
+          '踩过的坑、定下来的做法沉淀在这里。每条只把标题注入到每一步（细节让 agent 用 lesson list 查），所以标题写清楚比正文长更重要。攒到三五条、确认可复用，点「升级成 skill」写成真正的 SKILL.md —— 以后每个会话都能选中它。',
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          mode === ''
+            ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, fontWeight: 600 } }, '＋ 沉淀一条经验')
+            : null,
+          h('input', {
+            value: query,
+            onChange: (event) => setQuery(event.target.value),
+            placeholder: '搜标题 / 正文 / 标签',
+            style: { ...INPUT_STYLE, flex: '1 1 200px' },
+          }),
+          h(
+            'button',
+            { type: 'button', onClick: () => setShowRetired((prev) => !prev), style: BUTTON_STYLE },
+            showRetired ? '只看在用' : '连退役一起看',
+          ),
+        ),
+        mode !== '' ? form : null,
+        cards.length
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
+          : h(
+              'div',
+              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+              query ? '没有匹配的经验。' : '还没有经验。等下一次踩坑，或者现在就把已经踩过的写一条。',
+            ),
+      );
+    }
+
+    /**
      * 大方向：人类留档一个目标（几个字就够）+ 一个运作时间。
      * 到点由宿主排一条 direction 任务，面板把它发进会话 —— agent 自己调查（代码/文档/网络）、
      * 列计划、用 focus 建焦点。它不改代码、不 push、不部署、不花钱。
@@ -5983,13 +6311,15 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'machine', 'directions', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...['items', 'machine', 'directions', 'lessons', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
             const active = view === key;
             const label =
               key === 'items'
                 ? `焦点 ${latest.length}`
                 : key === 'machine'
                   ? `机机 ${(board && Array.isArray(board.machine) ? board.machine.length : 0)}`
+                : key === 'lessons'
+                  ? `经验 ${(board && Array.isArray(board.lessons) ? board.lessons.filter((lesson) => lesson.status === 'active').length : 0)}`
                 : key === 'directions'
                   ? `大方向 ${(board && Array.isArray(board.directions) ? board.directions.length : 0)}`
                 : key === 'pending'
@@ -6031,7 +6361,7 @@ window.__ModuleLoader__.load({
             );
           }),
         ),
-        view === 'grants' || view === 'machine' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'machine' || view === 'lessons' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
           ? h(
               'div',
               {
@@ -6051,6 +6381,8 @@ window.__ModuleLoader__.load({
                 ? h(SchedPanel)
                 : view === 'machine'
                   ? h(MachinePanel, { board: board, say: say, refresh: refresh })
+                : view === 'lessons'
+                  ? h(LessonsPanel, { board: board, say: say, refresh: refresh })
                 : view === 'directions'
                   ? h(DirectionsPanel, { board: board, say: say, refresh: refresh, sessionId: props.sessionId })
                 : view === 'pending'

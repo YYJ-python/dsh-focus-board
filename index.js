@@ -83,7 +83,8 @@ const RULES = `## 焦点台（Focus Board）
 23. **客户端组件的 hook 必须全部写在第一个 return 之前**：React 里「条件分支之后再出现 useState/useEffect/useRef」会让该组件整体渲染失败，slot 会静默弃用它 —— 表现为整块面板或条带凭空消失。这个坑到 2026-11-04 已发生三次（sessionOf 少定义、条带折叠、条带量宽度）。改完 client 后先跑语法检查，再确认新加钩子的行号 **小于** 组件里第一个 return 的行号。
 24. **授权判定必须同时按 category 与 scope**：只看 category 会把「全局那条」盖过「项目那条」；只看 scope 会让 g-1(git-push, scope 写死了几个项目) 把那些项目的部署查询判成 allow。正确做法：给了 category 就只比同 category 且（该条无 scope 或 scope 命中）的记录，scope 单独命中只在没给 category 时成立。2026-11-04 按项目授权时踩到，实测修好后 supercompute 部署 ASK、superportal 部署 ALLOW。
 25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
-26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。`;
+26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
+27. **经验要沉淀，别靠记性**：踩过一次的坑、定下来的做法，用 lesson add 留一条 —— 标题一句话（会被注入到每一步，所以必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、必须带证据（文件:行 / commit / 命令输出），没证据的经验容易变成迷信。同一个坑第二次出现还没沉淀，就是失职。攒到三五条、确认可复用，用 lesson promote 升级成真正的 skill（写进 ~/.dsh/skills/），以后每个会话都能选中它。经验库在「经验」页。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -141,7 +142,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'items']);
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'items']);
     const extras = {};
     for (const [key, value] of Object.entries(data)) {
       if (!known.has(key)) extras[key] = value;
@@ -155,6 +156,9 @@ function loadBoard() {
       // 大方向：人类留档的目标 + 运作时间（到点由调度器排 direction 任务）。
       directions: normalizeDirections(data.directions),
       dirSeq: Number.isFinite(Number(data.dirSeq)) ? Number(data.dirSeq) : 0,
+      // 经验：踩过的坑 / 定下的做法；攒够了可以升级成真正的 skill。
+      lessons: normalizeLessons(data.lessons),
+      lessonSeq: Number.isFinite(Number(data.lessonSeq)) ? Number(data.lessonSeq) : 0,
       ...extras,
     };
   } catch {
@@ -584,6 +588,198 @@ function enforceMachineLane(item) {
   }
   if (changed) item.updatedAt = Date.now();
   return changed;
+}
+
+/* ------------------------------------------------------------------ */
+/* 经验（v0.65）：踩过的坑、定下的做法沉淀在这里；攒够了可以 promote 成 */
+/* 真正的 skill（写 ~/.dsh/skills/<name>/SKILL.md，下个会话就能被选中）。   */
+/* ------------------------------------------------------------------ */
+
+const LESSON_MAX = 300;
+const LESSON_DIGEST = 8;
+const LESSON_STATUS = new Set(['active', 'retired']);
+
+function lessonSkillsDir() {
+  return path.join(homeDir(), 'skills');
+}
+
+function normalizeLesson(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    id: textOf(src.id),
+    title: textOf(src.title).slice(0, 120),
+    body: textOf(src.body).slice(0, 4000),
+    tags: shortList(src.tags).slice(0, 8),
+    evidence: textOf(src.evidence).slice(0, 400),
+    status: LESSON_STATUS.has(textOf(src.status)) ? textOf(src.status) : 'active',
+    sourceItemId: textOf(src.sourceItemId),
+    sessionId: textOf(src.sessionId),
+    createdAt: Number(src.createdAt || 0),
+    updatedAt: Number(src.updatedAt || 0),
+    promoted: src.promoted && typeof src.promoted === 'object' ? src.promoted : null,
+    hits: Number(src.hits || 0),
+  };
+}
+
+function normalizeLessons(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((entry) => entry && typeof entry.id === 'string').slice(-LESSON_MAX).map(normalizeLesson);
+}
+
+/** 每步注入的一小段：只给 id + 标题，细节让它去 lesson list 查（省 token）。 */
+function lessonDigest(board) {
+  const rows = normalizeLessons(board && board.lessons).filter((lesson) => lesson.status === 'active');
+  if (!rows.length) return '';
+  const shown = rows.slice(-LESSON_DIGEST);
+  const lines = shown.map((lesson) => `- ${lesson.id} ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}`);
+  const more = rows.length > shown.length ? `\n- …另有 ${rows.length - shown.length} 条，用 lesson list 查` : '';
+  return `[经验] 已沉淀 ${rows.length} 条（同一个坑第二次出现就来这留一条；细节用 lesson list，够了用 lesson promote 变成真正的 skill）。\n${lines.join('\n')}${more}`;
+}
+
+function lessonLine(lesson) {
+  return `${lesson.id} [${lesson.status}] ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}${
+    lesson.promoted && lesson.promoted.path ? ` → skill ${lesson.promoted.name}` : ''
+  }`;
+}
+
+function lessonListText(board, args) {
+  const query = textOf(args && args.query).toLowerCase();
+  const tag = textOf(args && args.tag).toLowerCase();
+  const includeRetired = Boolean(args && args.all);
+  const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 12)));
+  let rows = normalizeLessons(board.lessons);
+  if (!includeRetired) rows = rows.filter((lesson) => lesson.status === 'active');
+  if (tag) rows = rows.filter((lesson) => lesson.tags.some((entry) => entry.toLowerCase() === tag));
+  if (query) {
+    rows = rows.filter((lesson) =>
+      `${lesson.title}\n${lesson.body}\n${lesson.tags.join(' ')}`.toLowerCase().includes(query),
+    );
+  }
+  const shown = rows.slice(-limit).reverse();
+  if (!shown.length) return '经验库里没有匹配的条目。';
+  const lines = shown.map((lesson) => `${lessonLine(lesson)}：${lesson.body.replace(/\s+/g, ' ').slice(0, 100)}`);
+  return `经验 ${rows.length} 条（显示 ${shown.length} 条，最近的在前）：\n${lines.join('\n')}`;
+}
+
+function slugify(name, fallback) {
+  const cleaned = textOf(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+/** 把一条经验写成真正的 skill：~/.dsh/skills/<name>/SKILL.md。 */
+function promoteLesson(lesson, wanted) {
+  const name = slugify(wanted, `lesson-${lesson.id}`);
+  const dir = path.join(lessonSkillsDir(), name);
+  fs.mkdirSync(dir, { recursive: true });
+  const trigger = lesson.tags.length ? lesson.tags.join('、') : lesson.title;
+  const description = `${lesson.title}。Use when 遇到${trigger}这类问题，或需要复现这条经验里的判断依据。`;
+  const body = [
+    '---',
+    `name: ${name}`,
+    `description: ${description.replace(/\n/g, ' ')}`,
+    '---',
+    '',
+    `# ${lesson.title}`,
+    '',
+    `> 沉淀自焦点台经验 ${lesson.id}（${new Date(lesson.createdAt || Date.now()).toLocaleDateString('zh-CN')}）。`,
+    lesson.evidence ? `> 证据：${lesson.evidence}` : '',
+    lesson.sourceItemId ? `> 出处：${lesson.sourceItemId}` : '',
+    '',
+    lesson.body || '（还没有正文）',
+    '',
+  ]
+    .filter((line, index, all) => !(line === '' && all[index - 1] === ''))
+    .join('\n');
+  const file = path.join(dir, 'SKILL.md');
+  fs.writeFileSync(file, body, 'utf8');
+  return { name, path: file };
+}
+
+function lessonAction(board, args, sessionId, now) {
+  const action = textOf(args && args.action) || 'list';
+  const lessons = normalizeLessons(board.lessons);
+  if (action === 'list') return { ok: true, text: lessonListText(board, args) };
+  if (action === 'add') {
+    const title = textOf(args.title);
+    if (!title) return { ok: false, text: 'add 需要 title（一句话说清这条经验）。' };
+    const duplicate = lessons.find((lesson) => lesson.status === 'active' && lesson.title === title);
+    if (duplicate) return { ok: true, id: duplicate.id, text: `已有同名经验 ${duplicate.id}，没重复建。用 lesson update 补正文。` };
+    board.lessonSeq = Number(board.lessonSeq || 0) + 1;
+    const lesson = normalizeLesson({
+      id: `l-${board.lessonSeq}`,
+      title,
+      body: textOf(args.body),
+      tags: args.tags,
+      evidence: textOf(args.evidence),
+      sourceItemId: textOf(args.source),
+      sessionId,
+      createdAt: now,
+      updatedAt: now,
+      status: 'active',
+    });
+    lessons.push(lesson);
+    board.lessons = lessons;
+    return { ok: true, id: lesson.id, text: `已沉淀经验 ${lesson.id}：${lesson.title}` };
+  }
+  const lesson = lessons.find((entry) => entry.id === textOf(args.id));
+  if (!lesson) return { ok: false, text: `找不到经验 ${textOf(args.id)}，先用 lesson list 看现有 id。` };
+  if (action === 'update') {
+    if (args.title !== undefined) lesson.title = textOf(args.title).slice(0, 120) || lesson.title;
+    if (args.body !== undefined) lesson.body = textOf(args.body).slice(0, 4000);
+    if (args.tags !== undefined) lesson.tags = shortList(args.tags).slice(0, 8);
+    if (args.evidence !== undefined) lesson.evidence = textOf(args.evidence).slice(0, 400);
+    if (args.status !== undefined && LESSON_STATUS.has(textOf(args.status))) lesson.status = textOf(args.status);
+    lesson.updatedAt = now;
+    board.lessons = lessons;
+    return { ok: true, id: lesson.id, text: `已更新经验 ${lessonLine(lesson)}` };
+  }
+  if (action === 'retire' || action === 'drop') {
+    lesson.status = 'retired';
+    lesson.updatedAt = now;
+    board.lessons = lessons;
+    return { ok: true, id: lesson.id, text: `经验 ${lesson.id} 已退役（还查得到，不再注入）。` };
+  }
+  if (action === 'promote') {
+    if (lesson.status !== 'active') return { ok: false, text: '退役的经验不升级成 skill，先 lesson update 改回 active。' };
+    const written = promoteLesson(lesson, args.name);
+    lesson.promoted = { at: now, name: written.name, path: written.path };
+    lesson.updatedAt = now;
+    board.lessons = lessons;
+    return {
+      ok: true,
+      id: lesson.id,
+      text: `经验 ${lesson.id} 已升级成 skill「${written.name}」，写在 ${written.path}（下次会话的技能目录里会出现）。`,
+    };
+  }
+  return { ok: false, text: `未知动作 ${action}：add / list / update / retire / promote。` };
+}
+
+function lessonRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') {
+    const board = loadBoard();
+    return sendJson(res, 200, { lessons: normalizeLessons(board.lessons) });
+  }
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  return (async () => {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+    }
+    const board = loadBoard();
+    const result = lessonAction(board, body, '', Date.now());
+    if (result.ok) {
+      logAction(board, 'human', `lesson-${textOf(body.action) || 'list'}`, { lessonId: textOf(result.id) || '' });
+      saveBoard(board);
+    }
+    return sendJson(res, result.ok ? 200 : 400, { ...result, lessons: normalizeLessons(board.lessons) });
+  })();
 }
 
 function openAction(board, args, sessionId, now) {
@@ -1767,6 +1963,8 @@ function panelPayload() {
         lastNote: textOf(notes.length ? notes[notes.length - 1].text : '').slice(0, 160),
       };
     }),
+    // 经验：踩过的坑 / 定下的做法，攒够了可以升级成真正的 skill。
+    lessons: normalizeLessons(board.lessons),
     // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
     directions: publicDirections(board, now),
     // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
@@ -2899,6 +3097,65 @@ const GRANT_TOOL = {
   },
 };
 
+
+const LESSON_TOOL = {
+  name: 'lesson',
+  description:
+    '焦点台的经验库：踩过一次的坑、定下来的做法沉淀在这里（每步只注入标题，细节随取）。同一个坑第二次出现就 add 一条；攒够了 promote 成真正的 skill（写 ~/.dsh/skills/<name>/SKILL.md，下次会话就能被选中）。',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['add', 'list', 'update', 'retire', 'promote'],
+        description: 'add=沉淀一条；list=查；update=改进；retire=退役（保留可查、不再注入）；promote=升级成 skill。',
+      },
+      id: { type: 'string', description: 'update / retire / promote 必填，形如 l-3。' },
+      title: { type: 'string', description: 'add 必填：一句话说清这条经验（会被注入到每一步）。' },
+      body: {
+        type: 'string',
+        description: '正文：什么时候会遇到、怎么判断、正确做法、为什么。写给人，也写给下一个 agent。',
+      },
+      tags: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '便于检索的标签（如 dsh-plugin / git / postgres）。',
+      },
+      evidence: {
+        type: 'string',
+        description: '证据：文件:行、commit、命令输出 —— 没证据的经验容易变成迷信。',
+      },
+      source: { type: 'string', description: '出处焦点 id（f-12）。' },
+      query: { type: 'string', description: 'list 用：全文模糊匹配。' },
+      tag: { type: 'string', description: 'list 用：按标签精确过滤。' },
+      all: { type: 'boolean', description: 'list 用：连退役的一起列。' },
+      limit: { type: 'number', description: 'list 用：最多几条（默认 12）。' },
+      name: { type: 'string', description: 'promote 用：skill 名（小写字母 / 数字 / 短横线）；不传就是 lesson-<id>。' },
+      status: { type: 'string', enum: ['active', 'retired'], description: 'update 用：恢复或退役。' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: { type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' }, text: { type: 'string' } } },
+    render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }],
+  },
+  async execute(args, exec) {
+    const input = args && typeof args === 'object' ? args : {};
+    const sessionId = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : '';
+    try {
+      const board = loadBoard();
+      const result = lessonAction(board, input, sessionId, Date.now());
+      if (result.ok && textOf(input.action) !== 'list') {
+        logAction(board, 'ai', `lesson-${textOf(input.action)}`, { lessonId: textOf(result.id) });
+        saveBoard(board);
+      }
+      return result;
+    } catch (error) {
+      return { ok: false, text: `经验库写入失败：${error && error.message ? error.message : String(error)}` };
+    }
+  },
+};
 
 /* ------------------------------------------------------------------ */
 /* 习惯（自动决策阈值）与项目大纲（内置可编辑，不再依赖 AI_GUARD）       */
@@ -5236,6 +5493,7 @@ export const inject = ['tools', 'systemPrompt', 'webServer'];
 export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(TOOL));
   ctx.effect(() => ctx.tools.register(GRANT_TOOL));
+  ctx.effect(() => ctx.tools.register(LESSON_TOOL));
 
   ctx.effect(() =>
     ctx.systemPrompt.section({
@@ -5271,6 +5529,15 @@ export function apply(ctx) {
     }),
   );
 
+  // 经验库：只注入标题（细节用 lesson list 查），攒够了可以升级成真正的 skill。
+  ctx.effect(() =>
+    ctx.systemPrompt.context({
+      name: `${NS}:lessons`,
+      order: 100,
+      text: () => lessonDigest(loadBoard()),
+    }),
+  );
+
   // Two aliases per endpoint. `/api/...` is the family the browser page already
   // reaches with its own credentials (same one dsh-switchman uses); the bare path
   // is reachable from a plain local probe, which is what verifies the handler.
@@ -5289,6 +5556,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
     // 大方向：人类留档的目标 + 运作时间（到点自动发起一轮调查 → 计划 → 落焦点）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/directions`, handler: directionRoute }));
+    // 经验库：面板上增删改 / 升级成 skill。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/lesson`, handler: lessonRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/actions`, handler: actionsRoute }));
     // 调度器：只产出「该跑什么」的队列，由客户端执行；节流全在这里管。
     // 调度器：每 60s 醒一次，但是否真的盘点由 schedTick 按当期节奏（白天 5 分钟 / 夜里 1 小时）决定。
