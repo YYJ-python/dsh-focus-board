@@ -5546,11 +5546,14 @@ const DIRECTION_PER_TICK = 1;
 const DIRECTION_GAP_MIN = 10;
 const DIRECTION_MAX_PENDING = 1;
 // 机机车道（lane=auto）：大方向派出来的活由机器自己往下推。
-// 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 12 轮、
+// 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 24 轮、
 // 连续两轮没带来新回答就判空转停下，把条目交回人看（但不进人的待办）。
 const AUTO_MAX_ROUNDS = 6;
 const AUTO_IDLE_STOP = 2;
-const AUTO_PER_DAY = 12;
+const AUTO_PER_DAY = 24;
+// 一条大方向手头积压太多活就不再派新的：不然每 6 小时一轮、每轮 3 条，
+// 队列会越堆越长，机器反而哪条都推不动（背压）。
+const AUTO_ITEMS_PER_DIRECTION = 6;
 const AUTO_GAP_MIN = 8;
 const SCAN_EVERY_MS = 5 * 60 * 1000;
 
@@ -5742,10 +5745,18 @@ function directionDue(board, cfg, now = Date.now()) {
   // 两条大方向之间留间隔：0 点撞车的五条 → 0:00 / 0:10 / 0:20 …，各自跑各自的。
   const lastAt = Number((board && board.sched && board.sched.lastDirectionAt) || 0);
   if (lastAt && now - lastAt < DIRECTION_GAP_MIN * 60 * 1000) return { directions: dirs, jobs };
+  // 每条大方向手头还压着多少活：积压太多就先不派新的（见 AUTO_ITEMS_PER_DIRECTION）。
+  const openByDirection = new Map();
+  for (const item of board && Array.isArray(board.items) ? board.items : []) {
+    if (item.lane !== 'auto') continue;
+    if (!OPEN_STATUSES.has(item.status)) continue;
+    openByDirection.set(item.directionId || '', Number(openByDirection.get(item.directionId || '') || 0) + 1);
+  }
   // 排队顺序：先按「原定几点」（早的优先），同一时刻的按创建顺序 —— 每天轮到的次序都是可预期的。
   const clockOf = (dir) => (dir.schedule.type === 'interval' ? 24 * 60 : clockMinutes(dir.schedule.time));
   const due = dirs
     .filter((dir) => dir.enabled && dir.prompt && !pendingIds.has(dir.id) && directionIsDue(dir, now))
+    .filter((dir) => Number(openByDirection.get(dir.id) || 0) < AUTO_ITEMS_PER_DIRECTION)
     .sort((a, b) => clockOf(a) - clockOf(b) || Number(a.createdAt || 0) - Number(b.createdAt || 0));
   for (const dir of due) {
     if (jobs.length >= DIRECTION_PER_TICK) break;
