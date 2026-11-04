@@ -52,11 +52,14 @@ global sidebar as **焦点台 / Focus Board**.
   plugin itself sent are ignored, so it cannot wake itself.
 - **Big directions (大方向).** Archive a one-line goal — "keep upgrading the UI" is enough — plus a
   schedule (daily / weekly / every N minutes). When the time comes the board sends a composed prompt
-  into the session: investigate first (project docs & code, DSH memory, web), then turn the plan into
-  focus items for you to decide. It never edits code, pushes, deploys, writes production or spends on
-  its own — those go into an item and wait for authorization.
-- **Sub-boards:** items / directions / pending ideas / deploy / human-only work / Gitee / scheduler /
-  grants / credentials / habits / outline.
+  into the session: investigate first (project docs & code, DSH memory, web), then dispatch the plan.
+- **Machine lane (机机).** Work dispatched by a direction lands in its own tab (`lane:'auto'`), never
+  in your to-do list, counts or morning advice. The machine drives it round by round (each round is a
+  separate job, so several directions interleave). Caps: 6 rounds per item, 12 per day, and a stop
+  after two rounds with no new progress — the card says why it stopped (authorization, policy, idle).
+  The human appears twice: writing the direction, and pressing "stop" if needed.
+- **Sub-boards:** items / machine / directions / pending ideas / deploy / human-only work / Gitee /
+  scheduler / grants / credentials / habits / outline.
 
 ## Tools
 

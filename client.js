@@ -1222,6 +1222,22 @@ window.__ModuleLoader__.load({
               say(`大方向已发起：「${(dir && dir.title) || job.directionId}」`);
               return;
             }
+            // 机机：大方向派出来的活。条目在 board.machine（人的 open 里没有它），
+            // 所以按需拉一次整块面板，拿它的 resumePrompt 与会话。
+            if (job.kind === 'auto') {
+              const full = await fetch(`${API}board`)
+                .then((response) => (response.ok ? response.json() : null))
+                .catch(() => null);
+              const target = ((full && full.machine) || []).find((row) => row.id === job.itemId);
+              if (!target) return report('dropped', '账本里没有这条了');
+              if (!target.sessionId) return report('skipped', '没有会话归属');
+              const text = String(target.resumePrompt || '') || continuePrompt(target);
+              diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round });
+              await sendIntoSession(props, { sendSessionId: target.sessionId }, text);
+              await report('done', 'auto');
+              say(`机机推进：${target.id}「${target.title}」第 ${job.round || 1} 轮`);
+              return;
+            }
             const item = itemsRef.current.find((row) => row.id === job.itemId);
             if (!item) return report('dropped', '账本里没有这条了');
             const target = sessionOf(item);
@@ -4139,6 +4155,190 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 机机：大方向派出来的活，机器自己一轮轮推进。
+     * 这里只「看」，不需要人点任何东西；留两个刹车：叫停、收回人工。
+     */
+    function MachinePanel(props) {
+      const board = props.board;
+      const list = board && Array.isArray(board.machine) ? board.machine : [];
+      const dirs = board && Array.isArray(board.directions) ? board.directions : [];
+      const say = props.say || (() => {});
+      const refresh = props.refresh || (() => {});
+      const [busy, setBusy] = React.useState('');
+      const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
+
+      const labelOf = (id) => {
+        const dir = dirs.find((entry) => entry && entry.id === id);
+        return dir ? `${dir.id}　${dir.title}` : id ? id : '未归到大方向';
+      };
+      const groups = [];
+      const index = new Map();
+      for (const item of list) {
+        const key = item.directionId || '';
+        if (!index.has(key)) {
+          const group = { key, title: labelOf(key), items: [] };
+          index.set(key, group);
+          groups.push(group);
+        }
+        index.get(key).items.push(item);
+      }
+
+      const act = async (item, payload, note) => {
+        setBusy(item.id);
+        await postItem(payload);
+        setBusy('');
+        say(note);
+        refresh();
+      };
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h(
+          'div',
+          {
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          h(
+            'div',
+            { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
+            `机器自留地 · ${list.length} 条`,
+          ),
+          '这些是大方向派出来的活：机器自己调查、自己改、自己验，一轮接一轮往下推，不需要你介入。它们不占「焦点」页的待办，也不进你早上的建议清单。',
+          schedOff
+            ? h(
+                'div',
+                { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary)' } },
+                '注意：调度总开关现在是「暂停」，机机也会停。',
+              )
+            : null,
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '只有三种情况它会停在这里：缺授权（push / 部署 / 生产写 / 花钱）、撞了规则、或连续两轮没带来新进展。',
+          ),
+        ),
+        groups.length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
+              ...groups.map((group) =>
+                h(
+                  'div',
+                  { key: group.key || 'none', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                  h(
+                    'div',
+                    {
+                      style: {
+                        fontSize: 12,
+                        fontWeight: 600,
+                        color: 'var(--dsw-alias-label-primary)',
+                        borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                        paddingBottom: 4,
+                      },
+                    },
+                    `${group.title} · ${group.items.length} 条`,
+                  ),
+                  ...group.items.map((item) =>
+                    h(
+                      'div',
+                      {
+                        key: item.id,
+                        style: {
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                          padding: '10px 12px',
+                          borderRadius: 10,
+                          border: '1px solid var(--dsw-alias-border-l1)',
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                        h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
+                        h('span', { style: { fontSize: 13, fontWeight: 600 } }, item.title),
+                        h(
+                          'span',
+                          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                          `${item.status}${item.progress && item.progress.total ? ` · ${item.progress.done}/${item.progress.total}` : ''}${item.rounds ? ` · 第 ${item.rounds} 轮` : ''}`,
+                        ),
+                        h(
+                          'span',
+                          {
+                            style: {
+                              fontSize: 11,
+                              marginLeft: 'auto',
+                              color:
+                                item.loop && item.loop.ok
+                                  ? 'var(--dsw-alias-brand-primary)'
+                                  : 'var(--dsw-alias-state-warn-primary)',
+                            },
+                          },
+                          item.loop && item.loop.ok ? '机器在推' : `停在：${(item.loop && item.loop.why) || '未知'}`,
+                        ),
+                      ),
+                      item.next
+                        ? h(
+                            'div',
+                            { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', lineHeight: 1.5 } },
+                            `下一步：${item.next}`,
+                          )
+                        : null,
+                      item.lastNote
+                        ? h(
+                            'div',
+                            { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                            `最近进展：${item.lastNote}`,
+                          )
+                        : null,
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 8 } },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: busy === item.id,
+                            onClick: () => act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
+                            style: BUTTON_STYLE,
+                          },
+                          '⏸ 叫停这条',
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: busy === item.id,
+                            onClick: () => act(item, { id: item.id, lane: 'human' }, `${item.id} 已收回人工车道`),
+                            style: BUTTON_STYLE,
+                          },
+                          '收回人工',
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            )
+          : h(
+              'div',
+              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+              '还没有机机条目。等一条大方向到点跑一轮，它派出来的活会出现在这里。',
+            ),
+      );
+    }
+
+    /**
      * 大方向：人类留档一个目标（几个字就够）+ 一个运作时间。
      * 到点由宿主排一条 direction 任务，面板把它发进会话 —— agent 自己调查（代码/文档/网络）、
      * 列计划、用 focus 建焦点。它不改代码、不 push、不部署、不花钱。
@@ -4537,7 +4737,7 @@ window.__ModuleLoader__.load({
             },
           },
           h('div', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } }, '大方向 = 一句话目标 + 一个运作时间'),
-          '到点焦点台会把这段提示词发进会话，由 agent 自己去找活干：先调查项目文档与代码、需要时查网络，再列出计划、用 focus 建焦点让你拍板。它不会自己改代码、push、部署、写生产库或花钱 —— 那些写进焦点等你授权。',
+          '到点焦点台会把这段提示词发进会话，由 agent 自己去找活干：先调查（项目文档与代码、DSH 记忆、网络），再列出计划、把活派到「机机」页。那些活机器自己一轮轮推进，不需要你介入 —— 它们不会出现在「焦点」页，也不会进你早上的建议清单。',
           schedOff
             ? h(
                 'div',
@@ -5783,11 +5983,13 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'directions', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...['items', 'machine', 'directions', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
             const active = view === key;
             const label =
               key === 'items'
                 ? `焦点 ${latest.length}`
+                : key === 'machine'
+                  ? `机机 ${(board && Array.isArray(board.machine) ? board.machine.length : 0)}`
                 : key === 'directions'
                   ? `大方向 ${(board && Array.isArray(board.directions) ? board.directions.length : 0)}`
                 : key === 'pending'
@@ -5829,7 +6031,7 @@ window.__ModuleLoader__.load({
             );
           }),
         ),
-        view === 'grants' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'machine' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
           ? h(
               'div',
               {
@@ -5847,6 +6049,8 @@ window.__ModuleLoader__.load({
               },
               view === 'sched'
                 ? h(SchedPanel)
+                : view === 'machine'
+                  ? h(MachinePanel, { board: board, say: say, refresh: refresh })
                 : view === 'directions'
                   ? h(DirectionsPanel, { board: board, say: say, refresh: refresh, sessionId: props.sessionId })
                 : view === 'pending'

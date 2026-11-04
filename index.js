@@ -184,6 +184,18 @@ function openItems(board) {
   return board.items.filter(isOpen).sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
 }
 
+/**
+ * 两条车道：human（人机协作，进「焦点」页）+ auto（机器自留地，进「机机」页）。
+ * 机机条目由大方向驱动、不需要人介入，所以绝不能混进人的待办计数与晨报建议里。
+ */
+function humanOpen(board) {
+  return openItems(board).filter((item) => item.lane !== 'auto');
+}
+
+function machineOpen(board) {
+  return openItems(board).filter((item) => item.lane === 'auto');
+}
+
 function shortList(values) {
   if (!Array.isArray(values)) return [];
   return values.map((value) => textOf(value)).filter(Boolean);
@@ -195,7 +207,9 @@ function oneLine(item) {
   const progress = planProgress(item.plan);
   const stage = progress.total > 0 ? ` (${progress.done}/${progress.total})` : '';
   const tail = next ? `下一步 ${next}` : conclusion ? `结论 ${conclusion}` : '';
-  return `${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
+  // 机器自留地的条目标一下：读 list 的时候一眼能分清「人的待办」和「机器在干的活」。
+  const lane = item.lane === 'auto' ? `[机机${item.directionId ? ` ${item.directionId}` : ''}] ` : '';
+  return `${lane}${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,8 +300,13 @@ function reviewMark(state) {
 }
 
 function digest(board) {
-  const open = openItems(board);
-  if (open.length === 0) return '';
+  const open = humanOpen(board);
+  const machine = machineOpen(board);
+  // 机机只报一行总数，不逐条注入：那是机器自己的活，不该每一步都占人的上下文。
+  const machineLine = machine.length
+    ? `\\n- 机机 ${machine.length} 条（大方向派出来的活，在「机机」页，由调度器自己推进；不用在这里逐条管）`
+    : '';
+  if (open.length === 0) return machineLine ? machineLine.replace('\\n- ', '') : '';
   const now = Date.now();
   const shown = open.slice(0, DIGEST_ITEMS);
   const lines = shown.map((item) => {
@@ -300,7 +319,7 @@ function digest(board) {
     due > 0
       ? `\n- ${due} 项带复核标记：先核对是否仍然成立（读产物 / 看 git log），再 \`focus review <id>\` 重建基线。`
       : '';
-  return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}`;
+  return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}${machineLine}`;
 }
 
 /**
@@ -312,7 +331,8 @@ function briefPath() {
 }
 
 function writeMorningBrief(board, now = Date.now()) {
-  const open = openItems(board);
+  const open = humanOpen(board);
+  const autoItems = machineOpen(board);
   const pending = board.items.filter((item) => item.status === 'pending');
   const actions = Array.isArray(board.actions) ? board.actions : [];
   const since = now - 12 * 60 * 60 * 1000;
@@ -373,6 +393,19 @@ function writeMorningBrief(board, now = Date.now()) {
       lines.push(
         `- ${dir.id}「${dir.title}」${dir.scheduleLabel} · 下次 ${nextText}${dir.lastResult ? ` · 上次 ${dir.lastResult}` : ''}`,
       );
+    }
+  }
+  // 机机：机器自留地。夜里机器自己干了什么，写清「几条、卡在哪」，不混进人的待办。
+  if (autoItems.length > 0) {
+    lines.push('');
+    lines.push('## 机机（大方向派出来的活，不用你管）');
+    for (const item of autoItems) {
+      const state = loopState(item, now);
+      const run = (board.sched && board.sched.runs && board.sched.runs[item.id]) || {};
+      lines.push(
+        `- ${item.id} ${item.title}${item.directionId ? `（${item.directionId}）` : ''} · 第 ${Number(run.autoRounds || 0)} 轮 · ${state.ok ? '机器可继续' : `停在：${state.why}`}`,
+      );
+      if (textOf(item.next)) lines.push(`  - 下一步：${textOf(item.next).slice(0, 160)}`);
     }
   }
   lines.push('');
@@ -560,6 +593,9 @@ function openAction(board, args, sessionId, now) {
   if (textOf(args.grant)) item.grantCategory = textOf(args.grant).slice(0, 60);
   // 来源标志：gitee = 这条来自 Gitee/本地 git（自动盘查发现），不是对话里提出来的。
   if (textOf(args.source)) item.source = textOf(args.source).slice(0, 20);
+  // 车道路径：auto = 机器自留地（大方向派出来的活），单独一页、由调度器自己推进，不占人的待办。
+  if (textOf(args.lane) === 'auto') item.lane = 'auto';
+  if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
   board.items.push(item);
   saveBoard(board);
   if (textOf(args.grant)) {
@@ -1131,6 +1167,16 @@ const TOOL = {
         description:
           'open/update：这条属于哪类。choice=要望月拍板的选择题；task=纯执行；blocked=被卡住；waiting=等外部；clarify=他的说法不清/自相矛盾/与项目规则或代码冲突，得先澄清才敢动手。',
       },
+      lane: {
+        type: 'string',
+        enum: ['human', 'auto'],
+        description:
+          'open：这条归谁跑。human=人机协作（默认，进「焦点」页）；auto=机器自留地（进「机机」页，由大方向驱动、不需要人介入）。大方向派出来的活一律填 auto。',
+      },
+      direction: {
+        type: 'string',
+        description: 'open：这条属于哪条大方向（形如 d-1）。lane=auto 时填，面板按大方向分组。',
+      },
       issues: {
         type: 'array',
         description:
@@ -1494,7 +1540,8 @@ function loopSummary(open, now) {
 
 function panelPayload() {
   const board = loadBoard();
-  const open = openItems(board);
+  const open = humanOpen(board);
+  const machine = machineOpen(board);
   const pendingItems = board.items
     .filter((item) => item.status === 'pending')
     .sort((a, b) => Number(b.parkedAt || b.updatedAt || 0) - Number(a.parkedAt || a.updatedAt || 0));
@@ -1511,7 +1558,7 @@ function panelPayload() {
   const graph = linkGraph(open);
   // 收尾过的条目不能从面板上凭空消失：留一份可翻的归档（最近的在前）。
   const closedItems = board.items
-    .filter((item) => item.status === 'done' || item.status === 'dropped')
+    .filter((item) => (item.status === 'done' || item.status === 'dropped') && item.lane !== 'auto')
     .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
   return {
     counts: {
@@ -1519,6 +1566,7 @@ function panelPayload() {
       doing: open.filter((item) => item.status === 'doing').length,
       blocked: open.filter((item) => item.status === 'blocked').length,
       closed: closedItems.length,
+      machine: machine.length,
       total: board.items.length,
     },
     closed: closedItems.slice(0, 30).map((item) => ({
@@ -1661,6 +1709,26 @@ function panelPayload() {
           : null,
       };
     }),
+    // 机机：大方向派出来的活，单独一页；只给最小可读形状（不塞提示词，省 token）。
+    machine: machine.map((item) => {
+      const notes = Array.isArray(item.notes) ? item.notes : [];
+      const run = (board.sched && board.sched.runs && board.sched.runs[item.id]) || {};
+      return {
+        id: item.id,
+        title: item.title,
+        status: item.status,
+        directionId: item.directionId || '',
+        next: textOf(item.next).slice(0, 200),
+        progress: planProgress(item.plan),
+        rounds: Number(run.autoRounds || 0),
+        loop: loopState(item, now),
+        updatedAt: Number(item.updatedAt || 0),
+        sessionId: item.sessionId || '',
+        // 下一轮要发的话（客户端执行 auto 任务时直接用，不必自己拼）。
+        resumePrompt: resumePromptOf(item),
+        lastNote: textOf(notes.length ? notes[notes.length - 1].text : '').slice(0, 160),
+      };
+    }),
     // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
     directions: publicDirections(board, now),
     // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
@@ -1774,6 +1842,11 @@ async function itemRoute(req, res) {
     item.status = 'dropped';
     item.conclusion = textOf(body.conclusion) || item.conclusion || '';
     item.next = '';
+  } else if (body.lane !== undefined) {
+    // 车道切换：叫停一条机机条目、或把机器卡死的活收回人工。
+    item.lane = textOf(body.lane) === 'auto' ? 'auto' : '';
+    if (body.direction !== undefined) item.directionId = textOf(body.direction).slice(0, 20);
+    item.updatedAt = Date.now();
   } else if (status === 'sent') {
     // 面板把提示词直接发进了会话：留一份「确实发过什么、发到哪」的证据。
     item.sent = {
@@ -4301,6 +4374,14 @@ async function rejudgeRoute(req, res) {
 const DIRECTION_TYPES = new Set(['daily', 'weekly', 'interval']);
 const DIRECTION_MAX = 20;
 const DIRECTION_PER_TICK = 2;
+// 机机车道（lane=auto）：大方向派出来的活由机器自己往下推。
+// 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 12 轮、
+// 连续两轮没带来新回答就判空转停下，把条目交回人看（但不进人的待办）。
+const AUTO_MAX_ROUNDS = 6;
+const AUTO_IDLE_STOP = 2;
+const AUTO_PER_DAY = 12;
+const AUTO_GAP_MIN = 8;
+const SCAN_EVERY_MS = 5 * 60 * 1000;
 
 function pad2(value) {
   return String(value).padStart(2, '0');
@@ -4443,9 +4524,9 @@ function composeDirectionPrompt(dir, now) {
     '本轮按这个顺序做，别跳步：',
     '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
     '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
-    "3. 按计划在账本里落条目：用 focus open 为每个计划项建焦点（stall 按实际卡点填、next 写清下一步、plan 写清步骤链）；要我拍板的用 kind:'choice' + options。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。",
+    `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板** —— 所以不要建 kind:'choice'；碰到必须人授权的事（push / 部署 / 生产库写 / 花钱）就写进 next 并在这轮答复里说明，然后继续做别的，别停下来等人。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
     '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
-    '5. 本轮只做调查 + 列计划 + 落焦点，不改代码、不 push、不部署、不写生产库、不花钱；真要动这些，写进焦点等我授权。',
+    '5. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
     '6. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
   ].join('\n');
 }
@@ -4691,8 +4772,19 @@ function runsWithinHour(run, now) {
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
-  // 大方向：到点就是到点 —— 不受下面 tickSec 节奏拖累（0 点不能拖到 1 点才发）。
-  // 判定与排队都在这里做完，落盘由下面每个分支的 saveBoard 负责。
+  const open = board.items.filter((item) => isOpen(item));
+  // 回答扫描比「盘点」便宜得多（warm 状态 2ms/会话），但也没必要每 60 秒全量扫一遍。
+  const scanAt = Number((board.sched && board.sched.scanAt) || 0);
+  const needScan = now - scanAt >= SCAN_EVERY_MS;
+  const scan = needScan
+    ? scanAnswers(board, open, now)
+    : { seen: (board.sched && board.sched.seen) || {}, matched: [], scan: (board.sched && board.sched.scan) || null };
+  const seen = scan.seen;
+  const pending = new Set(cfg.jobs.map((job) => `${job.itemId}:${job.kind}`));
+  const runs = { ...cfg.runs };
+  const enqueued = [];
+
+  // ── 大方向：到点就是到点，不受 tickSec 拖累（0 点不能拖到 1 点才发）。
   const dir = directionDue(board, cfg, now);
   board.directions = dir.directions;
   if (dir.jobs.length) {
@@ -4702,46 +4794,123 @@ function schedTick(now = Date.now()) {
       jobs: dir.jobs.map((job) => `${job.id}:${job.directionId}`),
     });
   }
-  if (!cfg.enabled) {
-    board.sched = { ...cfg, lastTick: now };
+
+  // ── 机机车道：大方向派出来的活自己往下跑。
+  // 判据不是「人回没回话」，而是「上一轮有没有带来新回答」；每轮是一条独立任务，
+  // 所以多条大方向可以交替推进，不抢客户端那个单例连发。
+  const dayKey = localDayKey(now);
+  const autoDay =
+    board.sched && board.sched.autoDay && board.sched.autoDay.day === dayKey
+      ? { day: dayKey, count: Number(board.sched.autoDay.count || 0) }
+      : { day: dayKey, count: 0 };
+  // 机机不看人机节奏（夜里 minGap 是 60 分钟，那会把机器活拖成一天两轮）。
+  const autoGap = AUTO_GAP_MIN * 60 * 1000;
+  let autoQueued = 0;
+  for (const item of open) {
+    if (item.lane !== 'auto') continue;
+    if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
+    const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
+    const rounds = Number(run.autoRounds || 0);
+    if (rounds >= AUTO_MAX_ROUNDS) continue;
+    const mark = seen[item.id];
+    const generation = Number((mark && mark.seq) || 0);
+    const lastGeneration = Number(run.autoGeneration || 0);
+    if (rounds > 0 && generation <= lastGeneration) {
+      // 上一轮还没换来新回答：等。等太久就记一次空转，两次就停。
+      const sentAt = Number(run.autoSentAt || 0);
+      if (sentAt && now - sentAt > 25 * 60 * 1000) {
+        const idle = Number(run.autoIdle || 0) + 1;
+        runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + autoGap };
+        if (idle >= AUTO_IDLE_STOP) {
+          item.status = 'blocked';
+          item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答），停下等新证据`;
+          item.updatedAt = now;
+          logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle });
+        }
+      }
+      continue;
+    }
+    if (pending.has(`${item.id}:auto`)) continue;
+    if (Number(run.autoNextAt || 0) > now) continue;
+    const state = loopState(item, now);
+    if (!state.ok) {
+      // 卡在授权 / 拍板 / 复核：机器不硬发，但也不进人的待办 —— 在「机机」页写清为什么停。
+      if (run.autoStuck !== state.code) {
+        runs[item.id] = { ...run, autoStuck: state.code };
+        logAction(board, 'scheduler', 'auto-stuck', { itemId: item.id, code: state.code, why: state.why.slice(0, 80) });
+      }
+      continue;
+    }
+    cfg.seq += 1;
+    enqueued.push({
+      id: `j-${cfg.seq}`,
+      itemId: item.id,
+      kind: 'auto',
+      at: now,
+      generation,
+      round: rounds + 1,
+      title: item.title,
+    });
+    autoQueued += 1;
+    runs[item.id] = {
+      ...run,
+      autoRounds: rounds + 1,
+      autoGeneration: generation,
+      autoSentAt: now,
+      autoNextAt: now + autoGap,
+      autoStuck: '',
+      lastKind: 'auto',
+    };
+  }
+  if (autoQueued) {
+    autoDay.count += autoQueued;
+    logAction(board, 'scheduler', 'auto-queued', { count: autoQueued, day: autoDay.count });
+  }
+
+  const saveSched = (extra) => {
+    board.sched = {
+      ...cfg,
+      seen,
+      scan: scan.scan,
+      runs,
+      jobs: [...cfg.jobs, ...enqueued],
+      scanAt: needScan ? now : scanAt,
+      autoDay,
+      ...extra,
+    };
     saveBoard(board);
+  };
+
+  if (!cfg.enabled) {
+    saveSched({ lastTick: now });
     return {
-      enqueued: dir.jobs.length,
-      jobs: dir.jobs,
+      enqueued: dir.jobs.length + enqueued.length,
+      jobs: [...dir.jobs, ...enqueued],
       mode: cfg.mode,
       skipped: '调度已暂停',
     };
   }
-  // 不着急：没到下一次盘点就什么都不做（白天 5 分钟一次、夜里 1 小时一次）
+  // 不着急：没到下一次盘点就不做「人的那部分」（白天 5 分钟一次、夜里 1 小时一次）。
+  // 但机机车道与大方向照走 —— 它们不该被人机协同的节奏绑住。
   if (now - cfg.lastTick < cfg.tickSec * 1000) {
-    // 模式切换与「长时间空转」仍要留痕，但别每 60 秒刷屏
     const lastMode = textOf((board.sched && board.sched.lastMode) || '');
-    if (lastMode && lastMode !== cfg.mode) {
-      logAction(board, 'scheduler', 'mode-change', { from: lastMode, to: cfg.mode });
-      board.sched = { ...cfg, lastMode: cfg.mode };
-      saveBoard(board);
-    } else if (!lastMode) {
-      board.sched = { ...cfg, lastMode: cfg.mode };
-      saveBoard(board);
-    } else if (dir.jobs.length) {
-      board.sched = { ...cfg };
-      saveBoard(board);
+    const modeChanged = Boolean(lastMode) && lastMode !== cfg.mode;
+    if (modeChanged) logAction(board, 'scheduler', 'mode-change', { from: lastMode, to: cfg.mode });
+    if (modeChanged || !lastMode || enqueued.length || dir.jobs.length || needScan) {
+      saveSched({ lastTick: cfg.lastTick, lastMode: cfg.mode });
     }
     return {
-      enqueued: dir.jobs.length,
-      jobs: dir.jobs,
+      enqueued: dir.jobs.length + enqueued.length,
+      jobs: [...dir.jobs, ...enqueued],
       mode: cfg.mode,
       skipped: `未到盘点时间（每 ${cfg.tickSec}s）`,
     };
   }
-  const open = board.items.filter((item) => isOpen(item));
-  const scan = scanAnswers(board, open, now);
-  const seen = scan.seen;
-  const pending = new Set(cfg.jobs.map((job) => `${job.itemId}:${job.kind}`));
-  const runs = { ...cfg.runs };
-  const enqueued = [];
+
   const dormantDays = 14;
   for (const item of open) {
+    // 机机条目在上一段单独处理完了，别在这里被「重新判断 / 发送」再排一次。
+    if (item.lane === 'auto') continue;
     if (cfg.jobs.length + enqueued.length >= cfg.maxPerTick) break;
     // 隔离太久没动静的：不参与自动调度（人仍能在面板上手动点）
     if (now - Number(item.updatedAt || item.createdAt || 0) > dormantDays * 24 * 60 * 60 * 1000) continue;
@@ -4794,8 +4963,7 @@ function schedTick(now = Date.now()) {
     matched: scan.matched.map((hit) => `${hit.itemId}#${hit.seq}(${hit.score})`),
     jobs: enqueued.map((job) => `${job.id}:${job.kind}:${job.itemId}`),
   });
-  board.sched = { ...cfg, seen, scan: scan.scan, runs, jobs: [...cfg.jobs, ...enqueued], lastTick: now };
-  saveBoard(board);
+  saveSched({ lastTick: now });
   // 顺手刷新晨报：望月早上打开就能看到夜里发生了什么（主机侧，不依赖浏览器）。
   try {
     writeMorningBrief(board, now);
@@ -4830,13 +4998,59 @@ function schedReport(jobId, result, note) {
       dir.updatedAt = now;
     }
     board.directions = dirs;
+    // 兜底：这一轮里新建、却没写 lane:'auto' 的条目，也算大方向派出来的活。
+    // （提示词已经要求 agent 显式写 lane，但机器会忘 —— 忘一次不能就掉进人的待办里。）
+    const startedAt = Number(job.at || 0);
+    const laneSession = textOf((dir && dir.sessionId) || job.sessionId);
+    let tagged = 0;
+    for (const item of board.items) {
+      if (item.lane === 'auto') continue;
+      if (!item.createdAt || Number(item.createdAt) < startedAt) continue;
+      if (laneSession && textOf(item.sessionId) !== laneSession) continue;
+      item.lane = 'auto';
+      if (!item.directionId && dir) item.directionId = dir.id;
+      tagged += 1;
+    }
+    if (tagged) logAction(board, 'scheduler', 'auto-tag', { directionId: job.directionId, count: tagged });
     board.sched = { ...cfg, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
     logAction(board, 'scheduler', `direction-${textOf(result) || 'done'}`, {
       directionId: job.directionId,
       note: textOf(note).slice(0, 120),
     });
     saveBoard(board);
-    return { ok: true, direction: dir || null, mode: cfg.mode };
+    return { ok: true, direction: dir || null, tagged, mode: cfg.mode };
+  }
+  // 机机：一轮发完只记「发了第几轮」，不动 autoRounds / autoNextAt（那些是调度器排的）。
+  if (job.kind === 'auto') {
+    const runsAuto = { ...cfg.runs };
+    const prev = runsAuto[job.itemId] || {};
+    const ok = textOf(result) === 'done';
+    const idle = ok ? Number(prev.autoIdle || 0) : Number(prev.autoIdle || 0) + 1;
+    runsAuto[job.itemId] = {
+      ...prev,
+      at: [...(Array.isArray(prev.at) ? prev.at : []), now].slice(-20),
+      lastKind: 'auto',
+      lastGeneration: Number(job.generation || prev.autoGeneration || 0),
+      lastResult: textOf(result) + (textOf(note) ? `:${textOf(note).slice(0, 80)}` : ''),
+      autoIdle: idle,
+      autoNextAt: ok ? Number(prev.autoNextAt || 0) : now + 30 * 60 * 1000,
+    };
+    if (!ok && idle >= AUTO_IDLE_STOP) {
+      const item = findItem(board, job.itemId);
+      if (item) {
+        item.status = 'blocked';
+        item.next = `机器连续 ${idle} 轮没发出去（${textOf(note) || textOf(result) || '未知原因'}），停下等新的方向或证据`;
+        item.updatedAt = now;
+      }
+    }
+    logAction(board, 'scheduler', `auto-${textOf(result) || 'done'}`, {
+      itemId: job.itemId,
+      round: Number(job.round || 0),
+      note: textOf(note).slice(0, 120),
+    });
+    board.sched = { ...cfg, runs: runsAuto, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+    saveBoard(board);
+    return { ok: true, runs: runsAuto[job.itemId], mode: cfg.mode };
   }
   const runs = { ...cfg.runs };
   const run = runs[job.itemId] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '' };
