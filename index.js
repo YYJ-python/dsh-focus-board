@@ -300,6 +300,80 @@ function digest(board) {
   return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}`;
 }
 
+/**
+ * 夜间晨报：主机每轮调度顺手刷新一份 markdown，望月早上打开就能看到「昨晚发生了什么、今天该先做哪一条」。
+ * 只写事实（账本 + 动作日志 + 队列），不猜、不吹；没有夜间进展时它会明说「没跑」。
+ */
+function briefPath() {
+  return path.join(homeDir(), 'focus-board', 'morning-brief.md');
+}
+
+function writeMorningBrief(board, now = Date.now()) {
+  const open = openItems(board);
+  const pending = board.items.filter((item) => item.status === 'pending');
+  const actions = Array.isArray(board.actions) ? board.actions : [];
+  const since = now - 12 * 60 * 60 * 1000;
+  const night = actions.filter((entry) => Number(entry.at || 0) >= since);
+  const cfg = schedCfg(board);
+  const jobs = Array.isArray(cfg.jobs) ? cfg.jobs : [];
+  const lines = [];
+  lines.push(`# 焦点台晨报 · ${new Date(now).toLocaleString('zh-CN', { hour12: false })}`);
+  lines.push('');
+  lines.push('> 由主机自动刷新（每轮调度一次）。只写账本与动作日志里的事实；没发生的不会写。');
+  lines.push('');
+  lines.push('## 一句话');
+  const human = open.filter((item) => item.stall && item.stall.owner === 'human').length;
+  const auth = open.filter((item) => item.stall && item.stall.owner === 'authorization').length;
+  const machine = open.filter((item) => !item.stall || item.stall.owner === 'machine').length;
+  const queueNote =
+    jobs.length > 0 ? '（**队列有货却没人执行：浏览器标签没开或已关**）' : '';
+  lines.push(
+    `未收尾 ${open.length} 项：等你 ${human} · 等授权 ${auth} · 机器可动 ${machine}；待定 ${pending.length} 项；队列 ${jobs.length} 条${queueNote}。`,
+  );
+  lines.push('');
+  lines.push('## 昨夜动作（近 12 小时）');
+  if (night.length === 0) {
+    lines.push('- 没有动作记录。如果浏览器/宿主整夜没开，这是正常的：队列会冻结，不会烧 token。');
+  } else {
+    for (const entry of night.slice(-12)) {
+      const at = new Date(Number(entry.at || 0)).toLocaleTimeString('zh-CN', { hour12: false });
+      lines.push(`- ${at} ${entry.actor || '?'}/${entry.type || '?'} ${entry.itemId || ''} ${String(entry.result || entry.note || '').slice(0, 60)}`);
+    }
+  }
+  lines.push('');
+  lines.push('## 每条焦点现在的下一步');
+  for (const item of open) {
+    const mark = reviewMark(reviewState(item, now));
+    const owner = item.stall && item.stall.owner ? item.stall.owner : 'machine';
+    lines.push(`- **${item.id}** ${item.title}${mark ? ` （${mark}）` : ''}`);
+    lines.push(`  - 卡在：${owner}${item.stall && item.stall.note ? ` — ${textOf(item.stall.note).slice(0, 80)}` : ''}`);
+    lines.push(`  - 下一步：${textOf(item.next).slice(0, 160) || '（没写）'}`);
+  }
+  if (pending.length > 0) {
+    lines.push('');
+    lines.push('## 待定（搁置但没放弃）');
+    for (const item of pending) {
+      lines.push(`- ${item.id} ${item.title}${item.parkReason ? ` — ${textOf(item.parkReason).slice(0, 60)}` : ''}`);
+    }
+  }
+  lines.push('');
+  lines.push('## 今天建议先做三条');
+  const ranked = [...open]
+    .filter((item) => item.stall && (item.stall.owner === 'human' || item.stall.owner === 'authorization'))
+    .sort((a, b) => Number(a.updatedAt || 0) - Number(b.updatedAt || 0))
+    .slice(0, 3);
+  if (ranked.length === 0) lines.push('- 没有等人的条目；直接让机器跑一轮即可。');
+  else for (const item of ranked) lines.push(`- ${item.id}：${textOf(item.next).slice(0, 120) || item.title}`);
+  const file = briefPath();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `${lines.join('\n')}\n`, 'utf8');
+    return file;
+  } catch {
+    return '';
+  }
+}
+
 /** Markdown table the model echoes at the end of a reply. */
 function table(board, items, totalOpen) {
   if (items.length === 0) return '焦点台：当前没有未收尾项。';
@@ -4326,6 +4400,12 @@ function schedTick(now = Date.now()) {
   });
   board.sched = { ...cfg, seen, scan: scan.scan, runs, jobs: [...cfg.jobs, ...enqueued], lastTick: now };
   saveBoard(board);
+  // 顺手刷新晨报：望月早上打开就能看到夜里发生了什么（主机侧，不依赖浏览器）。
+  try {
+    writeMorningBrief(board, now);
+  } catch {
+    /* 晨报失败不影响调度 */
+  }
   return { enqueued: enqueued.length, jobs: enqueued, mode: cfg.mode, scan: scan.scan };
 }
 
@@ -4352,6 +4432,29 @@ function schedReport(jobId, result, note) {
 }
 
 /** 日志接口：?limit=50&item=f-21&actor=human */
+async function briefRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const board = loadBoard();
+  let file = briefPath();
+  try {
+    fs.statSync(file);
+  } catch {
+    file = writeMorningBrief(board);
+  }
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return sendJson(res, 200, { at: Date.now(), file: '', text: '晨报还没生成（等下一轮调度）。' });
+  }
+  if (textOf(new URL(req.url, 'http://127.0.0.1').searchParams.get('format')) === 'text') {
+    res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' });
+    res.end(text);
+    return;
+  }
+  return sendJson(res, 200, { at: Date.now(), file: '~/.dsh/focus-board/morning-brief.md', text });
+}
+
 async function actionsRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -4530,6 +4633,7 @@ export function apply(ctx) {
       return () => clearInterval(timer);
     });
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/diag`, handler: diagRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/brief`, handler: briefRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/status`, handler: statusRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/deploy`, handler: deployRoute }));
   }
