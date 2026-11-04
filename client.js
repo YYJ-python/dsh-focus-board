@@ -1192,7 +1192,11 @@ window.__ModuleLoader__.load({
             const data = await response.json();
             const cfg = (data && data.cfg) || {};
             if (!cfg.enabled) return;
-            const jobs = (cfg.jobs || []).slice().sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+            // 宿主自己执行的任务不在面板这边排队，直接跳过（否则会把它们误判成 dropped）。
+            const jobs = (cfg.jobs || [])
+              .filter((entry) => entry && entry.executor !== 'host')
+              .slice()
+              .sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
             const job = jobs[0];
             if (!job) return;
             const report = async (result, note) => {
@@ -1217,9 +1221,10 @@ window.__ModuleLoader__.load({
               );
               return;
             }
+            // 大方向默认由宿主自己发（不需要浏览器）；只在显式交回面板时才在这里处理。
             // 大方向：没有 item，直接按 direction 记录的目标会话发。
             // 它就是要发进「当前这条会话」，所以不能套下面「防自激」那条限制。
-            if (job.kind === 'direction') {
+            if (job.kind === 'direction' && job.executor !== 'host') {
               const dir =
                 (data.directions || []).find((entry) => entry && entry.id === job.directionId) || null;
               const text = String(job.prompt || (dir && dir.prompt) || '');

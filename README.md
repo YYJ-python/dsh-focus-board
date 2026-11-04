@@ -56,6 +56,10 @@ global sidebar as **焦点台 / Focus Board**.
   **Collisions are handled**: one run at a time, at least 10 minutes apart (five directions set to
   00:00 fire at 0:00 / 0:10 / 0:20 …), queued by their scheduled time; machine items are served
   least-recently-run first.
+- **Host-side executor.** At the scheduled moment the *host* opens the session and submits the prompt
+  itself (`sessionController`), so the browser tab does not need to be open; each direction gets its
+  own dedicated session on first run and reuses it. Set `hostExec:false` in the config to fall back to
+  panel execution. Re-judge / send / machine rounds still run through the panel.
 - **Machine lane (机机).** Work dispatched by a direction lands in its own tab (`lane:'auto'`), never
   in your to-do list, counts or morning advice. The machine drives it round by round (each round is a
   separate job, so several directions interleave). Caps: 6 rounds per item, 12 per day, and a stop

@@ -1226,6 +1226,101 @@ function autoMaintain(board, now = Date.now()) {
   return report;
 }
 
+/* ------------------------------------------------------------------ */
+/* 主机侧执行器（v0.69）：大方向到点后由宿主自己开会话、自己发提示词，   */
+/* 不再等浏览器面板。只有 direction 这一类先走主机（一天几条，可控），    */
+/* 其余（重新判断 / 发送 / 机机）仍由面板执行。                          */
+/* ------------------------------------------------------------------ */
+
+let pluginCtx = null;
+let hostBusy = false;
+
+function hostExecEnabled() {
+  const raw = pluginConfig();
+  // 默认开：不然「0 点自己跑」永远得有人守着页面。配置里写 hostExec:false 可关掉。
+  return raw.hostExec !== false;
+}
+
+/** 给一条大方向要一个属于它自己的会话（第一次用时创建，之后一直复用）。 */
+async function ensureDirectionSession(controller, board, dir) {
+  const existing = textOf(dir.hostSessionId);
+  if (existing) return existing;
+  const created = await controller.create({
+    cwd: configText('arrayRoot') || process.cwd(),
+  });
+  const sessionId = textOf(created && created.sessionId);
+  if (!sessionId) throw new Error('宿主没能建出会话');
+  const fresh = normalizeDirections(board.directions);
+  const target = fresh.find((entry) => entry.id === dir.id);
+  if (target) {
+    target.hostSessionId = sessionId;
+    board.directions = fresh;
+    saveBoard(board);
+  }
+  return sessionId;
+}
+
+/** 跑掉队首那条「该由主机执行」的大方向。一次只跑一条。 */
+async function hostDispatch() {
+  if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
+  const controller = pluginCtx.get('sessionController');
+  if (!controller || typeof controller.prompt !== 'function' || typeof controller.create !== 'function') {
+    return { ok: false, reason: '宿主没有 sessionController' };
+  }
+  hostBusy = true;
+  try {
+    const board = loadBoard();
+    const cfg = schedCfg(board);
+    const job = cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host');
+    if (!job) return { ok: true, ran: false };
+    const dirs = normalizeDirections(board.directions);
+    const dir = dirs.find((entry) => entry.id === job.directionId);
+    if (!dir) {
+      schedReport(job.id, 'dropped', '这条大方向已经不在了');
+      return { ok: true, ran: false };
+    }
+    let sessionId = '';
+    try {
+      sessionId = await ensureDirectionSession(controller, board, dir);
+    } catch (error) {
+      schedReport(job.id, 'failed', `建会话失败：${String((error && error.message) || error)}`);
+      return { ok: false, reason: 'create-failed' };
+    }
+    const text = textOf(job.prompt) || composeDirectionPrompt(dir, Date.now());
+    try {
+      // prompt 的第二个参数是必填的 AbortSignal：宿主这一发不设超时，给个不会中断的信号。
+      const signal = new AbortController().signal;
+      const result = await controller.prompt(
+        {
+          requestId: `fb-${job.id}-${Date.now()}`,
+          sessionId,
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        },
+        signal,
+      );
+      if (!result || result.accepted !== true) throw new Error('会话没有接收');
+      // 自愈：万一这一跳的 tick 抢在 create 之后把旧 board 写回去，这里补一次 hostSessionId。
+      const settled = loadBoard();
+      const settledDirs = normalizeDirections(settled.directions);
+      const settledDir = settledDirs.find((entry) => entry.id === dir.id);
+      if (settledDir && !settledDir.hostSessionId) {
+        settledDir.hostSessionId = sessionId;
+        settled.directions = settledDirs;
+        saveBoard(settled);
+      }
+      schedReport(job.id, 'done', `host:${sessionId}`);
+      logAction(loadBoard(), 'scheduler', 'host-prompt', { directionId: dir.id, sessionId });
+      return { ok: true, ran: true, directionId: dir.id, sessionId };
+    } catch (error) {
+      schedReport(job.id, 'failed', `宿主发不出去：${String((error && error.message) || error)}`);
+      return { ok: false, reason: 'prompt-failed' };
+    }
+  } finally {
+    hostBusy = false;
+  }
+}
+
 function openAction(board, args, sessionId, now) {
   const title = textOf(args.title);
   if (!title) return { ok: false, text: 'open 需要 title（一句话任务名）。' };
@@ -5250,6 +5345,7 @@ function normalizeDirections(raw) {
       enabled: entry.enabled !== false,
       schedule: normalizeDirectionSchedule(entry.schedule),
       sessionId: textOf(entry.sessionId),
+      hostSessionId: textOf(entry.hostSessionId),
       createdAt: Number(entry.createdAt || 0),
       updatedAt: Number(entry.updatedAt || 0),
       lastRunAt: Number(entry.lastRunAt || 0),
@@ -5352,6 +5448,7 @@ function publicDirections(board, now = Date.now()) {
       schedule: dir.schedule,
       scheduleLabel: directionScheduleText(dir.schedule),
       sessionId: dir.sessionId,
+      hostSessionId: dir.hostSessionId,
       createdAt: dir.createdAt,
       updatedAt: dir.updatedAt,
       lastRunAt: dir.lastRunAt,
@@ -5393,6 +5490,8 @@ function directionDue(board, cfg, now = Date.now()) {
       at: now,
       title: dir.title,
       sessionId: dir.sessionId,
+      // 谁去发：默认宿主自己发（不需要浏览器）；关掉 hostExec 才交回面板。
+      executor: hostExecEnabled() ? 'host' : 'client',
       prompt: composeDirectionPrompt(dir, now),
     });
     dir.lastRunAt = now;
@@ -5962,6 +6061,11 @@ async function schedRoute(req, res) {
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
   }
   if (body && body.tick === true) return sendJson(res, 200, { tick: schedTick(), cfg: schedCfg(loadBoard()) });
+  // 立刻让宿主跑一次「该由主机发的大方向」（不用等 60 秒那一跳，也方便自测）。
+  if (body && body.dispatch === true) {
+    const result = await hostDispatch();
+    return sendJson(res, 200, { dispatch: result, cfg: schedCfg(loadBoard()) });
+  }
   // 手动扫一次「新增回答 → 命中焦点」（只读探测，不看节奏限制，不产出 job）。
   if (body && body.scan === true) {
     const fresh = loadBoard();
@@ -6029,6 +6133,7 @@ export const name = NS;
 export const inject = ['tools', 'systemPrompt', 'webServer'];
 
 export function apply(ctx) {
+  pluginCtx = ctx;
   ctx.effect(() => ctx.tools.register(TOOL));
   ctx.effect(() => ctx.tools.register(GRANT_TOOL));
   ctx.effect(() => ctx.tools.register(LESSON_TOOL));
@@ -6133,6 +6238,12 @@ export function apply(ctx) {
           schedTick();
         } catch {
           /* 单轮失败不影响下一轮 */
+        }
+        // 大方向到点后由宿主自己发（不需要浏览器）；面板只负责其余动作。
+        try {
+          if (hostExecEnabled()) hostDispatch().catch(() => {});
+        } catch {
+          /* 宿主侧执行失败不拖垮调度 */
         }
       }, 60 * 1000);
       if (typeof timer.unref === 'function') timer.unref();
