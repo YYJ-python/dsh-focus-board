@@ -85,7 +85,8 @@ const RULES = `## 焦点台（Focus Board）
 25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
 26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
 27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
-28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。`;
+28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。
+29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -1369,6 +1370,54 @@ function autoMaintain(board, now = Date.now()) {
     board.tools = tools;
     report.changed = true;
     report.toolsRetired = retiredTools;
+  }
+
+  // 5) 授权：限时到期的自动退回「总是询问」（记录留着，机制不装死）。
+  try {
+    const store = loadGrants();
+    let fixed = 0;
+    for (const grant of store.grants) {
+      if (grant.mode !== 'timed') continue;
+      if (Number(grant.expiresAt || 0) > now) continue;
+      grant.mode = 'ask';
+      grant.expiresAt = 0;
+      grant.note = `${textOf(grant.note) ? `${textOf(grant.note)}；` : ''}限时到期，已自动退回总是询问`;
+      grant.updatedAt = now;
+      fixed += 1;
+    }
+    if (fixed) {
+      saveGrants(store);
+      report.grantsExpired = fixed;
+      report.changed = true;
+    }
+  } catch {
+    /* 授权库读写失败不影响别的台账 */
+  }
+
+  // 6) 凭证只做人能做的事：把「授权在引用、但取不到值」的条目点名，
+  //    值本身永远由人填（机器不猜、不写、不回显）。
+  try {
+    const store = loadGrants();
+    const missing = [];
+    for (const grant of store.grants) {
+      const ref = textOf(grant.secretRef);
+      if (!ref) continue;
+      const parsed = parseSecretRef(ref);
+      if (parsed.kind === 'note' || parsed.kind === 'none') continue;
+      if (secretPresence(parsed)) continue;
+      missing.push(`${grant.id}(${parsed.kind}:${parsed.target.slice(0, 40)})`);
+    }
+    report.secretsMissing = missing.length;
+    if (missing.length) {
+      const stamp = Number(board.secretsCheckAt || 0);
+      if (now - stamp > 6 * 60 * 60 * 1000) {
+        board.secretsCheckAt = now;
+        logAction(board, 'scheduler', 'secret-missing', { refs: missing.slice(0, 6) });
+        report.changed = true;
+      }
+    }
+  } catch {
+    /* 探测失败不影响别的台账 */
   }
 
   if (report.changed) {
@@ -3408,7 +3457,13 @@ function parseSecretRef(ref) {
 /** 只回答「机器现在能不能取到」，绝不把值读出来。 */
 function secretPresence(parsed) {
   try {
-    if (parsed.kind === 'env') return Boolean(process.env[parsed.target]);
+    if (parsed.kind === 'env') {
+      // 两处都算：进程环境，和焦点台自己的 secrets 文件（值平时就住在那）。
+      if (process.env[parsed.target]) return true;
+      const { map } = parseSecretFile();
+      const hit = map.get(parsed.target);
+      return Boolean(hit && String(hit).trim() !== '');
+    }
     if (parsed.kind === 'file') {
       const [pathPart, keyPart] = parsed.target.split('#');
       if (!pathPart) return false;
@@ -4779,6 +4834,17 @@ function customVars() {
 function secretsPayload() {
   const { map } = parseSecretFile();
   const meta = readMeta();
+  const custom = customVars();
+  const registered = new Set([...SECRET_KEYS.map((entry) => entry.key), ...custom.map((row) => row.key)]);
+  // 哪条授权在引用这个变量名：机器补链接，人只补值。
+  const byGrant = new Map();
+  for (const grant of loadGrants().grants) {
+    const parsed = parseSecretRef(grant.secretRef);
+    if (parsed.kind !== 'env') continue;
+    const key = parsed.target.toUpperCase();
+    if (!byGrant.has(key)) byGrant.set(key, []);
+    byGrant.get(key).push(grant.id);
+  }
   return {
     file: '~/.dsh/secrets/focus-board.env',
     rows: SECRET_KEYS.map((entry) => ({
@@ -4789,9 +4855,13 @@ function secretsPayload() {
       set: map.has(entry.key) && String(map.get(entry.key)).trim() !== '',
       updatedAt: (meta[entry.key] && meta[entry.key].at) || 0,
     })),
-    custom: customVars(),
+    custom,
     // 自动发现：从 env 文件里读到的变量名（值一律不读、不存、不回显）。
-    auto: normalizeSecretIndex(loadBoard().secretIndex),
+    auto: normalizeSecretIndex(loadBoard().secretIndex).map((row) => ({
+      ...row,
+      registered: registered.has(row.key),
+      usedBy: byGrant.get(row.key) || [],
+    })),
   };
 }
 

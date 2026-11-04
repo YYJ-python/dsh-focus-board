@@ -3286,20 +3286,24 @@ window.__ModuleLoader__.load({
               { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 } },
               ...(data.auto || []).map((row) =>
                 h(
-                  'span',
+                  'button',
                   {
                     key: row.key,
-                    title: row.source,
+                    type: 'button',
+                    title: `${row.source}${row.usedBy && row.usedBy.length ? ` · 被 ${row.usedBy.join('、')} 引用` : ''}${row.registered ? ' · 已登记' : ' · 点一下填到下面，只缺值'}`,
+                    onClick: () => setCustomKey(row.key),
                     style: {
                       fontSize: 11,
                       padding: '2px 8px',
                       borderRadius: 999,
-                      border: '1px solid var(--dsw-alias-border-l2)',
-                      color: 'var(--dsw-alias-label-secondary)',
+                      border: `1px solid ${row.registered ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-state-warn-primary)'}`,
+                      background: 'transparent',
+                      color: row.registered ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-primary)',
                       fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      cursor: 'pointer',
                     },
                   },
-                  row.key,
+                  row.usedBy && row.usedBy.length ? `${row.key} ·${row.usedBy.join(',')}` : row.key,
                 ),
               ),
             )
