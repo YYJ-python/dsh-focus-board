@@ -120,6 +120,21 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 大方向：留档 / 启停 / 删除 / 立即执行一次。 */
+    async function postDirection(payload) {
+      try {
+        const response = await fetch(`${API}directions`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      }
+    }
+
     async function getGrants() {
       try {
         const response = await fetch(`${API}grants`);
@@ -1182,9 +1197,29 @@ window.__ModuleLoader__.load({
               }
             };
             // 队首卡死会堵住整条队列：超过 30 分钟未执行的直接判 stale 出队。
-            if (Date.now() - Number(job.at || 0) > RUNNER_DEAD_JOB_MS) {
+            // 大方向例外：0 点排的活儿，人早上打开面板照样该跑（但超过一天就作废）。
+            const staleLimit = job.kind === 'direction' ? 24 * 60 * 60 * 1000 : RUNNER_DEAD_JOB_MS;
+            if (Date.now() - Number(job.at || 0) > staleLimit) {
               diag({ event: 'runner-stale', job: job.id, item: job.itemId });
-              await report('stale', '超过 30 分钟没被执行，判过期出队');
+              await report(
+                'stale',
+                job.kind === 'direction' ? '排了一整天都没被执行，作废' : '超过 30 分钟没被执行，判过期出队',
+              );
+              return;
+            }
+            // 大方向：没有 item，直接按 direction 记录的目标会话发。
+            // 它就是要发进「当前这条会话」，所以不能套下面「防自激」那条限制。
+            if (job.kind === 'direction') {
+              const dir =
+                (data.directions || []).find((entry) => entry && entry.id === job.directionId) || null;
+              const text = String(job.prompt || (dir && dir.prompt) || '');
+              if (!text) return report('skipped', '这条大方向没有提示词');
+              const target = String((dir && dir.sessionId) || props.sessionId || '');
+              if (!target) return report('skipped', '没有可用的会话');
+              diag({ event: 'runner-direction', job: job.id, direction: job.directionId, target });
+              await sendIntoSession(props, { sendSessionId: target }, text);
+              await report('done', 'direction');
+              say(`大方向已发起：「${(dir && dir.title) || job.directionId}」`);
               return;
             }
             const item = itemsRef.current.find((row) => row.id === job.itemId);
@@ -4103,6 +4138,426 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /**
+     * 大方向：人类留档一个目标（几个字就够）+ 一个运作时间。
+     * 到点由宿主排一条 direction 任务，面板把它发进会话 —— agent 自己调查（代码/文档/网络）、
+     * 列计划、用 focus 建焦点。它不改代码、不 push、不部署、不花钱。
+     */
+    function DirectionsPanel(props) {
+      const board = props.board;
+      const list = board && Array.isArray(board.directions) ? board.directions : [];
+      // 调度总开关关掉时大方向也不触发：这一点必须写在脸上，否则人会以为它坏了。
+      const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
+      const [mode, setMode] = React.useState('');
+      const [title, setTitle] = React.useState('');
+      const [prompt, setPrompt] = React.useState('');
+      const [type, setType] = React.useState('daily');
+      const [time, setTime] = React.useState('00:00');
+      const [weekdays, setWeekdays] = React.useState([1]);
+      const [intervalMin, setIntervalMin] = React.useState(180);
+      const [busy, setBusy] = React.useState(false);
+      const [runsOf, setRunsOf] = React.useState('');
+      const say = props.say || (() => {});
+      const refresh = props.refresh || (() => {});
+
+      const pad = (n) => String(n).padStart(2, '0');
+      const stampText = (at) => {
+        if (!at) return '';
+        const d = new Date(Number(at));
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      };
+      const untilText = (at) => {
+        if (!at) return '未排期';
+        const diff = Number(at) - Date.now();
+        if (diff <= 0) return '到点了，等下一轮调度';
+        const min = Math.round(diff / 60000);
+        if (min < 60) return `${min} 分钟后`;
+        const hours = Math.floor(min / 60);
+        if (hours < 48) return `${hours} 小时 ${min % 60} 分后`;
+        return `${Math.round(hours / 24)} 天后`;
+      };
+
+      const startNew = () => {
+        setMode('new');
+        setTitle('');
+        setPrompt('');
+        setType('daily');
+        setTime('00:00');
+        setWeekdays([1]);
+        setIntervalMin(180);
+      };
+      const startEdit = (dir) => {
+        setMode(dir.id);
+        setTitle(dir.title || '');
+        setPrompt(dir.prompt || '');
+        setType((dir.schedule && dir.schedule.type) || 'daily');
+        setTime((dir.schedule && dir.schedule.time) || '00:00');
+        setWeekdays((dir.schedule && dir.schedule.weekdays) || [1]);
+        setIntervalMin((dir.schedule && dir.schedule.intervalMin) || 180);
+      };
+
+      const save = async () => {
+        if (!title.trim()) return say('先给它一个名字');
+        if (!prompt.trim()) return say('先写一句大方向（几个字也行）');
+        setBusy(true);
+        const data = await postDirection({
+          action: 'save',
+          id: mode === 'new' ? '' : mode,
+          title: title.trim(),
+          prompt: prompt.trim(),
+          schedule: { type, time, weekdays, intervalMin },
+          sessionId: props.sessionId || '',
+        });
+        setBusy(false);
+        if (!data) return say('保存失败（多半是 Host 还没重载）');
+        say(`已留档大方向「${title.trim()}」`);
+        setMode('');
+        refresh();
+      };
+      const act = async (payload, note) => {
+        setBusy(true);
+        const data = await postDirection(payload);
+        setBusy(false);
+        if (!data) return say('操作没成功');
+        say(note || '已更新');
+        refresh();
+      };
+
+      const weekdayButtons = [1, 2, 3, 4, 5, 6, 7].map((day) =>
+        h(
+          'button',
+          {
+            key: day,
+            type: 'button',
+            onClick: () =>
+              setWeekdays((prev) =>
+                prev.includes(day) ? prev.filter((value) => value !== day) : [...prev, day].sort((a, b) => a - b),
+              ),
+            style: {
+              ...BUTTON_STYLE,
+              padding: '2px 8px',
+              border: `1px solid ${weekdays.includes(day) ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+              color: weekdays.includes(day) ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          `周${'一二三四五六日'[day - 1]}`,
+        ),
+      );
+
+      const form = h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+            padding: 12,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            borderRadius: 10,
+            background: 'var(--dsw-alias-bg-layer-2)',
+          },
+        },
+        h('div', { style: { fontSize: 13, fontWeight: 600 } }, mode === 'new' ? '新增大方向' : '编辑大方向'),
+        h(
+          'label',
+          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+          '名字（只是给你自己看的）',
+        ),
+        h('input', {
+          value: title,
+          onChange: (event) => setTitle(event.target.value),
+          placeholder: '例如：UI 持续升级',
+          style: {
+            padding: '6px 8px',
+            borderRadius: 6,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-base)',
+            color: 'var(--dsw-alias-label-primary)',
+            fontFamily: 'inherit',
+            fontSize: 13,
+          },
+        }),
+        h(
+          'label',
+          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+          '大方向（留档原文，几个字就够：调查与拆解由焦点台自己补）',
+        ),
+        h('textarea', {
+          value: prompt,
+          onChange: (event) => setPrompt(event.target.value),
+          rows: 4,
+          placeholder: '例如：ui持续升级',
+          style: {
+            padding: '6px 8px',
+            borderRadius: 6,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-base)',
+            color: 'var(--dsw-alias-label-primary)',
+            fontFamily: 'inherit',
+            fontSize: 13,
+            resize: 'vertical',
+          },
+        }),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
+          h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '频率'),
+          ...['daily', 'weekly', 'interval'].map((key) =>
+            h(
+              'button',
+              {
+                key,
+                type: 'button',
+                onClick: () => setType(key),
+                style: {
+                  ...BUTTON_STYLE,
+                  border: `1px solid ${type === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                  color: type === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              key === 'daily' ? '每天' : key === 'weekly' ? '每周' : '每隔',
+            ),
+          ),
+        ),
+        type === 'interval'
+          ? h(
+              'div',
+              { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
+              h('input', {
+                type: 'number',
+                min: 30,
+                max: 1440,
+                value: intervalMin,
+                onChange: (event) => setIntervalMin(Number(event.target.value) || 180),
+                style: {
+                  width: 90,
+                  padding: '4px 6px',
+                  borderRadius: 6,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-base)',
+                  color: 'var(--dsw-alias-label-primary)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                },
+              }),
+              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '分钟一次（最少 30）'),
+            )
+          : h(
+              'div',
+              { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
+              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '几点'),
+              h('input', {
+                type: 'time',
+                value: time,
+                onChange: (event) => setTime(event.target.value || '00:00'),
+                style: {
+                  padding: '4px 6px',
+                  borderRadius: 6,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-base)',
+                  color: 'var(--dsw-alias-label-primary)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                },
+              }),
+              type === 'weekly' ? h('span', { style: { display: 'flex', gap: 4 } }, ...weekdayButtons) : null,
+            ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8 } },
+          h('button', { type: 'button', onClick: save, disabled: busy, style: { ...BUTTON_STYLE, fontWeight: 600 } }, busy ? '保存中…' : '保存'),
+          h('button', { type: 'button', onClick: () => setMode(''), style: BUTTON_STYLE }, '取消'),
+        ),
+      );
+
+      const cards = list.map((dir) => {
+        const openRuns = runsOf === dir.id;
+        return h(
+          'div',
+          {
+            key: dir.id,
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              padding: 12,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              borderRadius: 10,
+              background: dir.enabled ? 'var(--dsw-alias-bg-layer-1)' : 'var(--dsw-alias-bg-layer-2)',
+              opacity: dir.enabled ? 1 : 0.7,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, dir.id),
+            h('span', { style: { fontSize: 14, fontWeight: 600 } }, dir.title),
+            h(
+              'span',
+              {
+                style: {
+                  fontSize: 11,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              dir.scheduleLabel,
+            ),
+            dir.pending
+              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)' } }, '已排队，等面板发出')
+              : h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  dir.enabled ? `下次 ${untilText(dir.nextAt)}` : '已暂停',
+                ),
+            dir.lastRunAt
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  `上次 ${stampText(dir.lastRunAt)} ${dir.lastResult || ''}`,
+                )
+              : null,
+          ),
+          h(
+            'div',
+            {
+              style: {
+                fontSize: 12,
+                lineHeight: 1.5,
+                color: 'var(--dsw-alias-label-primary)',
+                whiteSpace: 'pre-wrap',
+                maxHeight: 90,
+                overflowY: 'auto',
+                padding: '6px 8px',
+                borderRadius: 6,
+                background: 'var(--dsw-alias-bg-base)',
+                border: '1px solid var(--dsw-alias-border-l1)',
+              },
+            },
+            dir.prompt || '（还没有提示词）',
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                onClick: async () => {
+                  setBusy(true);
+                  const data = await postDirection({ action: 'run', id: dir.id });
+                  setBusy(false);
+                  if (!data) return say('排队失败（Host 没重载？）');
+                  say(
+                    data.queued
+                      ? `「${dir.title}」已排队，15 秒内由焦点台面板发出去`
+                      : data.note || '已经有一轮在队列里',
+                  );
+                  refresh();
+                },
+                style: { ...BUTTON_STYLE, fontWeight: 600 },
+              },
+              '立即执行一次',
+            ),
+            h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () =>
+                  act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
+                style: BUTTON_STYLE,
+              },
+              dir.enabled ? '⏸ 暂停' : '▶ 启用',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => setRunsOf(openRuns ? '' : dir.id),
+                style: BUTTON_STYLE,
+              },
+              `运行记录 ${(dir.runs || []).length}`,
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => {
+                  if (!window.confirm(`删除大方向「${dir.title}」？留档的提示词也会一起删掉。`)) return;
+                  act({ action: 'delete', id: dir.id }, '已删除');
+                },
+                style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
+              },
+              '删除',
+            ),
+          ),
+          openRuns && (dir.runs || []).length
+            ? h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 3,
+                    fontSize: 11,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  },
+                },
+                ...(dir.runs || []).map((run, index) =>
+                  h(
+                    'div',
+                    { key: `${run.at}-${index}` },
+                    `${stampText(run.at)} · ${run.kind || ''}${run.result ? `:${run.result}` : ''}${run.note ? ` · ${run.note}` : ''}`,
+                  ),
+                ),
+              )
+            : null,
+        );
+      });
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h(
+          'div',
+          {
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          h('div', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } }, '大方向 = 一句话目标 + 一个运作时间'),
+          '到点焦点台会把这段提示词发进会话，由 agent 自己去找活干：先调查项目文档与代码、需要时查网络，再列出计划、用 focus 建焦点让你拍板。它不会自己改代码、push、部署、写生产库或花钱 —— 那些写进焦点等你授权。',
+          schedOff
+            ? h(
+                'div',
+                { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary)' } },
+                '注意：调度总开关现在是「暂停」，大方向也不会触发。要它跑就去「调度」页打开。',
+              )
+            : null,
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '执行需要焦点台面板开着（任务由页面消费）；浏览器关着时它会一直排队，不会静默丢掉。',
+          ),
+        ),
+        mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
+        list.length
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
+          : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，设成每天 00:00。'),
+      );
+    }
+
     function FocusPanel(props) {
       const [board, setBoard, refresh] = useBoard();
       const [notice, setNotice] = React.useState('');
@@ -5328,11 +5783,13 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...['items', 'directions', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
             const active = view === key;
             const label =
               key === 'items'
                 ? `焦点 ${latest.length}`
+                : key === 'directions'
+                  ? `大方向 ${(board && Array.isArray(board.directions) ? board.directions.length : 0)}`
                 : key === 'pending'
                   ? `待定 ${(board && Array.isArray(board.pending) ? board.pending.length : 0)}`
                 : key === 'deploy'
@@ -5372,7 +5829,7 @@ window.__ModuleLoader__.load({
             );
           }),
         ),
-        view === 'grants' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
           ? h(
               'div',
               {
@@ -5390,6 +5847,8 @@ window.__ModuleLoader__.load({
               },
               view === 'sched'
                 ? h(SchedPanel)
+                : view === 'directions'
+                  ? h(DirectionsPanel, { board: board, say: say, refresh: refresh, sessionId: props.sessionId })
                 : view === 'pending'
                   ? h(PendingPanel, { board: board })
                 : view === 'deploy'

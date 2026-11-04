@@ -50,8 +50,13 @@ global sidebar as **焦点台 / Focus Board**.
   item's keywords (id, artifact filenames, Chinese 4–6 character phrases, with the trailing ledger
   table removed as noise), and only re-judges the items an answer actually mentions. Prompts the
   plugin itself sent are ignored, so it cannot wake itself.
-- **Sub-boards:** items / pending ideas / deploy / human-only work / Gitee / scheduler / grants /
-  credentials / habits / outline.
+- **Big directions (大方向).** Archive a one-line goal — "keep upgrading the UI" is enough — plus a
+  schedule (daily / weekly / every N minutes). When the time comes the board sends a composed prompt
+  into the session: investigate first (project docs & code, DSH memory, web), then turn the plan into
+  focus items for you to decide. It never edits code, pushes, deploys, writes production or spends on
+  its own — those go into an item and wait for authorization.
+- **Sub-boards:** items / directions / pending ideas / deploy / human-only work / Gitee / scheduler /
+  grants / credentials / habits / outline.
 
 ## Tools
 

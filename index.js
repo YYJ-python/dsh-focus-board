@@ -140,7 +140,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'items']);
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'items']);
     const extras = {};
     for (const [key, value] of Object.entries(data)) {
       if (!known.has(key)) extras[key] = value;
@@ -151,6 +151,9 @@ function loadBoard() {
       loop: data.loop && typeof data.loop === 'object' ? data.loop : null,
       choiceLog: Array.isArray(data.choiceLog) ? data.choiceLog : [],
       items: data.items.filter((item) => item && typeof item.id === 'string'),
+      // 大方向：人类留档的目标 + 运作时间（到点由调度器排 direction 任务）。
+      directions: normalizeDirections(data.directions),
+      dirSeq: Number.isFinite(Number(data.dirSeq)) ? Number(data.dirSeq) : 0,
       ...extras,
     };
   } catch {
@@ -354,6 +357,22 @@ function writeMorningBrief(board, now = Date.now()) {
     lines.push('## 待定（搁置但没放弃）');
     for (const item of pending) {
       lines.push(`- ${item.id} ${item.title}${item.parkReason ? ` — ${textOf(item.parkReason).slice(0, 60)}` : ''}`);
+    }
+  }
+  // 大方向：人留档的目标到点有没有跑、下一轮什么时候 —— 早上第一眼就该看到。
+  const dirs = publicDirections(board, now);
+  if (dirs.length > 0) {
+    lines.push('');
+    lines.push('## 大方向（留档的目标 + 运作时间）');
+    for (const dir of dirs) {
+      const nextText = dir.pending
+        ? '已排队，等面板发出'
+        : dir.enabled && dir.nextAt
+          ? new Date(Number(dir.nextAt)).toLocaleString('zh-CN', { hour12: false })
+          : '已暂停';
+      lines.push(
+        `- ${dir.id}「${dir.title}」${dir.scheduleLabel} · 下次 ${nextText}${dir.lastResult ? ` · 上次 ${dir.lastResult}` : ''}`,
+      );
     }
   }
   lines.push('');
@@ -1642,6 +1661,19 @@ function panelPayload() {
           : null,
       };
     }),
+    // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
+    directions: publicDirections(board, now),
+    // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
+    sched: (() => {
+      const raw = board.sched && typeof board.sched === 'object' ? board.sched : {};
+      const jobs = Array.isArray(raw.jobs) ? raw.jobs : [];
+      return {
+        enabled: raw.enabled !== false,
+        jobs: jobs.length,
+        directionJobs: jobs.filter((job) => job && job.kind === 'direction').length,
+        lastTick: Number(raw.lastTick || 0),
+      };
+    })(),
     graph: {
       nodes: open.slice(0, 60).map((item) => ({
         id: item.id,
@@ -4260,6 +4292,346 @@ async function rejudgeRoute(req, res) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 大方向（v0.63）：人类留档的目标提示词 + 运作时间。                    */
+/* 到点由宿主排一条 direction 任务，客户端把这段提示词发进会话；           */
+/* agent 据此调查（文档+代码 / 网络）→ 列计划 → 用 focus 工具建焦点。      */
+/* 它自己不改代码、不 push、不部署、不写生产库、不花钱 —— 都写进焦点等人。  */
+/* ------------------------------------------------------------------ */
+
+const DIRECTION_TYPES = new Set(['daily', 'weekly', 'interval']);
+const DIRECTION_MAX = 20;
+const DIRECTION_PER_TICK = 2;
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+/** 本地日历日（宿主就跑在望月自己机器上，本地时区就是他要的时区）。 */
+function localDayKey(now) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function localMinutes(now) {
+  const date = new Date(now);
+  return date.getHours() * 60 + date.getMinutes();
+}
+
+/** ISO 周几：周一 1 … 周日 7。 */
+function localWeekday(now) {
+  const day = new Date(now).getDay();
+  return day === 0 ? 7 : day;
+}
+
+function clockMinutes(text) {
+  const matched = /^(\d{1,2}):(\d{2})$/.exec(textOf(text));
+  if (!matched) return -1;
+  const hours = Number(matched[1]);
+  const minutes = Number(matched[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return -1;
+  return hours * 60 + minutes;
+}
+
+function normalizeDirectionSchedule(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const type = DIRECTION_TYPES.has(textOf(src.type)) ? textOf(src.type) : 'daily';
+  const minutes = clockMinutes(src.time);
+  const weekdays = (Array.isArray(src.weekdays) ? src.weekdays : [])
+    .map((value) => Number(value))
+    .filter((value) => value >= 1 && value <= 7);
+  return {
+    type,
+    time: minutes >= 0 ? `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)}` : '00:00',
+    // 每周几一条都没选就兜底周一：宁可少跑，也别留一条永不触发的记录。
+    weekdays: weekdays.length ? [...new Set(weekdays)].sort((a, b) => a - b) : [1],
+    intervalMin: Math.max(30, Math.min(1440, Number(src.intervalMin) || 180)),
+  };
+}
+
+function normalizeDirections(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry) => entry && typeof entry.id === 'string')
+    .slice(0, DIRECTION_MAX)
+    .map((entry) => ({
+      id: entry.id,
+      title: textOf(entry.title).slice(0, 120),
+      prompt: textOf(entry.prompt).slice(0, 8000),
+      enabled: entry.enabled !== false,
+      schedule: normalizeDirectionSchedule(entry.schedule),
+      sessionId: textOf(entry.sessionId),
+      createdAt: Number(entry.createdAt || 0),
+      updatedAt: Number(entry.updatedAt || 0),
+      lastRunAt: Number(entry.lastRunAt || 0),
+      lastRunDay: textOf(entry.lastRunDay),
+      lastResult: textOf(entry.lastResult).slice(0, 200),
+      runs: Array.isArray(entry.runs) ? entry.runs.slice(-20) : [],
+    }));
+}
+
+const WEEKDAY_CN = ['一', '二', '三', '四', '五', '六', '日'];
+
+function directionScheduleText(schedule) {
+  const s = normalizeDirectionSchedule(schedule);
+  if (s.type === 'interval') {
+    return s.intervalMin >= 60 && s.intervalMin % 60 === 0
+      ? `每 ${s.intervalMin / 60} 小时`
+      : `每 ${s.intervalMin} 分钟`;
+  }
+  if (s.type === 'weekly') {
+    return `每周${s.weekdays.map((day) => WEEKDAY_CN[day - 1]).join('、')} ${s.time}`;
+  }
+  return `每天 ${s.time}`;
+}
+
+/** 下一次该跑的时间（给面板显示 + 排序用；过期未跑就是「现在」）。 */
+function directionNextAt(dir, now) {
+  const s = dir.schedule;
+  if (s.type === 'interval') {
+    const base = Number(dir.lastRunAt || dir.createdAt || 0);
+    if (!base) return now;
+    const next = base + s.intervalMin * 60 * 1000;
+    return next <= now ? now : next;
+  }
+  const target = clockMinutes(s.time);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const todayAt = today.getTime() + target * 60 * 1000;
+  const todayOk = s.type === 'weekly' ? s.weekdays.includes(localWeekday(now)) : true;
+  if (todayOk && todayAt > now) return todayAt;
+  if (todayOk && dir.lastRunDay !== localDayKey(now)) return now;
+  // 今天这个点已经过了（或者今天不在每周几里）：往后找最近的那一天。
+  for (let step = 1; step <= 8; step += 1) {
+    const day = new Date(today.getTime());
+    day.setDate(day.getDate() + step);
+    if (s.type === 'weekly' && !s.weekdays.includes(day.getDay() === 0 ? 7 : day.getDay())) continue;
+    return day.getTime() + target * 60 * 1000;
+  }
+  return now + 24 * 60 * 60 * 1000;
+}
+
+function directionIsDue(dir, now) {
+  const s = dir.schedule;
+  if (s.type === 'interval') {
+    const base = Number(dir.lastRunAt || dir.createdAt || 0);
+    if (!base) return false;
+    return now - base >= s.intervalMin * 60 * 1000;
+  }
+  // 同日只跑一次：哪怕上一轮失败也不在当天反复重试（否则就是 60 秒一次的空转）。
+  if (dir.lastRunDay === localDayKey(now)) return false;
+  if (s.type === 'weekly' && !s.weekdays.includes(localWeekday(now))) return false;
+  return localMinutes(now) >= clockMinutes(s.time);
+}
+
+/**
+ * 发给 agent 的那段提示词。留档原文一字不动地夹在中间，前后是「怎么干活」的硬约束。
+ * 计划列表不在这里硬性解析：agent 有 focus 工具，直接让它把计划落成焦点条目，
+ * 这样计划自然带 id / stall / next / plan，和账本其余部分同构。
+ */
+function composeDirectionPrompt(dir, now) {
+  const day = localDayKey(now);
+  const brief = dir.prompt.replace(/\s+/g, ' ').trim();
+  return [
+    `【大方向 ${dir.id}】${dir.title}`,
+    '',
+    `这是我给你留档的大方向（${day} 这一轮）：${brief}`,
+    '',
+    '它可能只有几个字。具体指什么，你自己去查出来（项目文档与代码、DSH 记忆、网络资料都算依据），不要拿这句话回来问我「你指的是哪个页面 / 哪一块」——',
+    '先把这方向对应的范围定位清楚，再往下走。',
+    '',
+    '——',
+    '本轮按这个顺序做，别跳步：',
+    '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
+    '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
+    "3. 按计划在账本里落条目：用 focus open 为每个计划项建焦点（stall 按实际卡点填、next 写清下一步、plan 写清步骤链）；要我拍板的用 kind:'choice' + options。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。",
+    '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
+    '5. 本轮只做调查 + 列计划 + 落焦点，不改代码、不 push、不部署、不写生产库、不花钱；真要动这些，写进焦点等我授权。',
+    '6. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
+  ].join('\n');
+}
+
+function publicDirections(board, now = Date.now()) {
+  const jobs = Array.isArray(board && board.sched && board.sched.jobs) ? board.sched.jobs : [];
+  const pending = new Set(jobs.filter((job) => job && job.kind === 'direction').map((job) => job.directionId));
+  return normalizeDirections(board && board.directions)
+    .map((dir) => ({
+      id: dir.id,
+      title: dir.title,
+      prompt: dir.prompt,
+      enabled: dir.enabled,
+      schedule: dir.schedule,
+      scheduleLabel: directionScheduleText(dir.schedule),
+      sessionId: dir.sessionId,
+      createdAt: dir.createdAt,
+      updatedAt: dir.updatedAt,
+      lastRunAt: dir.lastRunAt,
+      lastRunDay: dir.lastRunDay,
+      lastResult: dir.lastResult,
+      nextAt: dir.enabled ? directionNextAt(dir, now) : 0,
+      pending: pending.has(dir.id),
+      runs: dir.runs.slice(-8).reverse(),
+    }))
+    .sort((a, b) => Number(a.nextAt || 0) - Number(b.nextAt || 0));
+}
+
+/**
+ * 到点了就排一条 direction 任务。返回新的 directions 与 jobs —— 由 schedTick 落盘。
+ * 一天最多起两条，避免五条大方向全卡在 0 点同一秒往会话里灌提示词。
+ */
+function directionDue(board, cfg, now = Date.now()) {
+  const dirs = normalizeDirections(board && board.directions);
+  const jobs = [];
+  const pending = new Set(
+    (cfg && Array.isArray(cfg.jobs) ? cfg.jobs : [])
+      .filter((job) => job && job.kind === 'direction')
+      .map((job) => job.directionId),
+  );
+  for (const dir of dirs) {
+    if (jobs.length >= DIRECTION_PER_TICK) break;
+    if (!dir.enabled || !dir.prompt) continue;
+    if (pending.has(dir.id)) continue;
+    if (!directionIsDue(dir, now)) continue;
+    const jobId = `j-${Number((cfg && cfg.seq) || 0) + jobs.length + 1}`;
+    jobs.push({
+      id: jobId,
+      kind: 'direction',
+      directionId: dir.id,
+      at: now,
+      title: dir.title,
+      sessionId: dir.sessionId,
+      prompt: composeDirectionPrompt(dir, now),
+    });
+    dir.lastRunAt = now;
+    dir.lastRunDay = localDayKey(now);
+    dir.lastResult = 'queued';
+    dir.runs = [...dir.runs, { at: now, kind: 'queued', jobId }].slice(-20);
+  }
+  return { directions: dirs, jobs };
+}
+
+async function directionRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const board = loadBoard();
+  const now = Date.now();
+  if (req.method === 'GET') {
+    return sendJson(res, 200, {
+      directions: publicDirections(board, now),
+      sched: { enabled: !(board.sched && board.sched.enabled === false) },
+    });
+  }
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const action = textOf(body && body.action) || 'save';
+  const dirs = normalizeDirections(board.directions);
+  const reply = (payload) =>
+    sendJson(res, 200, {
+      ok: true,
+      ...payload,
+      directions: publicDirections({ ...board, directions: dirs }, now),
+      sched: { enabled: !(board.sched && board.sched.enabled === false) },
+    });
+
+  if (action === 'save') {
+    const id = textOf(body.id);
+    const title = textOf(body.title).slice(0, 120);
+    const prompt = textOf(body.prompt).slice(0, 8000);
+    if (!title) return sendJson(res, 400, { error: '大方向得有个标题' });
+    let dir = id ? dirs.find((entry) => entry.id === id) : null;
+    if (id && !dir) return sendJson(res, 404, { error: 'unknown direction' });
+    const created = !dir;
+    if (!dir) {
+      if (dirs.length >= DIRECTION_MAX) return sendJson(res, 400, { error: `最多留档 ${DIRECTION_MAX} 条大方向` });
+      board.dirSeq = Number(board.dirSeq || 0) + 1;
+      dir = {
+        id: `d-${board.dirSeq}`,
+        createdAt: now,
+        updatedAt: now,
+        enabled: true,
+        lastRunAt: 0,
+        lastRunDay: '',
+        lastResult: '',
+        runs: [],
+      };
+      dirs.push(dir);
+    }
+    dir.title = title;
+    dir.prompt = prompt;
+    dir.schedule = normalizeDirectionSchedule(body.schedule);
+    dir.sessionId = textOf(body.sessionId) || dir.sessionId || '';
+    if (body.enabled !== undefined) dir.enabled = Boolean(body.enabled);
+    // 新建当天若「今天这个点已经过了」，就别立刻补跑：傍晚存一条「每天 0 点」，
+    // 不该在保存的那一秒静默花掉一轮 token。明天按点开始；今天想跑就点「立即执行一次」。
+    if (created && dir.schedule.type !== 'interval') {
+      const clock = clockMinutes(dir.schedule.time);
+      const todayOk = dir.schedule.type !== 'weekly' || dir.schedule.weekdays.includes(localWeekday(now));
+      if (todayOk && localMinutes(now) >= clock) dir.lastRunDay = localDayKey(now);
+    }
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'human', 'direction-save', { directionId: dir.id, title: dir.title });
+    return reply({ id: dir.id });
+  }
+
+  const dir = dirs.find((entry) => entry.id === textOf(body.id));
+  if (!dir) return sendJson(res, 404, { error: 'unknown direction' });
+
+  if (action === 'toggle') {
+    dir.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    return reply({ id: dir.id, enabled: dir.enabled });
+  }
+
+  if (action === 'delete') {
+    board.directions = dirs.filter((entry) => entry.id !== dir.id);
+    // 就地删掉，别让下面 reply() 里闭包捕获的 dirs 还带着它。
+    const at = dirs.indexOf(dir);
+    if (at >= 0) dirs.splice(at, 1);
+    saveBoard(board);
+    logAction(board, 'human', 'direction-delete', { directionId: dir.id, title: dir.title });
+    return reply({ deleted: dir.id });
+  }
+
+  if (action === 'run') {
+    if (!dir.prompt) return sendJson(res, 400, { error: '先写提示词，再执行' });
+    const cfg = schedCfg(board);
+    if (cfg.jobs.some((job) => job.kind === 'direction' && job.directionId === dir.id)) {
+      return reply({ queued: false, note: '这条已经有一轮在队列里，等它先发出去' });
+    }
+    cfg.seq += 1;
+    const jobId = `j-${cfg.seq}`;
+    cfg.jobs.push({
+      id: jobId,
+      kind: 'direction',
+      directionId: dir.id,
+      at: now,
+      title: dir.title,
+      sessionId: dir.sessionId,
+      prompt: composeDirectionPrompt(dir, now),
+    });
+    dir.lastRunAt = now;
+    dir.lastRunDay = localDayKey(now);
+    dir.lastResult = 'queued(manual)';
+    dir.runs = [...dir.runs, { at: now, kind: 'queued', jobId, manual: true }].slice(-20);
+    board.directions = dirs;
+    const raw = board.sched && typeof board.sched === 'object' ? board.sched : {};
+    board.sched = { ...raw, jobs: cfg.jobs, seq: cfg.seq };
+    saveBoard(board);
+    logAction(board, 'human', 'direction-run', { directionId: dir.id, jobId });
+    return reply({ queued: true, jobId });
+  }
+
+  return sendJson(res, 400, { error: `unknown action ${action}` });
+}
+
+/* ------------------------------------------------------------------ */
 /* 调度器：唯一的「什么时候该跑什么」的权威                              */
 /* 宿主决定该跑哪些动作（重新判断 / 发送），客户端只是执行器并回报结果；   */
 /* 每条都受「最小间隔 + 每小时上限 + 同一代去重」约束，从根上防自激循环。  */
@@ -4319,10 +4691,26 @@ function runsWithinHour(run, now) {
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
+  // 大方向：到点就是到点 —— 不受下面 tickSec 节奏拖累（0 点不能拖到 1 点才发）。
+  // 判定与排队都在这里做完，落盘由下面每个分支的 saveBoard 负责。
+  const dir = directionDue(board, cfg, now);
+  board.directions = dir.directions;
+  if (dir.jobs.length) {
+    cfg.seq = Number(cfg.seq || 0) + dir.jobs.length;
+    cfg.jobs = [...cfg.jobs, ...dir.jobs];
+    logAction(board, 'scheduler', 'direction-queued', {
+      jobs: dir.jobs.map((job) => `${job.id}:${job.directionId}`),
+    });
+  }
   if (!cfg.enabled) {
     board.sched = { ...cfg, lastTick: now };
     saveBoard(board);
-    return { enqueued: 0, jobs: [], mode: cfg.mode, skipped: '调度已暂停' };
+    return {
+      enqueued: dir.jobs.length,
+      jobs: dir.jobs,
+      mode: cfg.mode,
+      skipped: '调度已暂停',
+    };
   }
   // 不着急：没到下一次盘点就什么都不做（白天 5 分钟一次、夜里 1 小时一次）
   if (now - cfg.lastTick < cfg.tickSec * 1000) {
@@ -4335,8 +4723,16 @@ function schedTick(now = Date.now()) {
     } else if (!lastMode) {
       board.sched = { ...cfg, lastMode: cfg.mode };
       saveBoard(board);
+    } else if (dir.jobs.length) {
+      board.sched = { ...cfg };
+      saveBoard(board);
     }
-    return { enqueued: 0, jobs: [], mode: cfg.mode, skipped: `未到盘点时间（每 ${cfg.tickSec}s）` };
+    return {
+      enqueued: dir.jobs.length,
+      jobs: dir.jobs,
+      mode: cfg.mode,
+      skipped: `未到盘点时间（每 ${cfg.tickSec}s）`,
+    };
   }
   const open = board.items.filter((item) => isOpen(item));
   const scan = scanAnswers(board, open, now);
@@ -4406,7 +4802,12 @@ function schedTick(now = Date.now()) {
   } catch {
     /* 晨报失败不影响调度 */
   }
-  return { enqueued: enqueued.length, jobs: enqueued, mode: cfg.mode, scan: scan.scan };
+  return {
+    enqueued: enqueued.length + dir.jobs.length,
+    jobs: [...dir.jobs, ...enqueued],
+    mode: cfg.mode,
+    scan: scan.scan,
+  };
 }
 
 /** 客户端执行完回报：清掉 job，记一次 run（含代次，供去重）。 */
@@ -4416,6 +4817,27 @@ function schedReport(jobId, result, note) {
   const job = cfg.jobs.find((entry) => entry.id === jobId);
   if (!job) return { ok: false, reason: 'job 已不在队列' };
   const now = Date.now();
+  // 大方向：它没有 item，结果写回那条方向自己的运行记录，别污染 item runs。
+  if (job.kind === 'direction') {
+    const dirs = normalizeDirections(board.directions);
+    const dir = dirs.find((entry) => entry.id === job.directionId);
+    if (dir) {
+      dir.lastResult = textOf(result) + (textOf(note) ? `:${textOf(note).slice(0, 80)}` : '');
+      dir.runs = [
+        ...dir.runs,
+        { at: now, kind: 'done', result: textOf(result), note: textOf(note).slice(0, 120) },
+      ].slice(-20);
+      dir.updatedAt = now;
+    }
+    board.directions = dirs;
+    board.sched = { ...cfg, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+    logAction(board, 'scheduler', `direction-${textOf(result) || 'done'}`, {
+      directionId: job.directionId,
+      note: textOf(note).slice(0, 120),
+    });
+    saveBoard(board);
+    return { ok: true, direction: dir || null, mode: cfg.mode };
+  }
   const runs = { ...cfg.runs };
   const run = runs[job.itemId] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '' };
   runs[job.itemId] = {
@@ -4472,7 +4894,8 @@ async function schedRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   if (req.method === 'GET') {
     const board = loadBoard();
-    return sendJson(res, 200, { cfg: schedCfg(board) });
+    // 客户端执行 direction 任务时要用到这里的目标会话与标题，所以随队列一起下发。
+    return sendJson(res, 200, { cfg: schedCfg(board), directions: publicDirections(board) });
   }
   let body = {};
   try {
@@ -4605,6 +5028,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/rejudge`, handler: rejudgeRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
+    // 大方向：人类留档的目标 + 运作时间（到点自动发起一轮调查 → 计划 → 落焦点）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/directions`, handler: directionRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/actions`, handler: actionsRoute }));
     // 调度器：只产出「该跑什么」的队列，由客户端执行；节流全在这里管。
     // 调度器：每 60s 醒一次，但是否真的盘点由 schedTick 按当期节奏（白天 5 分钟 / 夜里 1 小时）决定。
