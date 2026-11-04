@@ -143,7 +143,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'tools', 'toolSeq', 'items']);
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'tools', 'toolSeq', 'secretIndex', 'items']);
     const extras = {};
     for (const [key, value] of Object.entries(data)) {
       if (!known.has(key)) extras[key] = value;
@@ -163,6 +163,8 @@ function loadBoard() {
       // 工具：CLI / MCP / 脚本 / 插件自带能力的留档。
       tools: normalizeTools(data.tools),
       toolSeq: Number.isFinite(Number(data.toolSeq)) ? Number(data.toolSeq) : 0,
+      // 凭证索引：自动发现的环境变量名（只有名字，没有值）。
+      secretIndex: Array.isArray(data.secretIndex) ? data.secretIndex.slice(-200) : [],
       ...extras,
     };
   } catch {
@@ -601,7 +603,7 @@ function enforceMachineLane(item) {
 
 const LESSON_MAX = 300;
 const LESSON_DIGEST = 8;
-const LESSON_STATUS = new Set(['active', 'retired']);
+const LESSON_STATUS = new Set(['active', 'retired', 'draft']);
 
 function lessonSkillsDir() {
   return path.join(homeDir(), 'skills');
@@ -616,6 +618,7 @@ function normalizeLesson(raw) {
     tags: shortList(src.tags).slice(0, 8),
     evidence: textOf(src.evidence).slice(0, 400),
     status: LESSON_STATUS.has(textOf(src.status)) ? textOf(src.status) : 'active',
+    source: textOf(src.source).slice(0, 20) || 'human',
     sourceItemId: textOf(src.sourceItemId),
     sessionId: textOf(src.sessionId),
     createdAt: Number(src.createdAt || 0),
@@ -641,7 +644,8 @@ function lessonDigest(board) {
 }
 
 function lessonLine(lesson) {
-  return `${lesson.id} [${lesson.status}] ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}${
+  const tag = lesson.status === 'draft' ? '草稿' : lesson.status;
+  return `${lesson.id} [${tag}] ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}${
     lesson.promoted && lesson.promoted.path ? ` → skill ${lesson.promoted.name}` : ''
   }`;
 }
@@ -652,7 +656,8 @@ function lessonListText(board, args) {
   const includeRetired = Boolean(args && args.all);
   const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 12)));
   let rows = normalizeLessons(board.lessons);
-  if (!includeRetired) rows = rows.filter((lesson) => lesson.status === 'active');
+  // 默认给「在用 + 草稿」：草稿是自动从收尾焦点里收来的，采纳后才算数。
+  if (!includeRetired) rows = rows.filter((lesson) => lesson.status !== 'retired');
   if (tag) rows = rows.filter((lesson) => lesson.tags.some((entry) => entry.toLowerCase() === tag));
   if (query) {
     rows = rows.filter((lesson) =>
@@ -964,7 +969,15 @@ function toolboxAction(board, args, now) {
     board.tools = entries;
     return { ok: true, id: entry.id, text: probe.ok ? `${entry.name} 在：${probe.text}` : `${entry.name} 不在本机 PATH 上` };
   }
-  return { ok: false, text: `未知动作 ${action}：add / list / update / retire / check。` };
+  if (action === 'scan') {
+    // 手动触发一次全量自动维护（工具 / 经验 / 授权 / 凭证）。
+    const report = autoMaintain(board, now);
+    return {
+      ok: true,
+      text: `自动维护完成：工具 +${report.tools}、经验草稿 +${report.lessons}、授权 +${report.grants}、凭证名 +${report.secrets}`,
+    };
+  }
+  return { ok: false, text: `未知动作 ${action}：add / list / update / retire / check / scan。` };
 }
 
 function toolboxRoute(req, res) {
@@ -989,6 +1002,228 @@ function toolboxRoute(req, res) {
     }
     return sendJson(res, result.ok ? 200 : 400, { ...result, tools: normalizeTools(board.tools) });
   })();
+}
+
+/* ------------------------------------------------------------------ */
+/* 自动维护（v0.67）：工具 / 经验 / 授权 / 凭证四个台账自己长。          */
+/* 原则：只从「已经发生的事实」里登记，不猜、不编；凭证只记名字不记值。    */
+/* ------------------------------------------------------------------ */
+
+const AUTO_SCAN_MAX = 200;
+// 经验草稿：自动收的只保留最近这么多个，超出的自动退役（还查得到，不删）。
+const AUTO_LESSON_KEEP = 12;
+const AUTO_LESSON_PER_RUN = 8;
+
+/** 只登记环境变量名：从焦点台自己的 env 与工作区 .env* 里读 KEY=，值一律丢弃。 */
+function scanSecretNames() {
+  const out = [];
+  const seen = new Set();
+  const files = [];
+  const secretsDir = path.dirname(SECRET_FILE);
+  try {
+    for (const name of fs.readdirSync(secretsDir)) {
+      if (/\.env$/i.test(name)) files.push(path.join(secretsDir, name));
+    }
+  } catch {
+    /* 目录不在就算了 */
+  }
+  const root = configText('arrayRoot') || process.cwd();
+  for (const name of ['.env', '.env.local', '.env.dev']) {
+    const file = path.join(root, name);
+    if (fs.existsSync(file)) files.push(file);
+  }
+  for (const file of files) {
+    let text = '';
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of text.split(/\r?\n/)) {
+      const matched = line.match(/^\s*([A-Z][A-Z0-9_]{1,60})\s*=/);
+      if (!matched) continue;
+      const key = matched[1];
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const short = file.startsWith(secretsDir)
+        ? `~/.dsh/secrets/${path.basename(file)}`
+        : path.relative(root, file) || path.basename(file);
+      out.push({ key, source: `file:${short}`, present: true, at: Date.now() });
+      if (out.length >= AUTO_SCAN_MAX) return out;
+    }
+  }
+  return out;
+}
+
+/** DSH 里装了哪些插件：读 profile 的 package.json 依赖，作为「工具台账」的自动底料。 */
+function scanInstalledPlugins() {
+  const out = [];
+  const bases = [];
+  const profilesRoot = path.join(homeDir(), 'profiles');
+  try {
+    for (const name of fs.readdirSync(profilesRoot)) {
+      const file = path.join(profilesRoot, name, 'package.json');
+      if (fs.existsSync(file)) bases.push(file);
+    }
+  } catch {
+    /* 没有 profiles 目录 */
+  }
+  for (const file of bases.slice(0, 3)) {
+    let pkg = null;
+    try {
+      pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      continue;
+    }
+    const deps = Object.keys((pkg && pkg.dependencies) || {});
+    for (const dep of deps) {
+      let desc = '';
+      try {
+        const depPkg = JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'node_modules', dep, 'package.json'), 'utf8'));
+        desc = textOf(depPkg.description);
+      } catch {
+        desc = '';
+      }
+      out.push({
+        name: dep,
+        kind: 'internal',
+        purpose: (desc || '已安装的 DSH 插件').slice(0, 160),
+        tags: ['dsh-plugin'],
+      });
+      if (out.length >= 60) return out;
+    }
+  }
+  return out;
+}
+
+/**
+ * 一轮自动维护。返回改了哪些台账（只用于日志与面板展示）。
+ * 经验只自动生成「草稿」：不进注入、不进摘要，采纳后才生效 —— 自动生成的东西不该直接当事实。
+ */
+function autoMaintain(board, now = Date.now()) {
+  const report = { secrets: 0, lessons: 0, grants: 0, tools: 0, changed: false };
+
+  // 1) 凭证：只补名字
+  const found = scanSecretNames();
+  if (found.length) {
+    const prev = Array.isArray(board.secretIndex) ? board.secretIndex : [];
+    const map = new Map(prev.map((row) => [row.key, row]));
+    for (const row of found) {
+      const old = map.get(row.key);
+      if (!old) {
+        map.set(row.key, row);
+        report.secrets += 1;
+      } else if (old.source !== row.source) {
+        map.set(row.key, { ...old, source: row.source });
+      }
+    }
+    board.secretIndex = [...map.values()].slice(-AUTO_SCAN_MAX);
+    if (report.secrets) report.changed = true;
+  }
+
+  // 2) 经验：收尾超过 7 天的不再收；已经有对应经验的跳过
+  const lessons = normalizeLessons(board.lessons);
+  const harvested = new Set(lessons.map((lesson) => lesson.sourceItemId).filter(Boolean));
+  for (const item of board.items) {
+    if (item.status !== 'done' && item.status !== 'dropped') continue;
+    if (item.lessonAt) continue;
+    if (now - Number(item.updatedAt || 0) > 7 * 24 * 60 * 60 * 1000) continue;
+    const conclusion = textOf(item.conclusion);
+    if (conclusion.length < 30) continue;
+    item.lessonAt = now;
+    report.changed = true;
+    if (harvested.has(item.id)) continue;
+    board.lessonSeq = Number(board.lessonSeq || 0) + 1;
+    lessons.push(
+      normalizeLesson({
+        id: `l-${board.lessonSeq}`,
+        title: item.title.slice(0, 110),
+        body: [
+          `结论：${conclusion.slice(0, 1500)}`,
+          Array.isArray(item.artifacts) && item.artifacts.length
+            ? `产物：${item.artifacts.slice(0, 3).join('、')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+        tags: ['auto-harvest'],
+        evidence: `${item.id} 的收尾结论`,
+        sourceItemId: item.id,
+        status: 'draft',
+        source: 'auto',
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    harvested.add(item.id);
+    report.lessons += 1;
+    if (report.lessons >= AUTO_LESSON_PER_RUN) break;
+  }
+  // 草稿不能无限涨：只留最近 AUTO_LESSON_KEEP 个自动草稿，多出来的自动退役（保留可查）。
+  // 这一段每次维护都跑，不只在有新增时跑 —— 否则历史上堆下的草稿永远收不口。
+  const autoDrafts = lessons
+    .filter((lesson) => lesson.status === 'draft')
+    .sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+  const overflow = autoDrafts.length - AUTO_LESSON_KEEP;
+  if (overflow > 0) {
+    for (const old of autoDrafts.slice(0, overflow)) {
+      old.status = 'retired';
+      old.updatedAt = now;
+    }
+    report.changed = true;
+  }
+  if (report.lessons || overflow > 0) {
+    board.lessons = lessons;
+    report.changed = true;
+  }
+
+  // 3) 授权：未收尾条目要动的权限项，台账里没有就补一条 ask
+  try {
+    const created = ensureGrantsFor(board.items.filter((item) => isOpen(item)), now);
+    if (created.length) {
+      report.grants = created.length;
+      report.changed = true;
+    }
+  } catch {
+    /* 授权补登记失败不影响别的台账 */
+  }
+
+  // 4) 工具：把装了的插件收进台账（只补没有的）
+  const tools = normalizeTools(board.tools);
+  const known = new Set(tools.map((entry) => entry.name));
+  for (const found2 of scanInstalledPlugins()) {
+    if (known.has(found2.name)) continue;
+    board.toolSeq = Number(board.toolSeq || 0) + 1;
+    tools.push(
+      normalizeToolEntry({
+        id: `t-${board.toolSeq}`,
+        name: found2.name,
+        kind: found2.kind,
+        purpose: found2.purpose,
+        tags: found2.tags,
+        source: 'auto',
+        status: 'active',
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+    known.add(found2.name);
+    report.tools += 1;
+  }
+  if (report.tools) {
+    board.tools = tools;
+    report.changed = true;
+  }
+
+  if (report.changed) {
+    logAction(board, 'scheduler', 'auto-maintain', {
+      secrets: report.secrets,
+      lessons: report.lessons,
+      grants: report.grants,
+      tools: report.tools,
+    });
+  }
+  return report;
 }
 
 function openAction(board, args, sessionId, now) {
@@ -2176,6 +2411,8 @@ function panelPayload() {
     lessons: normalizeLessons(board.lessons),
     // 工具：CLI / MCP / 脚本 / 插件自带能力的留档（只登记怎么用，不负责执行）。
     tools: normalizeTools(board.tools),
+    // 凭证索引：自动从 env 文件里发现的名字（只有名字，没有值）。
+    secretIndex: Array.isArray(board.secretIndex) ? board.secretIndex : [],
     // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
     directions: publicDirections(board, now),
     // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
@@ -3377,8 +3614,8 @@ const TOOLBOX_TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['add', 'list', 'update', 'retire', 'check'],
-        description: 'add=留档；list=查；update=改；retire=退役（保留可查）；check=只读探测这个命令在不在 PATH 上。',
+        enum: ['add', 'list', 'update', 'retire', 'check', 'scan'],
+        description: 'add=留档；list=查；update=改；retire=退役（保留可查）；check=只读探测命令在不在 PATH；scan=重新扫一遍本机（工具/经验/授权/凭证一起自动维护）。',
       },
       id: { type: 'string', description: 'update / retire / check 用：工具 id（t-3）或名字。' },
       name: { type: 'string', description: 'add 必填：工具名（psql / mcp:github / deploy.sh）。' },
@@ -4261,7 +4498,21 @@ function secretsPayload() {
       updatedAt: (meta[entry.key] && meta[entry.key].at) || 0,
     })),
     custom: customVars(),
+    // 自动发现：从 env 文件里读到的变量名（值一律不读、不存、不回显）。
+    auto: normalizeSecretIndex(loadBoard().secretIndex),
   };
+}
+
+function normalizeSecretIndex(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((row) => row && textOf(row.key))
+    .slice(-200)
+    .map((row) => ({
+      key: textOf(row.key),
+      source: textOf(row.source),
+      at: Number(row.at || 0),
+    }));
 }
 
 async function secretsRoute(req, res) {
@@ -5326,6 +5577,16 @@ function runsWithinHour(run, now) {
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
+  // 自动维护四个台账（工具 / 经验 / 授权 / 凭证）：一小时一次，只从「已经发生的事实」登记。
+  const autoAt = Number((board.sched && board.sched.autoAt) || 0);
+  let autoReport = null;
+  if (now - autoAt >= 60 * 60 * 1000) {
+    try {
+      autoReport = autoMaintain(board, now);
+    } catch {
+      autoReport = null;
+    }
+  }
   const open = board.items.filter((item) => isOpen(item));
   // 回答扫描比「盘点」便宜得多（warm 状态 2ms/会话），但也没必要每 60 秒全量扫一遍。
   const scanAt = Number((board.sched && board.sched.scanAt) || 0);
@@ -5437,6 +5698,7 @@ function schedTick(now = Date.now()) {
       jobs: [...cfg.jobs, ...enqueued],
       scanAt: needScan ? now : scanAt,
       autoDay,
+      autoAt: autoReport ? now : autoAt,
       ...extra,
     };
     saveBoard(board);
@@ -5457,7 +5719,7 @@ function schedTick(now = Date.now()) {
     const lastMode = textOf((board.sched && board.sched.lastMode) || '');
     const modeChanged = Boolean(lastMode) && lastMode !== cfg.mode;
     if (modeChanged) logAction(board, 'scheduler', 'mode-change', { from: lastMode, to: cfg.mode });
-    if (modeChanged || !lastMode || enqueued.length || dir.jobs.length || needScan) {
+    if (modeChanged || !lastMode || enqueued.length || dir.jobs.length || needScan || autoReport) {
       saveSched({ lastTick: cfg.lastTick, lastMode: cfg.mode });
     }
     return {
@@ -5762,8 +6024,10 @@ export function apply(ctx) {
       if (!Array.isArray(board.tools) || board.tools.length === 0) {
         board.tools = seedTools(Date.now());
         board.toolSeq = board.tools.length;
-        saveBoard(board);
       }
+      // 装好就把四个台账自动长一遍（工具 / 经验 / 授权 / 凭证）。
+      autoMaintain(board, Date.now());
+      saveBoard(board);
     } catch {
       /* 种子失败不影响插件 */
     }

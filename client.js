@@ -3268,6 +3268,40 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { fontWeight: 600, marginTop: 4 } },
+          `自动发现 · ${(data.auto || []).length} 个环境变量名`,
+        ),
+        h(
+          'div',
+          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 } },
+          '这一栏由 Host 自动扫出来的：只登记变量名与它在哪个文件里，**不读值、不存值、不回显**。它们不是你在这里配置的凭据，要用的时候按名字去对应文件取。',
+        ),
+        (data.auto || []).length
+          ? h(
+              'div',
+              { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 } },
+              ...(data.auto || []).map((row) =>
+                h(
+                  'span',
+                  {
+                    key: row.key,
+                    title: row.source,
+                    style: {
+                      fontSize: 11,
+                      padding: '2px 8px',
+                      borderRadius: 999,
+                      border: '1px solid var(--dsw-alias-border-l2)',
+                      color: 'var(--dsw-alias-label-secondary)',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    },
+                  },
+                  row.key,
+                ),
+              ),
+            )
+          : null,
+        h(
+          'div',
+          { style: { fontWeight: 600, marginTop: 4 } },
           `自定义变量 · ${(data.custom || []).length} 条`,
         ),
         h(
@@ -4692,6 +4726,17 @@ window.__ModuleLoader__.load({
             { type: 'button', onClick: () => setShowRetired((prev) => !prev), style: BUTTON_STYLE },
             showRetired ? '只看在用' : '连退役一起看',
           ),
+          h(
+            'button',
+            {
+              type: 'button',
+              disabled: busy !== '',
+              onClick: () => send({ action: 'scan' }, '已重新扫一遍本机'),
+              style: { ...BUTTON_STYLE, fontWeight: 600 },
+              title: '重新扫：装了的插件、env 变量名、该补的授权、能收的经验草稿',
+            },
+            '重新扫描本机',
+          ),
         ),
         mode !== '' ? form : null,
         cards.length
@@ -4774,7 +4819,7 @@ window.__ModuleLoader__.load({
 
       const keyword = query.trim().toLowerCase();
       const visible = rows
-        .filter((lesson) => showRetired || lesson.status === 'active')
+        .filter((lesson) => showRetired || lesson.status !== 'retired')
         .filter(
           (lesson) =>
             !keyword ||
@@ -4869,7 +4914,11 @@ window.__ModuleLoader__.load({
               ),
             ),
             lesson.status !== 'active'
-              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, '已退役')
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } },
+                  lesson.status === 'draft' ? '草稿·自动收' : '已退役',
+                )
               : null,
             promoted
               ? h(
@@ -4909,6 +4958,18 @@ window.__ModuleLoader__.load({
             'div',
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
             h('button', { type: 'button', onClick: () => startEdit(lesson), style: BUTTON_STYLE }, '编辑'),
+            lesson.status === 'draft'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    onClick: () => send({ action: 'update', id: lesson.id, status: 'active' }, '已采纳，之后会注入到每一步'),
+                    style: { ...BUTTON_STYLE, fontWeight: 600, border: '1px solid var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)' },
+                  },
+                  '采纳',
+                )
+              : null,
             h(
               'button',
               {

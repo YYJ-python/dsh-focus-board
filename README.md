@@ -68,6 +68,12 @@ global sidebar as **焦点台 / Focus Board**.
   in one tab: name, purpose, the full command, the directory it runs in, a copy-paste example, and a
   "is it on PATH?" probe. A starter set ships with the plugin. It records *how to use* a tool — it
   never executes anything for you.
+- **Four ledgers that grow themselves.** Once an hour (and on install, and on "rescan this machine")
+  the board auto-maintains: the tool registry absorbs installed DSH plugins; the lesson library
+  harvests the conclusion of a just-closed item into a **draft** (drafts are never injected until you
+  adopt them); the grant ledger adds an `ask` entry for any capability an open item needs; the
+  credentials page lists **variable names** found in env files (names only — values are never read,
+  stored, or echoed). It only records facts that already happened.
 - **Sub-boards:** items / machine / directions / lessons / tools / pending ideas / deploy / human-only
   work / Gitee / scheduler / grants / credentials / habits / outline.
 
