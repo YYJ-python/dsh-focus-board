@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Focus Board",
+    "description": "Cross-session task ledger: one item per request, keeping status, progress and next step; unfinished items are re-injected into every step's context and echoed as a table at the end of each reply."
+  }
+}

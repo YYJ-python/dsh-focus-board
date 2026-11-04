@@ -1,0 +1,115 @@
+# dsh-focus-board
+
+A cross-session task ledger for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`).
+
+Long conversations lose the original intent, several requests inside one conversation blur into each
+other, and conclusions reached halfway get quietly overtaken by later code. A memory plugin retrieves
+text; it does not hold an authoritative list of *what is still open and what the next step is*.
+
+This plugin owns that list. It is a plain JSON ledger on disk, a `focus` tool the agent writes
+through, and a strip above the composer that the human reads — both of you looking at the same rows.
+
+English | [中文](README.zh.md)
+
+## Install
+
+```sh
+dsh plugin --profile web add dsh-focus-board
+```
+
+Restart `dsh web` (or refresh the page if only the client half changed). The entry appears in the
+global sidebar as **焦点台 / Focus Board**.
+
+## What you get
+
+- **One item per request.** `focus open` on every new request, `focus update` while working,
+  `focus close` with a conclusion. Items carry a step chain (`plan`), notes, links, stall owner,
+  and artifacts, so the panel can draw the flow instead of a bare sentence.
+- **A strip above the composer.** Collapsed to titles, one expanded at a time, width following the
+  composer. It shows only the current conversation's items, plus a quiet announcement band at the
+  top of the window while the plugin is working.
+- **Injected context.** Unfinished items are injected into every step, so a fresh turn still knows
+  what is open. A `docs/项目大纲.md` (or `AI_GUARD.md`) outline is injected next to it and is
+  preferred over guessing when a choice comes up.
+- **Staleness review.** Code and docs move; a conclusion written a week ago may already be wrong.
+  Each item carries a review clock and fingerprints of its artifacts (`⟳ stale Nd`, `⚠ basis
+  changed`, `⚠ basis missing`), so the board tells you what to re-check instead of trusting it.
+- **Choices that learn.** `kind: 'choice'` with options renders as clickable candidates; the ledger
+  remembers what was picked, and `focus auto` decides safe repeat cases on its own. Dangerous
+  actions (push, deploy, delete, tag, spend) are never auto-decided.
+- **A grant ledger (`grant`).** Local capability questions — push? deploy? write to production? —
+  are answered from a table instead of being re-asked. Each entry has four modes (always / timed /
+  ask / never), an optional scope, and a pointer to *where the credential lives* (never the value).
+  Items blocked on authorization render that same four-mode control **inside the item card**; if the
+  entry does not exist yet it is created first, so the panel and the ledger never disagree.
+- **Blind-work backfill.** When only a human can do the step and the result is invisible to the
+  agent (a console toggle, a token revocation), the item asks for a 3–5 point self-check instead of
+  accepting "done".
+- **Answer-driven re-judge.** The scheduler does not react to "the conversation changed" — that
+  spends tokens on unrelated items. It reads **new assistant answers**, matches them against each
+  item's keywords (id, artifact filenames, Chinese 4–6 character phrases, with the trailing ledger
+  table removed as noise), and only re-judges the items an answer actually mentions. Prompts the
+  plugin itself sent are ignored, so it cannot wake itself.
+- **Sub-boards:** items / pending ideas / deploy / human-only work / Gitee / scheduler / grants /
+  credentials / habits / outline.
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `focus` | `open` / `update` / `close` / `drop` / `list` / `review` / `decide` / `auto` / `brief` |
+| `grant` | `list` / `check` / `upsert` / `remove` — answers "may I do this class of action?" |
+
+`grant` stores *where* a credential lives (`env:NAME`, `file:/path#KEY`, `conv:SESSION`, `mem:ID`,
+`keychain:NAME`), never the value itself: the ledger is injected into every prompt.
+
+## Data
+
+Everything lives under `~/.dsh` (or `$DSH_HOME`):
+
+```
+~/.dsh/focus-board/board.json      # the ledger
+~/.dsh/focus-board/grants.json     # the authorization table
+~/.dsh/focus-board/config.json     # optional local config (paths, owner name)
+~/.dsh/secrets/focus-board.env     # optional credentials (Git, SSH) — never committed
+```
+
+## Optional integrations
+
+Two sub-boards talk to a specific machine layout. Both are disabled until configured; the ledger,
+strip, scheduler and grants work without them.
+
+```json
+// ~/.dsh/focus-board/config.json
+{
+  "owner": "your name",
+  "arrayRoot": "/path/to/your/repos",          // repo discovery for the Gitee sub-board
+  "giteeEngine": "/path/to/engine",            // python engine (ops.py) for repo status
+  "python": "python3",
+  "deployRegistry": "/path/to/projects.yaml"   // deploy targets: hosts, systemd units, health checks
+}
+```
+
+The same values can come from environment variables: `DSH_FOCUS_OWNER`, `DSH_FOCUS_ARRAY_ROOT`,
+`DSH_FOCUS_GITEE_ENGINE`, `OPSCTL_PYTHON`, `DSH_FOCUS_DEPLOY_REGISTRY`.
+
+The deploy sub-board runs SSH commands defined by *your* registry (checkout a tag, sync an env file,
+install, restart, health-check). It is a convenience for one machine, not a general CI system; the
+authorization table gates it like everything else.
+
+## Status & known rough edges
+
+Early software (0.x). It has been used daily for real work, but expect rough edges: the UI is dense,
+some copy is Chinese-only, and the optional integrations assume a Unix-ish remote host. Issues and
+PRs are welcome.
+
+## Security
+
+Installing a DSH plugin runs third-party code with your own permissions. This one can, **if you
+configure it**, run git and SSH commands and read a credentials file you create. It never sends data
+anywhere and never stores a secret value in the ledger. Read the source before you install; the whole
+plugin is two files (`index.js`, `client.js`).
+
+## License
+
+MIT

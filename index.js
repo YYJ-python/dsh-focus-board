@@ -1,0 +1,4493 @@
+/**
+ * Focus Board — a durable, cross-session task ledger for the Harness agent.
+ *
+ * Why this exists: a long conversation loses the user's original intent, several
+ * requests inside one conversation blur into each other, and conclusions reached
+ * halfway are forgotten. Memory plugins retrieve text; they do not hold an
+ * authoritative list of "what is still open and what is the next step".
+ *
+ * So this plugin owns a plain JSON board on disk plus two prompt contributions:
+ *  - a static rules section (how the agent must keep the board), and
+ *  - a dynamic runtime context (the currently open items, rebuilt every step).
+ * The `focus` tool is the only writer.
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawn } from 'node:child_process';
+import { Client as SSHClient } from 'ssh2';
+import YAML from 'yaml';
+
+const NS = 'dsh-focus-board';
+const BOARD_VERSION = 1;
+const MAX_ITEMS = 500;
+const MAX_NOTES = 8;
+const DIGEST_ITEMS = 8;
+
+/** 复核：条目会随代码/文档演进而过期或被间接覆盖，所以每条都有审查时钟 + 产物指纹。 */
+const REVIEW_STALE_DAYS = 7;
+const REVIEW_DRIFT_MAX = 4;
+const DAY_MS = 86400000;
+
+const OPEN_STATUSES = new Set(['open', 'doing', 'blocked']);
+// 待定：搁置但没放弃的想法 / 需求（不参与自动调度，不进已收尾）
+const PENDING_STATUSES = new Set(['pending']);
+const ALL_STATUSES = new Set(['open', 'doing', 'blocked', 'pending', 'done', 'dropped']);
+// 插件自己发进对话的提示词标记：新增回答检测靠它区分「人触发的新回答」与「插件催出来的回答」。
+const REJUDGE_PROMPT_MARK = '【重新判断】';
+const AUTO_PROMPT_MARK = '【自动推进】';
+
+const RULES = `## 焦点台（Focus Board）
+你有一份持久、跨会话的任务账本，工具名 \`focus\`。它不是记忆检索：它是唯一权威的待办与结论清单，用户和你读同一份清单。规则：
+1. 用户每提出一个新的请求，**先** \`focus open\`（title=一句话任务名，intent=用户原话要点），再动手；同一请求推进中不要重复 open。
+2. 推进时用 \`focus update\`（status=doing）追加 note（进展或半成品结论）与 next（下一步）；一个结论只要还没定稿，就写进 note。
+3. 收工用 \`focus close\` 写 conclusion（定稿结论）与 artifact（产出路径）；确认放弃用 \`focus drop\` 写明原因。
+4. **每个答复的最后必须附一张「焦点台」小表**（列：id / 状态 / 一句话 / 下一步），覆盖本会话未收尾项 + 全库其它未收尾项；超过 8 项只列最近 8 项并注明总数。用户就是靠这张表找回初衷，不能省略。
+5. 账本里 doing 却多轮无进展的项，主动提醒「收尾还是搁置」，不要静默遗忘。
+6. 一个用户请求对应一个 item；琐碎单步操作不记账。
+7. **条目会过期**：代码和文档在演进，旧结论随时可能被间接覆盖。所以每条都有复核时钟与产物指纹，标记含义：
+   - \`⟳过期Nd\`：超过 ${REVIEW_STALE_DAYS} 天没复核，结论可能已不成立；
+   - \`⚠依据已变\`：它登记的产物文件被改过（别人或你自己后来的改动间接覆盖了它）；
+   - \`⚠依据丢失\`：登记的产物已不存在。
+   见到这些标记，**先核对它是否仍然成立**（读那个文件、看 git log、必要时问望月），再决定推进 / 改写 next / 收尾；核对完调 \`focus review <id>\` 重建基线并重置计时。不要拿旧结论直接往下做。
+8. \`focus review\` 时如果产物是相对路径，用 workspace 根作基准；可以在调用时传 \`base\`（绝对路径）明确基准。
+9. **一件事往往是一串步骤**：当这个请求有明确阶段（例如 方案→契约→实现→验证→收口），open/update 时用 \`plan\` 传整条链路（\`[{title, state: done|doing|todo|blocked, note}]\`），并用 \`step\` 指明当前处在哪一步。已有的步骤也要写进去，别只写当前这一步，否则面板画不出流程、你自己也会丢上下文。面板按 plan 画步骤链与进度，配 \`intent\`（初衷）与 \`conclusion\`（结论）构成首尾完整的一件事。
+10. **一件事也会和另一件事有关系**：阻塞、相关、从属都用 \`links: [{to:'f-6', kind:'blocks'|'relates'|'parent', note}]\` 记下来（整条替换）。面板据此画全局拓扑图，并在每条上显示「阻塞谁 / 被谁阻塞」。确认关系变了就 update 重写，别让它过期成假图。
+11. **多数焦点本质是选择题**：要望月拍板的事（方案取舍、现在推还是等、要不要重签令牌），别只写一句 next，用 \`kind:'choice'\` + \`options:[{id,label,note,recommended}]\` 把候选摆出来（推荐项放第一个并标 recommended，最多 5 个）。他在面板上点一下即决策；你也可以用 \`focus decide <id> <option>\` 记录他口头给的选择。
+12. **学他的习惯，替他决策**：\`choiceLog\` 累积每次选择。同类选项被反复选中（≥3 次且 ≥75%）后，\`focus auto\` 会自动对安全的题拍板；危险动作（push / 部署 / 删除 / 合并 / 打标签 / 花钱 / force）永远不自动，只列出来等望月。每轮推进前跑一次 \`focus auto\` 处理积压选择题，并在答复里说明「自动定了哪几条 / 还有哪几条等他」。
+13. **项目大纲比你的猜测更可靠**：每步注入的 \`[项目大纲]\` 段来自工作区的 \`docs/项目大纲.md\`（缺失时兼容 \`AI_GUARD.md\`）。摆 options、写 note、做 auto 时都要对齐它；选项如果源于大纲里的原则或禁区，在 note 里写明「依据大纲：…」。\`focus brief\` 可查看当前读到的大纲。**没有大纲时不要硬猜**：主动引导望月花三分钟建 \`docs/项目大纲.md\`（五段：目标 / 原则 / 禁区 / 当前阶段 / 成功标准），建好再继续。
+14. **焦点就是卡点，必须说清卡在谁身上**：每条用 \`stall: 'human'|'machine'|'authorization'|'policy'\` 注明——
+    - \`human\`：等望月操作或确认；
+    - \`machine\`：等机器跑完（长任务、构建、部署窗口）；
+    - \`authorization\`：机器**能做但缺人类授权**（push、部署、删数据、花钱）；
+    - \`policy\`：机器能做但**被 AI 规则或禁区拦住**（要么改规则，要么走 PR review）。
+    选择题的每个选项再加 \`executor: 'machine'|'human'|'both'\`，写明这个选型选完之后活由谁干；\`focus auto\` 只替你「做决定」，执行者不是机器时必须在答复里点明「决定已定，执行等你」。收尾表的下一步列也要带卡点主体。
+15. **人要执行、而你看不见结果的事，必须留回填位**：把 \`verify\` 标成 \`'blind'\`（机器事后完全查不到，如 Gitee 后台点开关、控制台改配置、线下操作）或 \`'human'\`（可间接核实），并用 \`checklist\` 给 3-5 条**自检项**（不是"好了吗"，而是"旧令牌已吊销 / 新令牌只写进 .env / 已用新令牌推过一次"）。望月在面板上逐项勾选 + 填证据后回填，回填写入 \`verify.result\`，卡点随之解除。
+    - \`blind\` 条目**永不自动决策**，也不要在没回填前把结果当成事实；引用时写明「依据你的回填」。
+    - 回填为 \`partial\` / \`fail\` 时不要推进状态，先问清哪一步没成。
+16. **说清不了就别猜着做**：用户的提示词出现下面四种情况，立刻 \`focus open\` 一条 \`kind:'clarify'\`（标题写「待澄清：…」），并用 \`issues\` 逐条点出**具体哪句有问题、和什么冲突、要他答什么**——不要笼统写「需求不清」，也不要默默挑一个解释往下干：
+    - \`vague\` 指意不明：缺主语/缺验收标准/两种常见读法（points 引用他的原话）；
+    - \`contradiction\` 前后矛盾：和同一轮前文或历史已定结论冲突（evidence 引用前一句原话或 focus 条目 id）；
+    - \`rule\` 撞项目规则：与 AI_GUARD / \`docs/_我.md\` / 契约冲突（evidence 写「AI_GUARD 第 X 条」或文件:行）；
+    - \`code\` 撞代码现状：他说「已经有 X」，但代码里没有 / 已被改掉（evidence 写 文件:行 或 commit）。
+    澄清题一律 \`stall:'human'\` \`kind:'clarify'\`，并尽量给 \`options\`（每个读法一个候选，推荐项标 recommended），这样他点一下就把意图定死。**在他回答前不要动相关代码**；答复里必须把这几条矛盾/模糊点原样列给他看。
+17. **「下一步建议」里凡是需要他动手的，必须同时落成条目**：只要结论是「等你回一句话 / 点一下 / 给个授权 / 填个值」，就在同一步用 \`focus open\`（或 update 已有条目）把它变成有 \`stall\`、有 \`next\` 的焦点——**不许只写在聊天里**。聊天会滚动，账本不会；上一版把「g-1 改回永久」写在建议里没落账，条目一收尾这件事就消失了（2026-11-03 望月指出）。
+18. **收尾不等于删除**：\`focus close\` / \`drop\` 只是把它从未收尾清单移走，它必须仍然能在面板「已收尾」里翻到（结论、时间、产物）。以后凡是说「已完成」的事，都要假定用户某天会回来查它。
+19. **「重新判断」两个阶段都能用，而且都不许原地复用**：用户对一条焦点点「重新判断」时，要拿它的**初衷 + 过程（note/plan）+ 当前结论**，去对**当下的**代码与文档重新判一遍——(a) 未收尾的：仍按原样推进（只回一句「判断：仍按原样推进」+ 你核对过什么）／该收尾就 \`focus close\`（或 \`drop\`）／该变了就 \`focus update\` 改写 next、plan，真变成另一件事再另开；**不要硬撑也不要重复堆计划**；(b) 已收尾的：\`focus open\` 建**新条目**（\`links\` relates 指向旧的），或明确回「无需重新激活」。**判断不出新焦点是被允许的**；禁止为了让旧的活过来而编造工作。
+20. **同一件事散在多个对话时，合并成「主焦点 + 子焦点」，不要平行开一堆**：发现两条以上条目其实是同一件事（不同对话各说了一半）时，(a) 建一条主焦点（标题写这件事本身，\`intent\` 写清合并了哪些出处），(b) 用 \`focus update <子id> parent=<主焦点id>\` 把原有条目挂上去。**子条目保留各自的 \`sessionId\`（出处不能丢）**；主焦点没有自己的对话，它的「发到这条会话 / 持续推进」默认取**最近一次提到它的那个子焦点的会话**。合并要在答复里说明「我把 A、B 归到 f-X 之下」，别悄悄改结构。
+21. **账本顶层字段别只认老的几个**：\`loadBoard\` 会把不认识的顶层键原样带回（loop / choiceLog / gitee / rejudge / sched…）。新增一个账本级配置时，如果读盘后它莫名消失，先看 \`loadBoard\` —— 这个坑发生过两次（choiceLog、sched）。
+22. **判定「接口/能力做不到」之前先查文档再换两种形状**：至少 （a）查官方 API 文档拿到准确端点与必填参数，（b）换 2 组端点/参数重试，（c）把错误码原文（404/405/400 的 message）贴出来。2026-11-04 的分支保护就是这样：我先用错端点拿到 405、缺 mode 拿 400，就下结论「API 不支持、只能人手工」，实际是 PUT /branches/{branch}/setting + mode=standard + 角色关键字 developer。一次失败不等于做不到。
+23. **客户端组件的 hook 必须全部写在第一个 return 之前**：React 里「条件分支之后再出现 useState/useEffect/useRef」会让该组件整体渲染失败，slot 会静默弃用它 —— 表现为整块面板或条带凭空消失。这个坑到 2026-11-04 已发生三次（sessionOf 少定义、条带折叠、条带量宽度）。改完 client 后先跑语法检查，再确认新加钩子的行号 **小于** 组件里第一个 return 的行号。
+24. **授权判定必须同时按 category 与 scope**：只看 category 会把「全局那条」盖过「项目那条」；只看 scope 会让 g-1(git-push, scope 写死了几个项目) 把那些项目的部署查询判成 allow。正确做法：给了 category 就只比同 category 且（该条无 scope 或 scope 命中）的记录，scope 单独命中只在没给 category 时成立。2026-11-04 按项目授权时踩到，实测修好后 supercompute 部署 ASK、superportal 部署 ALLOW。
+25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。`;
+
+const TOOL_DESCRIPTION = [
+  '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
+  '收工 close 写定稿结论与产物，放弃 drop 写原因，list 返回未收尾项。',
+  '代码与文档会演进，旧条目会被间接覆盖：每条带过期计时与产物指纹，list 里标 ⟳过期Nd / ⚠依据已变 / ⚠依据丢失，',
+  '核对仍成立后用 review 重建基线并重置计时。',
+  '条目跨对话长期存在，是用户和你共用的待办真相；答复结尾必须把它渲染成小表。',
+].join('');
+
+function textOf(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function homeDir() {
+  const fromEnv = textOf(process.env.DSH_HOME);
+  return fromEnv || path.join(os.homedir(), '.dsh');
+}
+
+function boardPath() {
+  return path.join(homeDir(), 'focus-board', 'board.json');
+}
+
+/**
+ * 本机相关配置（不是秘密）：~/.dsh/focus-board/config.json。
+ * 公开发布后这些路径不能写死在代码里 —— 别人的机器没有 supertrend_array 这套目录。
+ * 优先级：环境变量 > config.json > 空（该功能整体降级为「未配置」，不影响账本本身）。
+ */
+let pluginConfigCache = null;
+function pluginConfig() {
+  if (pluginConfigCache) return pluginConfigCache;
+  pluginConfigCache = {};
+  try {
+    const raw = fs.readFileSync(path.join(homeDir(), 'focus-board', 'config.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') pluginConfigCache = parsed;
+  } catch {
+    /* 没有配置文件就用环境变量 / 默认值 */
+  }
+  return pluginConfigCache;
+}
+
+function configText(key) {
+  return textOf(pluginConfig()[key]);
+}
+
+function emptyBoard() {
+  return { version: BOARD_VERSION, seq: 0, items: [] };
+}
+
+function loadBoard() {
+  try {
+    const raw = fs.readFileSync(boardPath(), 'utf8');
+    const data = JSON.parse(raw);
+    if (!data || !Array.isArray(data.items)) return emptyBoard();
+    // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
+    // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
+    // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'items']);
+    const extras = {};
+    for (const [key, value] of Object.entries(data)) {
+      if (!known.has(key)) extras[key] = value;
+    }
+    return {
+      version: BOARD_VERSION,
+      seq: Number.isFinite(Number(data.seq)) ? Number(data.seq) : 0,
+      loop: data.loop && typeof data.loop === 'object' ? data.loop : null,
+      choiceLog: Array.isArray(data.choiceLog) ? data.choiceLog : [],
+      items: data.items.filter((item) => item && typeof item.id === 'string'),
+      ...extras,
+    };
+  } catch {
+    return emptyBoard();
+  }
+}
+
+function saveBoard(board) {
+  const file = boardPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  if (board.items.length > MAX_ITEMS) {
+    const kept = board.items
+      .slice()
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+      .slice(0, MAX_ITEMS);
+    board.items = kept;
+  }
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(board, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+function isOpen(item) {
+  return OPEN_STATUSES.has(item.status);
+}
+
+function openItems(board) {
+  return board.items.filter(isOpen).sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+}
+
+function shortList(values) {
+  if (!Array.isArray(values)) return [];
+  return values.map((value) => textOf(value)).filter(Boolean);
+}
+
+function oneLine(item) {
+  const next = textOf(item.next);
+  const conclusion = textOf(item.conclusion);
+  const progress = planProgress(item.plan);
+  const stage = progress.total > 0 ? ` (${progress.done}/${progress.total})` : '';
+  const tail = next ? `下一步 ${next}` : conclusion ? `结论 ${conclusion}` : '';
+  return `${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* 复核（re-review）：代码与文档在演进，旧结论会被间接覆盖。每条因此有 */
+/* 审查时钟（超期）和产物指纹（被改 / 被删）。复核动作重建基线并重置。  */
+/* ------------------------------------------------------------------ */
+
+function statOf(baseDir, ref) {
+  const value = textOf(ref);
+  if (!value || /^[a-z]+:\/\//i.test(value)) return null;
+  const abs = path.isAbsolute(value) ? value : path.join(baseDir, value);
+  try {
+    const st = fs.statSync(abs);
+    return { at: Math.round(st.mtimeMs), size: st.size };
+  } catch {
+    return null;
+  }
+}
+
+function artifactRefs(item, extra) {
+  const refs = shortList(item && item.artifacts);
+  const tail = textOf(extra);
+  if (tail) refs.push(tail);
+  return refs.slice(0, REVIEW_DRIFT_MAX);
+}
+
+/** First base directory that can actually resolve one of the refs. */
+function resolveBase(refs, hint) {
+  const candidates = [];
+  const given = textOf(hint);
+  if (given && path.isAbsolute(given)) candidates.push(given);
+  const env = textOf(process.env.DSH_WORKSPACE);
+  if (env) candidates.push(env);
+  candidates.push(process.cwd());
+  for (const base of candidates) {
+    if (refs.some((ref) => statOf(base, ref))) return base;
+  }
+  return candidates[candidates.length - 1];
+}
+
+/** Rebuild one item's fingerprint baseline. */
+function applyReview(item, now, hint) {
+  const refs = artifactRefs(item, '');
+  const base = resolveBase(refs, hint);
+  const prints = {};
+  for (const ref of refs) prints[ref] = statOf(base, ref);
+  item.review = { at: now, base, prints };
+  return { base, prints };
+}
+
+/** fresh | stale | drifted | missing. */
+function reviewState(item, now) {
+  const review = item && item.review && typeof item.review === 'object' ? item.review : null;
+  const since = Number((review && review.at) || item.updatedAt || 0);
+  const days = since ? Math.floor((now - since) / DAY_MS) : 0;
+  const prints = review && review.prints && typeof review.prints === 'object' ? review.prints : null;
+  if (!prints) {
+    return days >= REVIEW_STALE_DAYS ? { state: 'stale', days, changed: [] } : { state: 'fresh', days, changed: [] };
+  }
+  const base = textOf(review.base) || process.cwd();
+  const changed = [];
+  let missing = false;
+  for (const ref of Object.keys(prints)) {
+    const mark = prints[ref];
+    const current = statOf(base, ref);
+    if (!mark && !current) continue;
+    if (mark && !current) {
+      missing = true;
+      changed.push(ref);
+      continue;
+    }
+    if (!mark && current) {
+      changed.push(ref);
+      continue;
+    }
+    if (mark && current && (mark.size !== current.size || mark.at !== current.at)) changed.push(ref);
+  }
+  if (missing) return { state: 'missing', days, changed };
+  if (changed.length) return { state: 'drifted', days, changed };
+  return days >= REVIEW_STALE_DAYS ? { state: 'stale', days, changed } : { state: 'fresh', days, changed };
+}
+
+function reviewMark(state) {
+  if (state.state === 'missing') return '⚠依据丢失';
+  if (state.state === 'drifted') return '⚠依据已变';
+  if (state.state === 'stale') return `⟳过期${state.days}天`;
+  return '';
+}
+
+function digest(board) {
+  const open = openItems(board);
+  if (open.length === 0) return '';
+  const now = Date.now();
+  const shown = open.slice(0, DIGEST_ITEMS);
+  const lines = shown.map((item) => {
+    const mark = reviewMark(reviewState(item, now));
+    return `- ${mark ? `[${mark}] ` : ''}${oneLine(item)}`;
+  });
+  const more = open.length > shown.length ? `\n- …另有 ${open.length - shown.length} 项未收尾，用 focus list 查看` : '';
+  const due = open.filter((item) => reviewState(item, now).state !== 'fresh').length;
+  const audit =
+    due > 0
+      ? `\n- ${due} 项带复核标记：先核对是否仍然成立（读产物 / 看 git log），再 \`focus review <id>\` 重建基线。`
+      : '';
+  return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}`;
+}
+
+/** Markdown table the model echoes at the end of a reply. */
+function table(board, items, totalOpen) {
+  if (items.length === 0) return '焦点台：当前没有未收尾项。';
+  const now = Date.now();
+  const rows = items.map((item) => {
+    const mark = reviewMark(reviewState(item, now));
+    const progress = planProgress(item.plan);
+    const stage = progress.total > 0 ? ` ${progress.done}/${progress.total}` : '';
+    return `| ${item.id} | ${item.status}${mark ? ` ${mark}` : ''}${stage} | ${item.title} | ${textOf(item.next) || textOf(item.conclusion) || '—'} |`;
+  });
+  const head = [
+    `| id | 状态 | 任务 | 下一步 / 结论 |`,
+    '| --- | --- | --- | --- |',
+    ...rows,
+  ];
+  const note = totalOpen > items.length ? `\n（另有 ${totalOpen - items.length} 项未收尾）` : '';
+  return `${head.join('\n')}${note}`;
+}
+
+function findItem(board, id) {
+  const wanted = textOf(id);
+  if (!wanted) return undefined;
+  return board.items.find((item) => item.id === wanted);
+}
+
+function touch(item) {
+  item.updatedAt = Date.now();
+  return item;
+}
+
+/** Artifacts are a set, not a log: re-registering a path must not inflate the list. */
+function addArtifact(item, ref) {
+  const value = textOf(ref);
+  if (!value) return;
+  const known = shortList(item.artifacts).filter((entry) => entry !== value);
+  known.push(value);
+  item.artifacts = known.slice(-8);
+}
+
+/* ------------------------------------------------------------------ */
+/* 流程（plan）：一件事常常是一串步骤。条目本身是「当前这一步」，plan    */
+/* 记整条链路（每步状态 + 备注），面板据此画流程与进度，首尾才完整。      */
+/* ------------------------------------------------------------------ */
+
+const PLAN_STATES = new Set(['done', 'doing', 'todo', 'blocked']);
+const PLAN_MAX = 12;
+
+function normalizePlan(raw) {
+  if (!Array.isArray(raw)) return [];
+  const steps = [];
+  for (const entry of raw.slice(0, PLAN_MAX)) {
+    const source = typeof entry === 'string' ? { title: entry } : entry && typeof entry === 'object' ? entry : null;
+    if (!source) continue;
+    const title = textOf(source.title);
+    if (!title) continue;
+    const state = textOf(source.state);
+    steps.push({
+      title: title.slice(0, 120),
+      state: PLAN_STATES.has(state) ? state : 'todo',
+      note: textOf(source.note).slice(0, 200),
+    });
+  }
+  return steps;
+}
+
+function planProgress(plan) {
+  const steps = Array.isArray(plan) ? plan : [];
+  return { done: steps.filter((step) => step.state === 'done').length, total: steps.length };
+}
+
+/** Point the plan at the step this entry is about, by exact or partial title. */
+function markStep(item, stepRef) {
+  const wanted = textOf(stepRef);
+  if (!wanted || !Array.isArray(item.plan)) return;
+  let hit = false;
+  for (const step of item.plan) {
+    if (!hit && (step.title === wanted || step.title.includes(wanted))) {
+      step.state = 'doing';
+      hit = true;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 拓扑（links）：一件事与另一件事可能有先后 / 阻塞 / 从属关系。条目上   */
+/* 记指向别人的边，面板据此画全局关系图，并给每条算出「被谁指着」。      */
+/* ------------------------------------------------------------------ */
+
+const LINK_KINDS = new Set(['blocks', 'relates', 'parent']);
+
+function normalizeLinks(raw, selfId) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of raw.slice(0, 8)) {
+    const source = typeof entry === 'string' ? { to: entry } : entry && typeof entry === 'object' ? entry : null;
+    if (!source) continue;
+    const to = textOf(source.to);
+    if (!/^f-\d+$/.test(to) || to === selfId) continue;
+    const given = textOf(source.kind);
+    const kind = LINK_KINDS.has(given) ? given : 'relates';
+    const key = `${to}:${kind}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ to, kind, note: textOf(source.note).slice(0, 120) });
+  }
+  return out;
+}
+
+/** Every edge whose BOTH ends are open items, plus the inbound list per item. */
+function linkGraph(open) {
+  const byId = new Map(open.map((item) => [item.id, item]));
+  const edges = [];
+  for (const item of open) {
+    for (const link of Array.isArray(item.links) ? item.links : []) {
+      if (!byId.has(link.to)) continue;
+      edges.push({ from: item.id, to: link.to, kind: link.kind });
+    }
+  }
+  const inbound = {};
+  for (const edge of edges) {
+    (inbound[edge.to] = inbound[edge.to] || []).push({ from: edge.from, kind: edge.kind });
+  }
+  return { edges, inbound };
+}
+
+function openAction(board, args, sessionId, now) {
+  const title = textOf(args.title);
+  if (!title) return { ok: false, text: 'open 需要 title（一句话任务名）。' };
+  const duplicate = board.items.find((item) => isOpen(item) && item.title === title);
+  if (duplicate) {
+    return {
+      ok: true,
+      id: duplicate.id,
+      text: `已有同名未收尾条目 ${duplicate.id}，未重复创建。用 focus update 推进它。\n${oneLine(duplicate)}`,
+    };
+  }
+  board.seq += 1;
+  const item = {
+    id: `f-${board.seq}`,
+    title: title.slice(0, 160),
+    intent: textOf(args.intent).slice(0, 500) || title,
+    status: 'open',
+    sessionId: sessionId || '',
+    createdAt: now,
+    updatedAt: now,
+    notes: [],
+    next: textOf(args.next).slice(0, 400),
+    artifacts: [],
+    plan: normalizePlan(args.plan),
+    links: [],
+    kind: normalizeKind(args.kind),
+    options: normalizeOptions(args.options),
+    // 澄清题：指意不明 / 前后矛盾 / 撞规则 / 撞代码，逐条写清冲突点。
+    issues: normalizeIssues(args.issues),
+    stall: normalizeStall(args.stall, args.stallNote) || null,
+    verify: normalizeVerify(args.verify, args.checklist) || { mode: 'machine', checklist: [], result: null },
+    decision: null,
+    conclusion: '',
+  };
+  markStep(item, args.step);
+  item.links = normalizeLinks(args.links, item.id);
+  // 同一件事散在多个对话：挂在主焦点下，子条目各自保留自己的 sessionId。
+  if (textOf(args.parent) && textOf(args.parent) !== '-') item.parentId = textOf(args.parent);
+  if (textOf(args.grant)) item.grantCategory = textOf(args.grant).slice(0, 60);
+  // 来源标志：gitee = 这条来自 Gitee/本地 git（自动盘查发现），不是对话里提出来的。
+  if (textOf(args.source)) item.source = textOf(args.source).slice(0, 20);
+  board.items.push(item);
+  saveBoard(board);
+  if (textOf(args.grant)) {
+    try {
+      ensureGrantsFor([item]);
+    } catch {
+      /* 补登记失败不影响这次创建 */
+    }
+  }
+  return { ok: true, id: item.id, text: `已建条目 ${item.id}：${item.title}\n${table(board, openItems(board), openItems(board).length)}` };
+}
+
+function updateAction(board, args, now) {
+  const item = findItem(board, args.id);
+  if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}，先用 focus list 看现有 id。` };
+  const status = textOf(args.status);
+  if (status) {
+    if (!ALL_STATUSES.has(status) || status === 'done' || status === 'dropped') {
+      return { ok: false, text: `update 只接受 open / doing / blocked；收尾用 close，放弃用 drop。` };
+    }
+    item.status = status;
+  }
+  const note = textOf(args.note);
+  if (note) {
+    item.notes = (Array.isArray(item.notes) ? item.notes : []).slice(-(MAX_NOTES - 1));
+    item.notes.push({ at: now, text: note.slice(0, 800) });
+  }
+  const next = textOf(args.next);
+  if (next) item.next = next.slice(0, 400);
+  const artifact = textOf(args.artifact);
+  if (artifact) addArtifact(item, artifact);
+  if (Array.isArray(args.plan)) item.plan = normalizePlan(args.plan);
+  if (Array.isArray(args.links)) item.links = normalizeLinks(args.links, item.id);
+  if (textOf(args.kind)) item.kind = normalizeKind(args.kind);
+  if (textOf(args.stall)) {
+    const stall = normalizeStall(args.stall, args.stallNote);
+    if (stall !== undefined) item.stall = stall;
+  }
+  if (textOf(args.verify)) {
+    const verify = normalizeVerify(args.verify, args.checklist);
+    if (verify !== undefined) item.verify = verify;
+  }
+  if (Array.isArray(args.options)) {
+    item.options = normalizeOptions(args.options);
+    item.decision = null;
+  }
+  if (Array.isArray(args.issues)) item.issues = normalizeIssues(args.issues);
+  if (args.parent !== undefined) {
+    const parent = textOf(args.parent);
+    item.parentId = parent === '-' ? '' : parent;
+  }
+  if (args.grant !== undefined) item.grantCategory = textOf(args.grant).slice(0, 60);
+  // 客户端发过「重新判断」后回写时间戳，免得同一个变动反复触发
+  if (args.lastJudgeAt !== undefined) item.lastJudgeAt = Number(args.lastJudgeAt) || Date.now();
+  // 客户端把提示词发进对话时会回写 prompt：记下这一笔，作为「这条回答是插件催出来的」的时间依据。
+  if (textOf(args.prompt)) item.lastPluginSendAt = Date.now();
+  if (args.source !== undefined) item.source = textOf(args.source).slice(0, 20);
+  markStep(item, args.step);
+  touch(item);
+  saveBoard(board);
+  // 声明了授权项却不在台账里 → 先补一条，卡片里才有东西可改。
+  if (args.grant !== undefined) {
+    try {
+      ensureGrantsFor([item]);
+    } catch {
+      /* 补登记失败不影响这次更新 */
+    }
+  }
+  const open = openItems(board);
+  return { ok: true, id: item.id, text: `已更新 ${oneLine(item)}\n${table(board, open, open.length)}` };
+}
+
+function closeAction(board, args, now) {
+  const item = findItem(board, args.id);
+  if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
+  item.status = 'done';
+  const conclusion = textOf(args.conclusion) || textOf(args.note);
+  if (conclusion) item.conclusion = conclusion.slice(0, 800);
+  item.next = '';
+  const artifact = textOf(args.artifact);
+  if (artifact) addArtifact(item, artifact);
+  touch(item);
+  saveBoard(board);
+  const open = openItems(board);
+  return {
+    ok: true,
+    id: item.id,
+    text: `已收尾 ${item.id}：${item.title}${item.conclusion ? `\n结论：${item.conclusion}` : ''}\n${table(board, open, open.length)}`,
+  };
+}
+
+function dropAction(board, args, now) {
+  const item = findItem(board, args.id);
+  if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
+  item.status = 'dropped';
+  item.next = '';
+  const reason = textOf(args.note) || textOf(args.conclusion);
+  if (reason) item.conclusion = reason.slice(0, 800);
+  touch(item);
+  saveBoard(board);
+  const open = openItems(board);
+  return { ok: true, id: item.id, text: `已搁置 ${item.id}：${item.title}\n${table(board, open, open.length)}` };
+}
+
+function listAction(board, args) {
+  const filter = textOf(args.filter) || 'open';
+  const open = openItems(board);
+  if (filter === 'all') {
+    const recent = board.items.slice().sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0)).slice(0, 40);
+    return { ok: true, text: `焦点台（最近 40 条，含已收尾）\n${table(board, recent, open.length)}` };
+  }
+  if (filter === 'session') {
+    const wanted = textOf(args.session);
+    const mine = open.filter((item) => !wanted || item.sessionId === wanted);
+    return { ok: true, text: `焦点台（本会话未收尾 ${mine.length} 项 / 全库 ${open.length} 项）\n${table(board, mine, open.length)}` };
+  }
+  return { ok: true, text: `焦点台（未收尾 ${open.length} 项）\n${table(board, open, open.length)}` };
+}
+
+/* ------------------------------------------------------------------ */
+/* 决策（decide / auto）：多数焦点本质是选择题。条目带 kind + options， */
+/* 用户点选即决策；choiceLog 累积偏好，同类题达到置信阈值时自动决策。   */
+/* ------------------------------------------------------------------ */
+
+const KINDS = new Set(['choice', 'task', 'blocked', 'waiting', 'clarify']);
+/** 卡点主体：谁在等。authorization = 机器能做但缺人类授权；policy = 被 AI 规则/禁区拦住。 */
+const STALL_OWNERS = new Set(['human', 'machine', 'authorization', 'policy']);
+/** 选项执行者：这个选型选完之后，活由谁干。 */
+const EXECUTORS = new Set(['machine', 'human', 'both']);
+/** 澄清题指出的问题类型：说不清 / 前后矛盾 / 撞项目规则 / 撞代码现状。 */
+const ISSUE_KINDS = new Set(['vague', 'contradiction', 'rule', 'code']);
+const ISSUE_LABEL = {
+  vague: '说不清',
+  contradiction: '前后矛盾',
+  rule: '撞项目规则',
+  code: '撞代码现状',
+};
+const AUTO_MIN_HITS = 3;
+const AUTO_MIN_RATIO = 0.75;
+const DANGER = /push|发布|部署|删除|删掉|清空|生产|花钱|付款|合并|打标签|force/i;
+
+function normalizeKind(value) {
+  const kind = textOf(value);
+  return KINDS.has(kind) ? kind : 'task';
+}
+
+/** 澄清题要指出的东西：哪一句、和什么冲突、要人回答什么。最多 6 条。 */
+function normalizeIssues(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (let index = 0; index < Math.min(raw.length, 6); index += 1) {
+    const entry = raw[index];
+    if (!entry || typeof entry !== 'object') continue;
+    const point = textOf(entry.point);
+    if (!point) continue;
+    const given = textOf(entry.kind);
+    out.push({
+      kind: ISSUE_KINDS.has(given) ? given : 'vague',
+      point: point.slice(0, 300),
+      evidence: textOf(entry.evidence).slice(0, 300),
+      ask: textOf(entry.ask).slice(0, 200),
+    });
+  }
+  return out;
+}
+
+function normalizeOptions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (let index = 0; index < Math.min(raw.length, 6); index += 1) {
+    const entry = raw[index];
+    const source = typeof entry === 'string' ? { label: entry } : entry && typeof entry === 'object' ? entry : null;
+    if (!source) continue;
+    const label = textOf(source.label);
+    if (!label) continue;
+    const given = textOf(source.executor);
+    out.push({
+      id: (textOf(source.id) || String.fromCharCode(97 + index)).slice(0, 4),
+      label: label.slice(0, 200),
+      note: textOf(source.note).slice(0, 200),
+      recommended: source.recommended === true,
+      executor: EXECUTORS.has(given) ? given : 'machine',
+    });
+  }
+  return out;
+}
+
+/** 卡点主体：human / machine / authorization / policy；'none' 表示已无卡点。 */
+function normalizeStall(value, note) {
+  const owner = textOf(value);
+  if (owner === 'none') return null;
+  if (!STALL_OWNERS.has(owner)) return undefined;
+  return { owner, note: textOf(note).slice(0, 160) };
+}
+
+/* ------------------------------------------------------------------ */
+/* 结果核验（verify）：人类执行的事里，有一类机器事后查不到结果         */
+/* （改后台开关、点控制台、线下操作）。这类必须留回填位 + 自检清单，      */
+/* 否则人会凭印象回一句「好了」，把错误事实写进账本。                   */
+/* ------------------------------------------------------------------ */
+
+const VERIFY_MODES = new Set(['machine', 'human', 'blind']);
+
+function normalizeVerify(value, checklist) {
+  const mode = textOf(value);
+  if (!VERIFY_MODES.has(mode)) return undefined;
+  if (mode === 'machine') return { mode, checklist: [] };
+  const list = Array.isArray(checklist)
+    ? checklist.map((entry) => textOf(entry).slice(0, 120)).filter(Boolean).slice(0, 6)
+    : [];
+  return { mode, checklist: list, result: null };
+}
+
+function recordFill(item, body, now) {
+  const verify = item.verify && typeof item.verify === 'object' ? item.verify : { mode: 'human', checklist: [] };
+  const passed = Array.isArray(body.passed) ? body.passed.map((entry) => textOf(entry)).filter(Boolean) : [];
+  const status = textOf(body.result);
+  verify.result = {
+    at: now,
+    status: status === 'fail' ? 'fail' : status === 'partial' ? 'partial' : 'ok',
+    passed,
+    evidence: textOf(body.evidence).slice(0, 400),
+  };
+  item.verify = verify;
+  if (verify.result.status === 'ok' && item.stall && item.stall.owner === 'human') item.stall = null;
+  touch(item);
+}
+
+/** 危险动作永远不自动决策：留给望月亲手拍板。 */
+function optionIsRisky(option) {
+  return DANGER.test(`${option.label} ${option.note}`);
+}
+
+function recordChoice(board, item, option, auto, now, reason) {
+  const executor = EXECUTORS.has(textOf(option.executor)) ? textOf(option.executor) : 'machine';
+  item.decision = {
+    optionId: option.id,
+    label: option.label,
+    at: now,
+    auto: Boolean(auto),
+    executor,
+    reason: textOf(reason),
+  };
+  if (item.status === 'open' || item.status === 'blocked') item.status = 'doing';
+  // 决定一旦做了，卡点就变了：机器执行的等机器，人要执行的等望月，缺授权的等授权。
+  if (executor === 'machine') {
+    item.next = `按已选方案「${option.label}」推进（机器执行）`;
+    item.stall = null;
+  } else if (executor === 'human') {
+    item.next = `执行「${option.label}」需望月操作`;
+    item.stall = { owner: 'human', note: '决定已定，执行需你' };
+  } else {
+    item.next = `按「${option.label}」推进：机器做前置，望月做最后一步`;
+    item.stall = { owner: 'human', note: '机器完成后需你收尾' };
+  }
+  touch(item);
+  // 偏好账本只记「这道题最后的答案」：同一道题点第二次是在改主意，不是又做了一次决策。
+  const log = (Array.isArray(board.choiceLog) ? board.choiceLog : []).filter((entry) => entry.itemId !== item.id);
+  log.push({ at: now, itemId: item.id, label: option.label, auto: Boolean(auto), executor });
+  board.choiceLog = log.slice(-200);
+}
+
+/** 同一道题只认最后一次答案：点击是交互，排到最后那一下才是决策。 */
+function dedupeChoiceLog(log) {
+  const lastByItem = new Map();
+  for (const entry of Array.isArray(log) ? log : []) {
+    const key = textOf(entry.itemId) || `anon-${entry.at}`;
+    lastByItem.set(key, entry);
+  }
+  return [...lastByItem.values()];
+}
+
+/** 历史偏好：这组选项里，我过去最常选哪个。 */
+function preference(board, options) {
+  const log = dedupeChoiceLog(board.choiceLog);
+  if (log.length === 0 || options.length === 0) return null;
+  const counts = new Map();
+  for (const entry of log) counts.set(entry.label, (counts.get(entry.label) || 0) + 1);
+  let best = null;
+  let total = 0;
+  for (const option of options) {
+    const hits = counts.get(option.label) || 0;
+    total += hits;
+    if (!best || hits > best.hits) best = { option, hits };
+  }
+  if (!best || best.hits === 0) return null;
+  return { option: best.option, hits: best.hits, total, ratio: total ? best.hits / total : 0 };
+}
+
+function matchOption(options, wanted) {
+  const target = textOf(wanted);
+  if (!target) return undefined;
+  return (
+    options.find((option) => option.id === target) ||
+    options.find((option) => option.label === target) ||
+    options.find((option) => option.label.includes(target))
+  );
+}
+
+function decideAction(board, args, now) {
+  const item = findItem(board, args.id);
+  if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
+  const options = Array.isArray(item.options) ? item.options : [];
+  if (options.length === 0) {
+    return { ok: false, text: `${item.id} 还没有 options。update 时传 options:[{label, note, recommended}] 再让望月选。` };
+  }
+  const chosen = matchOption(options, args.option);
+  if (!chosen) {
+    return {
+      ok: false,
+      text: `没匹配到选项「${textOf(args.option)}」。可选：${options.map((option) => `${option.id}=${option.label}`).join('；')}`,
+    };
+  }
+  recordChoice(board, item, chosen, false, now, textOf(args.note) || '手动决策');
+  saveBoard(board);
+  return {
+    ok: true,
+    id: item.id,
+    text: `已决策 ${item.id}：选 ${chosen.id}「${chosen.label}」\n下一步改为：${item.next}\n偏好账本 ${(board.choiceLog || []).length} 条。`,
+  };
+}
+
+/** 机机交互：对安全的、历史一致的选择题自动拍板，其余列出来等望月。 */
+function autoAction(board, now) {
+  const waiting = openItems(board).filter(
+    (item) => item.kind === 'choice' && !item.decision && Array.isArray(item.options) && item.options.length > 0,
+  );
+  const decided = [];
+  const suspended = [];
+  // 阈值不再写死：习惯面板里可调，存在账本 board.auto 上。
+  const cfg = autoConfig(board);
+  if (!cfg.enabled) {
+    return {
+      ok: true,
+      text: `自动决策已在「习惯」里关掉（阈值 ${cfg.minHits} 次 / ${Math.round(cfg.ratio * 100)}%），选择题全部留给你。`,
+    };
+  }
+  for (const item of waiting) {
+    if (item.verify && item.verify.mode === 'blind') {
+      suspended.push({ item, why: '结果机器查不到（blind）：必须你亲手执行并回填' });
+      continue;
+    }
+    const pref = preference(board, item.options);
+    if (!pref) {
+      suspended.push({ item, why: '没有历史偏好' });
+      continue;
+    }
+    if (optionIsRisky(pref.option)) {
+      suspended.push({ item, why: `历史倾向「${pref.option.label}」但属危险动作`, pref });
+      continue;
+    }
+    if (pref.hits < cfg.minHits || pref.ratio < cfg.ratio) {
+      suspended.push({ item, why: `历史仅 ${pref.hits}/${pref.total}，低于阈值`, pref });
+      continue;
+    }
+    recordChoice(board, item, pref.option, true, now, `历史 ${pref.hits}/${pref.total} 次选同类方案`);
+    decided.push({ item, pref });
+  }
+  if (decided.length > 0) saveBoard(board);
+  const lines = [];
+  if (decided.length === 0 && suspended.length === 0) {
+    return { ok: true, text: '没有待决策的选择题。' };
+  }
+  if (decided.length > 0) {
+    lines.push(`自动决策 ${decided.length} 条（历史一致且非危险动作）：`);
+    for (const row of decided) {
+      const executor = textOf(row.pref.option.executor) || 'machine';
+      const who =
+        executor === 'human' ? '，决定已定、执行等望月' : executor === 'both' ? '，机器做完望月收尾' : '，机器直接执行';
+      lines.push(
+        `- ${row.item.id} 选「${row.pref.option.label}」（历史 ${row.pref.hits}/${row.pref.total}${who}）`,
+      );
+    }
+  }
+  if (suspended.length > 0) {
+    lines.push(`留给望月 ${suspended.length} 条：`);
+    for (const row of suspended) {
+      const hint = row.pref ? `，倾向 ${row.pref.option.id}「${row.pref.option.label}」(${row.pref.hits}/${row.pref.total})` : '';
+      lines.push(`- ${row.item.id} ${row.item.title}：${row.why}${hint}`);
+    }
+  }
+  return { ok: true, text: lines.join('\n') };
+}
+
+/** 项目大纲：比条目更稳的决策依据（目标/原则/禁区/阶段）。 */
+const OUTLINE_CANDIDATES = ['docs/项目大纲.md', 'docs/project-outline.md', 'AI_GUARD.md', 'docs/AI_GUARD.md'];
+const OUTLINE_KEYS = /铁律|禁区|红线|永不|禁止|门禁|必须|DoD|约定/;
+
+function outlineBases() {
+  const bases = [];
+  const env = textOf(process.env.DSH_WORKSPACE);
+  if (env) bases.push(env);
+  // 账本里记过复核基准目录，就是最可靠的工作区根。
+  try {
+    for (const item of loadBoard().items) {
+      const base = textOf(item && item.review && item.review.base);
+      if (base && !bases.includes(base)) bases.push(base);
+    }
+  } catch {
+    /* ignore */
+  }
+  bases.push(process.cwd());
+  return bases;
+}
+
+function loadOutline() {
+  for (const base of outlineBases()) {
+    for (const rel of OUTLINE_CANDIDATES) {
+      let raw;
+      try {
+        raw = fs.readFileSync(path.join(base, rel), 'utf8');
+      } catch {
+        continue;
+      }
+      const headings = [];
+      const keyLines = [];
+      for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        if (/^#{1,3}\s+/.test(trimmed)) {
+          headings.push(trimmed.replace(/^#+\s+/, '').slice(0, 40));
+        } else if (OUTLINE_KEYS.test(trimmed) && keyLines.length < 12) {
+          keyLines.push(trimmed.replace(/^[-*>\s]+/, '').slice(0, 110));
+        }
+      }
+      return { path: rel, base, chars: raw.length, headings: headings.slice(0, 16), keyLines };
+    }
+  }
+  return null;
+}
+
+function outlineDigest(outline) {
+  if (!outline) return '';
+  const head = outline.headings.length ? `目录：${outline.headings.join(' · ')}` : '';
+  const keys = outline.keyLines.length ? `要点：\n${outline.keyLines.map((line) => `- ${line}`).join('\n')}` : '';
+  return `[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
+    keys ? `\n${keys}` : ''
+  }`;
+}
+
+function briefAction() {
+  const outline = loadOutline();
+  if (!outline) {
+    return {
+      ok: false,
+      text: '没有找到项目大纲。建议让望月建 docs/项目大纲.md（五段：目标 / 原则 / 禁区 / 当前阶段 / 成功标准），或直接用 AI_GUARD.md 充当；建好我再读。',
+    };
+  }
+  return { ok: true, text: outlineDigest(outline) };
+}
+
+function reviewAction(board, args, now) {
+  const id = textOf(args.id);
+  if (!id) return { ok: false, text: 'review 需要 id（形如 f-7）。先 focus list 看清单。' };
+  const item = findItem(board, id);
+  if (!item) return { ok: false, text: `账本里没有 ${id}。` };
+  const extra = textOf(args.artifact);
+  if (extra) addArtifact(item, extra);
+  const { base, prints } = applyReview(item, now, args.base);
+  saveBoard(board);
+  const tracked = Object.keys(prints);
+  const lines = tracked.map(
+    (ref) => `- ${ref} ${prints[ref] ? `size ${prints[ref].size} · mtime ${new Date(prints[ref].at).toISOString()}` : '（当前不存在，只记了空基线）'}`,
+  );
+  return {
+    ok: true,
+    id,
+    text: [
+      `已复核 ${id}：基准 ${base}，跟踪 ${tracked.length} 个产物，过期计时重置。`,
+      ...(lines.length ? lines : ['- 这条没登记产物：只重置了计时。收工 close 时用 artifact 登记产出，才能发现被间接覆盖。']),
+    ].join('\n'),
+  };
+}
+
+function runAction(args, sessionId) {
+  const board = loadBoard();
+  const now = Date.now();
+  const action = textOf(args.action);
+  switch (action) {
+    case 'open':
+      return openAction(board, args, sessionId, now);
+    case 'update':
+      return updateAction(board, args, now);
+    case 'close':
+      return closeAction(board, args, now);
+    case 'drop':
+      return dropAction(board, args, now);
+    case 'list':
+      return listAction(board, args);
+    case 'review':
+      return reviewAction(board, args, now);
+    case 'decide':
+      return decideAction(board, args, now);
+    case 'auto':
+      return autoAction(board, now);
+    case 'brief':
+      return briefAction();
+    default:
+      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief。` };
+  }
+}
+
+const TOOL = {
+  name: 'focus',
+  description: TOOL_DESCRIPTION,
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief'],
+        description:
+          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲。',
+      },
+      id: { type: 'string', description: 'update / close / drop / review 必填，形如 f-3。' },
+      title: { type: 'string', description: 'open 必填：一句话任务名，用户原话压缩。' },
+      intent: { type: 'string', description: 'open 推荐：用户的原始诉求，防止长对话丢失初衷。' },
+      status: { type: 'string', enum: ['open', 'doing', 'blocked', 'pending', 'dropped'], description: 'update 用；pending=搁置但没放弃（进「待定」看板）。' },
+      note: { type: 'string', description: 'update/drop：本轮进展或半成品结论。' },
+      next: { type: 'string', description: 'update/open：下一步动作。' },
+      artifact: { type: 'string', description: 'update/close：产出路径或 URL。' },
+      conclusion: { type: 'string', description: 'close/drop：定稿结论。' },
+      base: { type: 'string', description: 'review 用：产物相对路径的基准目录（绝对路径）；不传则自动推断。' },
+      plan: {
+        type: 'array',
+        description:
+          'open/update：这件事的完整步骤链（已走过的步骤也要写，别只写当前步），面板据此画流程图与进度。',
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string', description: '步骤名。' },
+            state: { type: 'string', enum: ['done', 'doing', 'todo', 'blocked'], description: '该步状态，默认 todo。' },
+            note: { type: 'string', description: '该步的关键结果或产出（一句话）。' },
+          },
+          required: ['title'],
+          additionalProperties: false,
+        },
+      },
+      step: { type: 'string', description: 'open/update：当前所在步骤（按标题匹配，会把该步标成 doing）。' },
+      links: {
+        type: 'array',
+        description: 'open/update：这件事与别的条目的关系（整条替换）；面板据此画拓扑图。',
+        items: {
+          type: 'object',
+          properties: {
+            to: { type: 'string', description: '另一条的 id，形如 f-6。' },
+            kind: {
+              type: 'string',
+              enum: ['blocks', 'relates', 'parent'],
+              description: 'blocks=本条目阻塞它；relates=相关；parent=本条目是它的上一级。默认 relates。',
+            },
+            note: { type: 'string', description: '为什么有这条边（一句话）。' },
+          },
+          required: ['to'],
+          additionalProperties: false,
+        },
+      },
+      kind: {
+        type: 'string',
+        enum: ['choice', 'task', 'blocked', 'waiting', 'clarify'],
+        description:
+          'open/update：这条属于哪类。choice=要望月拍板的选择题；task=纯执行；blocked=被卡住；waiting=等外部；clarify=他的说法不清/自相矛盾/与项目规则或代码冲突，得先澄清才敢动手。',
+      },
+      issues: {
+        type: 'array',
+        description:
+          'open/update：kind=clarify 时必填。逐条写明「哪句话有问题、和什么冲突、要他回答什么」，不要笼统说「需求不清」。',
+        items: {
+          type: 'object',
+          properties: {
+            kind: {
+              type: 'string',
+              enum: ['vague', 'contradiction', 'rule', 'code'],
+              description: 'vague=指意不明；contradiction=前后矛盾；rule=与项目规则/AI_GUARD 冲突；code=与代码现状冲突。',
+            },
+            point: { type: 'string', description: '问题本身：引用原话或指出缺什么。' },
+            evidence: { type: 'string', description: '依据：AI_GUARD 第几条 / 文件:行 / 他前一句原话。' },
+            ask: { type: 'string', description: '需要他回答的那个具体问题（一句）。' },
+          },
+          required: ['kind', 'point'],
+          additionalProperties: false,
+        },
+      },
+      parent: {
+        type: 'string',
+        description:
+          'open/update：把这条挂到某个「主焦点」下（填主焦点 id）。同一件事散在多个对话时，先建/找一条主焦点，再把各对话里的条目挂上去，子焦点各自保留出处；主焦点的「发到会话 / 持续推进」默认用最近提过它的那个会话。填 "-" 表示解除挂载。',
+      },
+      grant: {
+        type: 'string',
+        description:
+          'open/update：这条卡在授权上时，填「授权台」里对应的 category（如 git-push / deploy / db-write-prod）。面板会把那条授权的四档设置直接嵌进这张卡片，望月就地改，不用跳去授权页。',
+      },
+      source: {
+        type: 'string',
+        description: 'open/update：来源标志。填 "gitee" 表示这条来自 Gitee/本地 git（盘查发现的分支、未提交改动、冲突），不是对话里提出来的；面板会打「Gitee」标记并支持筛选。',
+      },
+      options: {
+        type: 'array',
+        description:
+          'open/update：选择题的候选方案（整条替换）。给了 options 就等于把这条变成选择题；推荐项放第一个并标 recommended。',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '短 id（a/b/c），不传按顺序生成。' },
+            label: { type: 'string', description: '选项本身，一句话说清选它会怎样。' },
+            note: { type: 'string', description: '取舍/代价（可选）。' },
+            recommended: { type: 'boolean', description: '是否为我的推荐项。' },
+            executor: {
+              type: 'string',
+              enum: ['machine', 'human', 'both'],
+              description: '选它之后活由谁干：machine=我执行；human=望月执行；both=我做完他收尾。默认 machine。',
+            },
+          },
+          required: ['label'],
+          additionalProperties: false,
+        },
+      },
+      stall: {
+        type: 'string',
+        enum: ['human', 'machine', 'authorization', 'policy', 'none'],
+        description:
+          '卡在谁身上：human=等望月；machine=等机器跑完；authorization=机器能做但缺人类授权；policy=被 AI 规则或禁区拦住；none=解除卡点。',
+      },
+      stallNote: { type: 'string', description: '卡点的具体说明（一句话，写清在等什么）。' },
+      verify: {
+        type: 'string',
+        enum: ['machine', 'human', 'blind'],
+        description:
+          '结果谁来核验：machine=机器自己查（默认）；human=人能间接核实；blind=机器事后完全查不到（改后台/点控制台/线下操作），必须靠人回填。',
+      },
+      checklist: {
+        type: 'array',
+        description: 'verify=human/blind 时给的自检清单（3-5 条），供望月在面板上逐项确认后再回填。',
+        items: { type: 'string' },
+      },
+      option: { type: 'string', description: 'decide 用：选项 id（a/b/c）或 label 片段。' },
+      filter: { type: 'string', enum: ['open', 'session', 'all'], description: 'list 用，默认 open。' },
+      session: { type: 'string', description: 'list filter=session 时按会话过滤（一般留空）。' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: { type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' }, text: { type: 'string' } } },
+    render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }],
+  },
+  async execute(args, exec) {
+    const input = args && typeof args === 'object' ? args : {};
+    const sessionId = exec && exec.agent && exec.agent.id ? String(exec.agent.id) : '';
+    try {
+      return runAction(input, sessionId);
+    } catch (error) {
+      return { ok: false, text: `焦点台写入失败：${error && error.message ? error.message : String(error)}` };
+    }
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/* Panel bridge: the dock strip is plain browser code; it reads the     */
+/* board over a same-origin route (same pattern as dsh-switchman).      */
+/* ------------------------------------------------------------------ */
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function isLoopback(req) {
+  const address = (req.socket && req.socket.remoteAddress) || '';
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 64 * 1024) {
+        reject(new Error('payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
+ * 「继续这条」实际发出去的那句话：Host 生成默认稿，面板可以改，改完就按改后的发。
+ * 放在 Host 这里是为了两处座位（条带 / 面板）用同一份话术，避免各写一套。
+ *
+ * 关键：提示词要按「这活儿归谁」写，不能一律写成机器味的长文。
+ * 人在做验证/授权/拍板时，他要发出去的是一句回话，不是一份开工说明。
+ */
+function promptKindOf(item) {
+  const owner = (item.stall && item.stall.owner) || 'machine';
+  const verify = item.verify || {};
+  if ((item.kind || 'task') === 'clarify') return 'clarify';
+  if (item.kind === 'choice' && !item.decision) return 'decide';
+  if (verify.mode && verify.mode !== 'machine' && !verify.result) return 'verify';
+  if (owner === 'human') return 'verify';
+  if (owner === 'authorization') return 'authorize';
+  if (owner === 'policy') return 'policy';
+  return 'machine';
+}
+
+/** 人做完了要回报：能删到两行就两行，只有真需要逐项目检时才列清单。 */
+function verifyPrompt(item) {
+  const verify = item.verify || {};
+  const checklist = Array.isArray(verify.checklist) ? verify.checklist : [];
+  const lines = [`【我操作完了】${item.id} ${item.title}`];
+  if (checklist.length > 0) {
+    lines.push('结果：成功（另两个是「部分成功」/「失败」，留一个）');
+    lines.push('逐项：');
+    checklist.forEach((entry, index) => lines.push(`${index + 1}) ${textOf(entry)}：OK`));
+    lines.push('证据：（可留空）');
+  } else {
+    // 不留空占位：一句结果 + 一句备注，改差异就行，原样发出去也读得懂。
+    lines.push('结果：成功（另两个是「部分成功」/「失败」，留一个）');
+    lines.push('备注：（有问题才写，没问题删掉这行）');
+  }
+  return lines.join('\n');
+}
+
+function authorizePrompt(item) {
+  return [
+    `【授权】${item.id} ${item.title}`,
+    '可以做，按原计划执行。',
+    '（要限定范围就在这句后面补一句）',
+  ].join('\n');
+}
+
+function policyPrompt(item) {
+  const next = textOf(item.next);
+  return [
+    `【放行】${item.id} ${item.title}`,
+    next ? `要动的部分是「${next}」，我看过没问题，可以走。` : '我看过没问题，可以走。',
+  ].join('\n');
+}
+
+function decidePrompt(item) {
+  const options = Array.isArray(item.options) ? item.options : [];
+  return [
+    `【选择】${item.id} ${item.title}`,
+    `我选：${options.map((option) => `${option.id}「${option.label}」`).join(' / ') || '<a/b/c>'}`,
+    '理由（可选）：',
+  ].join('\n');
+}
+
+function clarifyPrompt(item) {
+  const issues = Array.isArray(item.issues) ? item.issues : [];
+  const lines = [`【澄清】${item.id} ${item.title}`];
+  if (issues.length === 0) {
+    lines.push('1) <把你的意思说清楚>');
+    return lines.join('\n');
+  }
+  lines.push('逐条回答：');
+  issues.forEach((issue, index) => {
+    const ask = textOf(issue.ask) || textOf(issue.point);
+    lines.push(`${index + 1}) ${ask}：<你的答复>`);
+  });
+  return lines.join('\n');
+}
+
+/** 机器干的活才需要那份说明书：现状、步骤、卡点、本轮交付要求。 */
+function machinePrompt(item) {
+  const steps = Array.isArray(item.plan) ? item.plan : [];
+  const current =
+    steps.find((step) => step.state === 'doing') ||
+    steps.find((step) => step.state === 'blocked') ||
+    steps.find((step) => step.state === 'todo');
+  const lines = [`继续推进焦点台条目 ${item.id}「${item.title}」。`];
+  const intent = textOf(item.intent);
+  if (intent) lines.push(`初衷：${intent}`);
+  if (current) {
+    const progress = planProgress(item.plan);
+    if (progress.total > 0) lines.push(`步骤：${progress.done}/${progress.total} 已完成，当前「${current.title}」`);
+    else lines.push(`当前步骤：${current.title}`);
+  }
+  const stallNote = item.stall && textOf(item.stall.note);
+  if (stallNote) lines.push(`已知卡点：${stallNote}`);
+  const next = textOf(item.next);
+  lines.push(next ? `下一步：${next}` : '下一步：先 focus list 核对账本，再决定下一步。');
+  if (Number(item.rounds || 0) > 0) lines.push(`这是自动持续推进的第 ${Number(item.rounds) + 1} 轮。`);
+  lines.push('本轮交付要求（焦点台会按账本自动判断下一轮）：');
+  lines.push('1) 动手前先 focus list 看账本现状；');
+  lines.push('2) 干完用 focus update 写清进展（note）与新的下一步（next），有 plan 就 update step；');
+  lines.push('3) 产物变了就 focus review 重建基线，否则它会被标成「依据已变」而不再自动推进；');
+  lines.push('4) 要望月拍板的写成 kind:"choice" + options 并标 stall，别自己替他决定；');
+  lines.push('5) 真收尾才用 focus close。');
+  return lines.join('\n');
+}
+
+function resumePromptOf(item) {
+  // 前缀是给「新增回答检测」看的标记：插件自己发的推进指令不算新的人类输入。
+  return `${AUTO_PROMPT_MARK}${resumePromptBodyOf(item)}`;
+}
+
+function resumePromptBodyOf(item) {
+  // Gitee 冲突判断这类条目自带整段任务书，直接用它，别套模板。
+  if (textOf(item.promptOverride)) return textOf(item.promptOverride);
+  const kind = promptKindOf(item);
+  if (kind === 'verify') return verifyPrompt(item);
+  if (kind === 'authorize') return authorizePrompt(item);
+  if (kind === 'policy') return policyPrompt(item);
+  if (kind === 'decide') return decidePrompt(item);
+  if (kind === 'clarify') return clarifyPrompt(item);
+  return machinePrompt(item);
+}
+
+/**
+ * 「重新判断」提示词，未收尾 / 已收尾两种都支持。
+ * 共同点：拿它的初衷 + 过程 + 结论，去对当下的代码与文档重新判一遍，不原地复用。
+ * 差别：未收尾三选一（仍按原样 / 收尾搁置 / 改写或另开）；已收尾二选一（新开 / 承认无需激活）。
+ */
+function rejudgePromptOf(item) {
+  const closed = item.status === 'done' || item.status === 'dropped';
+  const notes = (Array.isArray(item.notes) ? item.notes : []).slice(-3).map((note) => textOf(note.text));
+  const doneSteps = (Array.isArray(item.plan) ? item.plan : [])
+    .filter((step) => step.state === 'done')
+    .map((step) => textOf(step.title));
+  const lines = [
+    closed
+      ? `【重新判断】旧条目 ${item.id}「${item.title}」已收尾，别直接重开它。请结合当下的代码与文档重新判断一次：`
+      : `【重新判断】在办条目 ${item.id}「${item.title}」还挂在这里，先别顺着往下做。请结合当下的代码与文档重新判断一次：`,
+    `当初的初衷：${textOf(item.intent) || '（没记）'}`,
+  ];
+  if (closed) lines.push(`当时的收尾结论：${textOf(item.conclusion) || '（没写结论）'}`);
+  else if (textOf(item.next)) lines.push(`账本上记的下一步：${textOf(item.next)}`);
+  if (notes.length) lines.push(`最后的进展：${notes.join(' / ').slice(0, 300)}`);
+  if (doneSteps.length) lines.push(`已完成步骤：${doneSteps.join('、').slice(0, 200)}`);
+  const stallNote = item.stall && textOf(item.stall.note);
+  if (stallNote) lines.push(`已知卡点：${stallNote}`);
+  lines.push('要求：');
+  lines.push('1) 先读现在的代码与文档（必要时 git log），确认这条是否仍然成立、有没有被后续改动间接覆盖；');
+  if (closed) {
+    lines.push('2) 确实还有该做的事 → focus open 建**新条目**（标题写清这次要干什么），links 以 relates 指向旧条目；**不要 reopen 旧条目**；');
+    lines.push('3) 已经没有该做的事 → 明确回「无需重新激活」并说明理由；判断不出新焦点是允许的；');
+  } else {
+    lines.push('2) 结论仍成立、下一步没变 → 只回一句「判断：仍按原样推进」并说明你核对了什么，**别重复堆计划**；');
+    lines.push('3) 前提已经变了（做完了 / 方向错了 / 被别的方案取代）→ focus close 收尾或 focus drop 搁置，写清结论，别硬撑；');
+    lines.push('4) 该做的事变了 → focus update 改写 next/plan；真变成另一件事时另开新条目并 links 指向它；');
+  }
+  lines.push(`${closed ? 4 : 5}) 不要为了让旧的活过来而编造工作。`);
+  return lines.join('\n');
+}
+
+/**
+ * 「持续推进」能不能自动跑到这条上：机器在等、结果机器看得见、不是待拍板的选择题、
+ * 结论没过期、有会话可发。不满足的写明原因与分类，面板照实显示，不硬发。
+ *
+ * code 是停因分类，连发终点的汇总就按它分组：
+ *   human / authorization / policy —— 卡在人身上（三种不同的"人"）
+ *   verify —— 人要回填结果；choice —— 人要拍板；review —— 人要重审
+ *   waiting —— 等前置条件（无会话、受阻）
+ */
+function loopState(item, now) {
+  if (!item.sessionId) return { ok: false, code: 'waiting', why: '没有会话归属，发不出去' };
+  if (item.status === 'blocked') return { ok: false, code: 'waiting', why: '状态是受阻' };
+  const owner = (item.stall && item.stall.owner) || 'machine';
+  if (owner === 'human') return { ok: false, code: 'human', why: textOf(item.stall && item.stall.note) || '等你确认或操作' };
+  if (owner === 'authorization') {
+    return { ok: false, code: 'authorization', why: textOf(item.stall && item.stall.note) || '机器能做，但缺你的授权' };
+  }
+  if (owner === 'policy') {
+    return { ok: false, code: 'policy', why: textOf(item.stall && item.stall.note) || '被 AI 规则或禁区拦住' };
+  }
+  const verify = item.verify || {};
+  if (verify.mode && verify.mode !== 'machine' && !verify.result) {
+    return {
+      ok: false,
+      code: 'verify',
+      why: verify.mode === 'blind' ? '结果机器看不见，要你回填' : '结果要你回报',
+    };
+  }
+  if ((item.kind || 'task') === 'clarify') {
+    return { ok: false, code: 'human', why: '是待澄清题：他的话还没说清 / 有冲突，等你答' };
+  }
+  if ((item.kind || 'task') === 'choice' && !item.decision) {
+    return { ok: false, code: 'human', why: '是选择题，等你拍板' };
+  }
+  const state = reviewState(item, now);
+  if (state.state !== 'fresh') {
+    const word = { stale: '结论过期', drifted: '依据已变', missing: '依据丢失' }[state.state] || '待复核';
+    return { ok: false, code: 'review', why: `${word}：先核对再自动推进` };
+  }
+  return { ok: true, code: 'ok', why: '机器可推进' };
+}
+
+/** 连发终点画像：谁还能被机器推进，其余的分别卡在哪种"人"身上。 */
+function loopSummary(open, now) {
+  const buckets = {
+    eligible: [],
+    human: [],
+    authorization: [],
+    policy: [],
+    verify: [],
+    review: [],
+    waiting: [],
+  };
+  open.forEach((item) => {
+    const state = loopState(item, now);
+    const entry = { id: item.id, title: item.title, why: state.why };
+    if (state.ok) {
+      buckets.eligible.push({ id: item.id, title: item.title });
+      return;
+    }
+    const bucket = buckets[state.code] ? state.code : 'waiting';
+    buckets[bucket].push(entry);
+  });
+  return buckets;
+}
+
+function panelPayload() {
+  const board = loadBoard();
+  const open = openItems(board);
+  const pendingItems = board.items
+    .filter((item) => item.status === 'pending')
+    .sort((a, b) => Number(b.parkedAt || b.updatedAt || 0) - Number(a.parkedAt || a.updatedAt || 0));
+  // 缺授权的条目要能在卡片里就地改机制：先把授权项补进台账（一分钟最多补一次）。
+  if (Date.now() - lastEnsureAt > 60000) {
+    lastEnsureAt = Date.now();
+    try {
+      ensureGrantsFor(board.items.filter((item) => isOpen(item)));
+    } catch {
+      /* 补登记失败不影响面板 */
+    }
+  }
+  const now = Date.now();
+  const graph = linkGraph(open);
+  // 收尾过的条目不能从面板上凭空消失：留一份可翻的归档（最近的在前）。
+  const closedItems = board.items
+    .filter((item) => item.status === 'done' || item.status === 'dropped')
+    .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  return {
+    counts: {
+      open: open.length,
+      doing: open.filter((item) => item.status === 'doing').length,
+      blocked: open.filter((item) => item.status === 'blocked').length,
+      closed: closedItems.length,
+      total: board.items.length,
+    },
+    closed: closedItems.slice(0, 30).map((item) => ({
+      id: item.id,
+      title: item.title,
+      status: item.status,
+      kind: item.kind || 'task',
+      conclusion: textOf(item.conclusion).slice(0, 400),
+      artifacts: Array.isArray(item.artifacts) ? item.artifacts.length : 0,
+      updatedAt: Number(item.updatedAt || 0),
+      sessionId: item.sessionId || '',
+      // 收尾的东西不"重开"，要"重新判断"：拿当初的初衷/过程/结论去对现在的代码与文档。
+      rejudgePrompt: rejudgePromptOf(item),
+    })),
+    // 待定：人类的不确定想法 / 需求 / 搁置的焦点 —— 不参与自动调度，也不算收尾。
+    pending: pendingItems.map((item) => ({
+      id: item.id,
+      title: item.title,
+      kind: item.kind || 'task',
+      intent: textOf(item.intent).slice(0, 300),
+      next: textOf(item.next).slice(0, 300),
+      parkReason: textOf(item.parkReason).slice(0, 300),
+      parkedAt: Number(item.parkedAt || item.updatedAt || 0),
+      sessionId: item.sessionId || '',
+    })),
+    open: open.slice(0, 60).map((item) => {
+      const notes = Array.isArray(item.notes) ? item.notes : [];
+      const latest = notes.length ? notes[notes.length - 1] : null;
+      const state = reviewState(item, now);
+      // 主焦点：把「同一件事散在多个对话」收成父子两层，子焦点各自保留出处。
+      const children = open.filter((entry) => entry.parentId && entry.parentId === item.id);
+      const newestChild = children
+        .slice()
+        .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))[0];
+      return {
+        id: item.id,
+        title: item.title,
+        status: item.status,
+        next: textOf(item.next),
+        conclusion: textOf(item.conclusion),
+        lastNote: textOf(latest && latest.text).slice(0, 200),
+        notes: notes.length,
+        intent: textOf(item.intent).slice(0, 300),
+        plan: (Array.isArray(item.plan) ? item.plan : []).map((step) => ({
+          title: step.title,
+          state: step.state,
+          note: textOf(step.note),
+        })),
+        progress: planProgress(item.plan),
+        links: Array.isArray(item.links) ? item.links : [],
+        inbound: graph.inbound[item.id] || [],
+        kind: item.kind || 'task',
+        // 澄清题：逐条列出「哪句话有问题 / 和什么冲突 / 要他答什么」。
+        issues: (Array.isArray(item.issues) ? item.issues : []).map((issue) => ({
+          kind: ISSUE_KINDS.has(issue.kind) ? issue.kind : 'vague',
+          label: ISSUE_LABEL[issue.kind] || ISSUE_LABEL.vague,
+          point: textOf(issue.point),
+          evidence: textOf(issue.evidence),
+          ask: textOf(issue.ask),
+        })),
+        issueCount: Array.isArray(item.issues) ? item.issues.length : 0,
+        stall: item.stall || null,
+        verify: item.verify || { mode: 'machine', checklist: [], result: null },
+        // 老条目没有 executor 字段，输出时补默认值，面板才不会显示空标签。
+        options: (Array.isArray(item.options) ? item.options : []).map((option) => ({
+          ...option,
+          executor: EXECUTORS.has(textOf(option.executor)) ? option.executor : 'machine',
+        })),
+        decision: item.decision || null,
+        preference:
+          Array.isArray(item.options) && item.options.length > 0 ? preference(board, item.options) : null,
+        artifacts: Array.isArray(item.artifacts) ? item.artifacts.length : 0,
+        artifactList: [...new Set(shortList(item.artifacts))].slice(0, 4),
+        review: state.state,
+        reviewDays: state.days,
+        reviewChanged: state.changed.slice(0, 3),
+        reviewedAt: Number((item.review && item.review.at) || 0),
+        sessionId: item.sessionId || '',
+        // 主焦点没有自己的对话上下文：默认发到「最近一次提到它的那个子焦点」的会话。
+        sendSessionId: newestChild && newestChild.sessionId ? newestChild.sessionId : item.sessionId || '',
+        parentId: item.parentId || '',
+        // 授权被卡住的条目：指向「授权台」里对应的那条记录，面板内可直接改机制。
+        grantCategory: item.grantCategory || '',
+        // 这条要动的权限项（显式声明优先，没声明就按措辞认）——卡片里按它渲染就地授权控件。
+        grantCategories: grantCategoriesOf(item),
+        source: item.source || '',
+        // 会话变动检测（v0.61）：不再「对话动过就算」，只看最近一条 AI 回答是否命中本条。
+        sessionChangedAt: Number((sessionIndex().get(textOf(item.sendSessionId || item.sessionId)) || 0)),
+        lastJudgeAt: Number(item.lastJudgeAt || 0),
+        answerScan: (board.sched && board.sched.seen && board.sched.seen[item.id]) || null,
+        needsRejudge: Boolean(
+          board.sched &&
+            board.sched.seen &&
+            board.sched.seen[item.id] &&
+            board.sched.seen[item.id].matched &&
+            Number(board.sched.seen[item.id].seq || 0) > 0 &&
+            Number(board.sched.seen[item.id].at || 0) > Number(item.lastJudgeAt || 0),
+        ),
+        // 未收尾的条目也能「重新判断」（对当下的代码与文档再判一次）。
+        rejudgePrompt: rejudgePromptOf(item),
+        childCount: children.length,
+        children: children
+          .slice()
+          .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
+          .slice(0, 12)
+          .map((child) => ({
+            id: child.id,
+            title: child.title,
+            status: child.status,
+            next: textOf(child.next).slice(0, 120),
+            sessionId: child.sessionId || '',
+            updatedAt: Number(child.updatedAt || 0),
+          })),
+        updatedAt: Number(item.updatedAt || 0),
+        rounds: Number(item.rounds || 0),
+        lastRoundAt: Number(item.lastRoundAt || 0),
+        idleRounds: Number(item.idleRounds || 0),
+        roundLog: (Array.isArray(item.roundLog) ? item.roundLog : []).slice(-3).map((entry) => ({
+          at: Number(entry.at || 0),
+          round: Number(entry.round || 0),
+          changed: entry.changed !== false,
+          note: textOf(entry.note),
+        })),
+        // 「持续推进」用：能不能自动把下一轮发进去，不能的话卡在哪。
+        loop: loopState(
+          {
+            ...item,
+            sessionId: (newestChild && newestChild.sessionId) || item.sessionId || '',
+          },
+          now,
+        ),
+        // 面板可直接发出去的提示词：默认稿由 Host 生成，面板改了就按改后的发。
+        resumePrompt: resumePromptOf(item),
+        sent: item.sent
+          ? {
+              at: Number(item.sent.at || 0),
+              chars: textOf(item.sent.prompt).length,
+              sessionId: textOf(item.sent.sessionId),
+            }
+          : null,
+      };
+    }),
+    graph: {
+      nodes: open.slice(0, 60).map((item) => ({
+        id: item.id,
+        title: item.title.slice(0, 40),
+        status: item.status,
+        progress: planProgress(item.plan),
+      })),
+      edges: graph.edges,
+    },
+    // 连发终点画像：eligible 是还能自动跑的；其余按「卡在哪种人身上」分组。
+    loop: (() => {
+      const buckets = loopSummary(open, now);
+      return {
+        eligible: buckets.eligible,
+        blockers: {
+          human: buckets.human,
+          authorization: buckets.authorization,
+          policy: buckets.policy,
+          verify: buckets.verify,
+          review: buckets.review,
+          waiting: buckets.waiting,
+        },
+        state: board.loop || null,
+      };
+    })(),
+    outline: (() => {
+      const outline = loadOutline();
+      return outline ? { path: outline.path, chars: outline.chars } : null;
+    })(),
+  };
+}
+
+function boardRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+  return sendJson(res, 200, panelPayload());
+}
+
+/**
+ * 连发状态的落盘点。条目级状态走 /item；「整条连发跑没跑完、停在哪、为什么停」
+ * 属于账本级，单独一条路，F5 之后也能读到。
+ */
+async function loopRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const board = loadBoard();
+  board.loop = {
+    on: Boolean(body && body.on),
+    round: Number((body && body.round) || 0),
+    max: Number((body && body.max) || 0),
+    stopKind: textOf(body && body.stopKind),
+    stopWhy: textOf(body && body.stopWhy).slice(0, 400),
+    itemId: textOf(body && body.itemId),
+    at: Date.now(),
+  };
+  saveBoard(board);
+  return sendJson(res, 200, panelPayload());
+}
+
+async function itemRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const board = loadBoard();
+  const item = findItem(board, body && body.id);
+  if (!item) return sendJson(res, 404, { error: 'unknown item' });
+  const status = textOf(body.status);
+  if (status === 'pending') {
+    item.status = 'pending';
+    item.parkedAt = Date.now();
+    item.parkReason = textOf(body.reason) || item.parkReason || '';
+    item.next = textOf(body.next) || item.next || '';
+  } else if (status === 'done') {
+    item.status = 'done';
+    item.conclusion = textOf(body.conclusion) || item.conclusion || '';
+    item.next = '';
+  } else if (status === 'review') {
+    applyReview(item, Date.now(), body.base);
+  } else if (status === 'fill') {
+    recordFill(item, body, Date.now());
+  } else if (status === 'decide') {
+    const options = Array.isArray(item.options) ? item.options : [];
+    const chosen = matchOption(options, body.optionId);
+    if (!chosen) return sendJson(res, 400, { error: 'unknown option', id: item.id });
+    recordChoice(board, item, chosen, Boolean(body.auto), Date.now(), '在焦点台面板上点选');
+  } else if (status === 'drop') {
+    item.status = 'dropped';
+    item.conclusion = textOf(body.conclusion) || item.conclusion || '';
+    item.next = '';
+  } else if (status === 'sent') {
+    // 面板把提示词直接发进了会话：留一份「确实发过什么、发到哪」的证据。
+    item.sent = {
+      at: Date.now(),
+      prompt: textOf(body.prompt).slice(0, 2000),
+      sessionId: textOf(body.sessionId) || item.sessionId || '',
+    };
+    // 也是「插件发过问」的时间依据：回答检测靠它认出自己催出来的回答。
+    item.lastPluginSendAt = item.sent.at;
+  } else if (status === 'round') {
+    // 「持续推进」跑完一轮：记轮次、时间，以及这一轮到底有没有把条目往前推。
+    // 纯记事实，不动复核基线（基线要不要重建由这轮干的活决定，机器不替它作证）。
+    item.rounds = Number(item.rounds || 0) + 1;
+    item.lastRoundAt = Date.now();
+    const changed = body.changed !== false;
+    item.idleRounds = changed ? 0 : Number(item.idleRounds || 0) + 1;
+    const roundLog = Array.isArray(item.roundLog) ? item.roundLog : [];
+    roundLog.push({
+      at: item.lastRoundAt,
+      round: item.rounds,
+      changed,
+      note: textOf(body.note).slice(0, 200),
+    });
+    while (roundLog.length > 6) roundLog.shift();
+    item.roundLog = roundLog;
+  } else if (status && ALL_STATUSES.has(status)) {
+    // 从「已收尾」重开：结论留着会让人以为已经做完，动之前先清空。
+    if ((item.status === 'done' || item.status === 'dropped') && (status === 'open' || status === 'doing')) {
+      item.reopenedFrom = item.status;
+      item.conclusion = '';
+    }
+    item.status = status;
+  }
+  const next = textOf(body.next);
+  if (next) item.next = next.slice(0, 400);
+  // 客户端发过「重新判断」后回写这个时间戳；以前这条路由把它悄悄丢了，去重只能靠代次。
+  if (body.lastJudgeAt !== undefined) item.lastJudgeAt = Number(body.lastJudgeAt) || Date.now();
+  touch(item);
+  saveBoard(board);
+  return sendJson(res, 200, panelPayload());
+}
+
+/* ------------------------------------------------------------------ */
+/* Diagnostics: how far did the browser half actually get? A dock entry */
+/* that throws during render is abdicated silently (occupant inactive, */
+/* nothing visible, no error channel), so the client posts breadcrumbs */
+/* here and `curl /focus-board/diag` tells us module-loaded → first-    */
+/* render → render-error.                                               */
+/* ------------------------------------------------------------------ */
+
+const diagEvents = [];
+
+/* ------------------------------------------------------------------ */
+/* 部署子看板：人类交互（确认 → 执行 → 留痕）                          */
+/* 执行通道复用 opsweb（/api/align、/api/tags、/api/deploy），          */
+/* 连接信息只从 ~/.opscli.env 读，绝不在响应里回显。                    */
+/* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* 部署：自己实现的 SSH 通道（不经过 opsweb 的 HTTP 接口）              */
+/*  - 传输：ssh2（Node 原生库，密码/密钥认证）                          */
+/*  - 凭据：只来自 ~/.dsh/secrets/focus-board.env，绝不回显              */
+/*  - 步骤：fetch → checkout tag → 同步 env → 装依赖/构建 → 重启 → 健康  */
+/* ------------------------------------------------------------------ */
+
+const DEPLOY_STEP_TIMEOUT = 900000;
+
+function deploySecrets() {
+  const map = new Map();
+  try {
+    const raw = fs.readFileSync(SECRET_FILE, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const at = trimmed.indexOf('=');
+      if (at < 0) continue;
+      map.set(trimmed.slice(0, at).trim(), trimmed.slice(at + 1).trim());
+    }
+  } catch {
+    /* 没配就是没配 */
+  }
+  return map;
+}
+
+function sshCreds() {
+  const map = deploySecrets();
+  return {
+    host: textOf(map.get('SSH_HOST')),
+    port: Number(map.get('SSH_PORT')) || 22,
+    user: textOf(map.get('SSH_USER')) || 'root',
+    password: textOf(map.get('SSH_PASSWORD')),
+    keyPath: textOf(map.get('SSH_KEY_PATH')),
+    ready: Boolean(textOf(map.get('SSH_HOST')) && (textOf(map.get('SSH_PASSWORD')) || textOf(map.get('SSH_KEY_PATH')))),
+  };
+}
+
+/** 自己实现的 SSH 执行：一次连接跑一段脚本，返回退出码与输出。 */
+function sshRun(script, timeoutMs) {
+  return new Promise((resolve) => {
+    const creds = sshCreds();
+    if (!creds.ready) {
+      resolve({ ok: false, code: -1, out: '', err: '缺少 SSH 凭据：先去「凭据」页填 SSH 主机/账号/密码（或私钥路径）' });
+      return;
+    }
+    let client;
+    try {
+      client = new SSHClient();
+    } catch (error) {
+      resolve({ ok: false, code: -1, out: '', err: 'ssh2 未安装：' + String((error && error.message) || error) });
+      return;
+    }
+    let settled = false;
+    const limit = timeoutMs || DEPLOY_STEP_TIMEOUT;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      try {
+        client.end();
+      } catch {
+        /* 已经断了 */
+      }
+      resolve(payload);
+    };
+    const timer = setTimeout(() => finish({ ok: false, code: -1, out: '', err: 'SSH 超时（' + Math.round(limit / 1000) + 's）' }), limit);
+    client.on('ready', () => {
+      client.exec(script, (error, stream) => {
+        if (error) {
+          clearTimeout(timer);
+          finish({ ok: false, code: -1, out: '', err: String(error.message || error) });
+          return;
+        }
+        let out = '';
+        let err = '';
+        stream.on('data', (chunk) => {
+          out += chunk.toString();
+        });
+        stream.stderr.on('data', (chunk) => {
+          err += chunk.toString();
+        });
+        stream.on('close', (code) => {
+          clearTimeout(timer);
+          finish({ ok: code === 0, code: Number(code), out, err });
+        });
+      });
+    });
+    client.on('error', (error) => {
+      clearTimeout(timer);
+      const message = String((error && error.message) || error);
+      finish({
+        ok: false,
+        code: -1,
+        out: '',
+        err: message.includes('authentication') ? 'SSH 认证失败：检查「凭据」页里的 SSH 密码' : message,
+      });
+    });
+    const options = { host: creds.host, port: creds.port, username: creds.user, readyTimeout: 20000, keepaliveInterval: 15000 };
+    if (creds.keyPath) {
+      try {
+        options.privateKey = fs.readFileSync(creds.keyPath);
+      } catch (error) {
+        clearTimeout(timer);
+        finish({ ok: false, code: -1, out: '', err: '读不到私钥 ' + creds.keyPath + '：' + String((error && error.message) || error) });
+        return;
+      }
+    } else {
+      options.password = creds.password;
+    }
+    client.connect(options);
+  });
+}
+
+/** 部署注册表：就在本阵列里（ops/opsweb/projects.yaml），自己解析，不经任何服务。 */
+function deployRegistryPath() {
+  // 显式配置优先：别人机器上没有「插件目录往上找 ops/opsweb」这套布局。
+  const explicit = textOf(process.env.DSH_FOCUS_DEPLOY_REGISTRY) || configText('deployRegistry');
+  if (explicit) {
+    try {
+      if (fs.existsSync(explicit)) return explicit;
+    } catch {
+      /* 配了但读不到 → 继续按目录找 */
+    }
+  }
+  const candidates = [];
+  let dir = path.dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 5; i += 1) {
+    candidates.push(path.join(dir, 'ops', 'opsweb', 'projects.yaml'));
+    candidates.push(path.join(dir, '..', 'ops', 'opsweb', 'projects.yaml'));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      /* 继续找 */
+    }
+  }
+  return '';
+}
+
+function loadDeployRegistry() {
+  const file = deployRegistryPath();
+  if (!file) return { ok: false, error: '找不到 ops/opsweb/projects.yaml（部署注册表）' };
+  try {
+    const parsed = YAML.parse(fs.readFileSync(file, 'utf8')) || {};
+    return { ok: true, file, server: parsed.server || {}, projects: parsed.projects || {} };
+  } catch (error) {
+    return { ok: false, error: '注册表解析失败：' + String((error && error.message) || error) };
+  }
+}
+
+/** 注册表 → 可部署目标（backend / frontend / files）。 */
+function deployTargets() {
+  const reg = loadDeployRegistry();
+  if (!reg.ok) return reg;
+  const targets = [];
+  for (const [name, cfg] of Object.entries(reg.projects)) {
+    if (!cfg || !cfg.repo || cfg.status === 'merged') continue;
+    const remotePath = textOf(cfg.remote_path);
+    if (!remotePath) continue;
+    for (const part of ['backend', 'frontend', 'files']) {
+      const pc = cfg[part];
+      if (!pc) continue;
+      if (part !== 'files' && !textOf(pc.systemd)) continue;
+      // 长任务项目：部署前要查有没有在跑的批次（supercompute 跑计算，打断代价高）
+      const PREFLIGHT_DEFAULT = { supercompute: 'supercompute|superolap' };
+      const preflight = textOf(pc.preflight) || PREFLIGHT_DEFAULT[name] || '';
+      targets.push({
+        project: name,
+        part,
+        kind: part === 'files' ? 'files' : 'service',
+        remotePath,
+        systemd: textOf(pc.systemd),
+        port: Number(pc.port) || 0,
+        appDir: textOf(pc.app_dir),
+        requirements: textOf(pc.requirements),
+        envSrc: textOf(pc.env_src),
+        envDst: textOf(pc.env_dst),
+        check: textOf(pc.check),
+        importCheck: textOf(pc.import_check),
+        preflight,
+      });
+    }
+  }
+  return { ok: true, server: reg.server, targets, registry: reg.file };
+}
+
+/** 一次 SSH 往返拿全部目标的状态（当前 tag / HEAD / 服务是否 active）。 */
+async function deploySnapshot() {
+  const reg = deployTargets();
+  if (!reg.ok) return reg;
+  const creds = sshCreds();
+  if (!creds.ready) return { ok: false, error: '还没有 SSH 凭据：去「凭据」页填 SSH 主机/账号/密码', targets: reg.targets, server: reg.server, rows: [] };
+  const lines = ["echo '##BEGIN'"];
+  for (const target of reg.targets) {
+    const key = target.project + ':' + target.part;
+    lines.push('echo "##T ' + key + '"');
+    lines.push('cd ' + JSON.stringify(target.remotePath) + ' 2>/dev/null && git describe --tags --abbrev=0 2>/dev/null || echo -');
+    lines.push('cd ' + JSON.stringify(target.remotePath) + ' 2>/dev/null && git rev-parse --short HEAD 2>/dev/null || echo -');
+    if (target.kind === 'service') {
+      lines.push('systemctl is-active ' + target.systemd + ' 2>/dev/null || echo inactive');
+    } else {
+      lines.push('echo files');
+    }
+  }
+  const result = await sshRun(lines.join('\n'), 90000);
+  if (!result.ok) return { ok: false, error: result.err || 'SSH 执行失败', targets: reg.targets, server: reg.server, rows: [] };
+  const rows = [];
+  let current = null;
+  for (const raw of result.out.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('##T ')) {
+      const bits = line.slice(4).split(':');
+      current = { project: bits[0], part: bits[1], tag: '', head: '', state: '' };
+      rows.push(current);
+      continue;
+    }
+    if (!current || line === '' || line.startsWith('##')) continue;
+    if (!current.tag) current.tag = line === '-' ? '' : line;
+    else if (!current.head) current.head = line === '-' ? '' : line;
+    else current.state = line;
+  }
+  return { ok: true, server: reg.server, targets: reg.targets, rows };
+}
+
+/** 把一个目标部署到指定 tag：全部步骤在 1 号机上跑，逐条记结果。 */
+async function deployRun(project, part, tag, force) {
+  const reg = deployTargets();
+  if (!reg.ok) return { success: false, steps: [], error: reg.error };
+  const target = reg.targets.find((entry) => entry.project === project && entry.part === part);
+  if (!target) return { success: false, steps: [], error: '注册表里没有 ' + project + '/' + part };
+  if (!/^[A-Za-z0-9._\-\/]+$/.test(tag)) return { success: false, steps: [], error: 'tag 不合法：' + tag };
+  const steps = [];
+  const push = (name, ok, detail) => steps.push({ name, ok, detail: textOf(detail).slice(0, 300) });
+  const fail = (reason) => ({ success: false, steps, error: reason });
+  const q = JSON.stringify(target.remotePath);
+
+  // 前置检查：长任务项目（supercompute 等）部署前先看有没有在跑的批次/进程。
+  // 命中就直接停下来，除非调用方显式 force（面板上的「强制部署」）。
+  if (target.preflight && force !== true) {
+    const probe = await sshRun('pgrep -af "' + target.preflight + '" 2>/dev/null | grep -v pgrep | head -5 || true', 30000);
+    const hits = (probe.out || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (hits.length) {
+      push('前置检查（长任务）', false, '检测到正在运行：' + hits.join(' | ').slice(0, 240));
+      return { success: false, steps, error: '有长任务在跑，为避免打断先停下；确认要打断就点「强制部署」', needForce: true };
+    }
+    push('前置检查（长任务）', true, '没有在跑的批次');
+  }
+
+  const fetch = await sshRun('cd ' + q + ' || exit 10; git fetch --tags --prune origin 2>&1 | tail -3', 180000);
+  push('拉取版本', fetch.ok, fetch.ok ? fetch.out || '已拉取' : fetch.err || fetch.out);
+  if (!fetch.ok) return fail('git fetch 失败（服务器仓库不可用或网络不通）');
+
+  const checkout = await sshRun('cd ' + q + ' && git checkout -f ' + tag + ' 2>&1 | tail -3', 180000);
+  push('切到 ' + tag, checkout.ok, checkout.ok ? checkout.out : checkout.err || checkout.out);
+  if (!checkout.ok) return fail('checkout ' + tag + ' 失败');
+
+  if (target.envDst) {
+    const parent = path.dirname(process.cwd());
+    const candidates = [];
+    if (target.envSrc) {
+      candidates.push(path.join(parent, project, target.appDir || '', target.envSrc));
+      candidates.push(path.join(parent, project, target.envSrc));
+    }
+    const localFile = candidates.find((candidate) => {
+      try {
+        return fs.existsSync(candidate);
+      } catch {
+        return false;
+      }
+    });
+    if (localFile) {
+      const encoded = Buffer.from(fs.readFileSync(localFile)).toString('base64');
+      const dst = target.remotePath + '/' + (target.appDir ? target.appDir + '/' : '') + target.envDst;
+      const uploaded = await sshRun("echo '" + encoded + "' | base64 -d > " + JSON.stringify(dst) + ' && echo ok', 60000);
+      push('同步 env', uploaded.ok, uploaded.ok ? path.basename(localFile) + ' → ' + dst : uploaded.err);
+      if (!uploaded.ok) return fail('env 上传失败');
+    } else {
+      push('同步 env', true, '本地没有 env 副本，沿用服务器现有配置');
+    }
+  }
+
+  if (target.kind === 'files') {
+    if (target.check) {
+      const verify = await sshRun('cd ' + q + ' && ls -l ' + target.check + ' 2>&1 | head -2', 30000);
+      push('校验 ' + target.check, verify.ok, verify.out || verify.err);
+      if (!verify.ok) return fail('部署后缺 ' + target.check);
+    }
+    return { success: true, steps };
+  }
+
+  if (part === 'backend') {
+    const pyRun = await sshRun(
+      "systemctl cat " + target.systemd + " 2>/dev/null | grep -m1 '^ExecStart=' | sed 's/^ExecStart=//' | awk '{print $1}'",
+      30000,
+    );
+    const python = (pyRun.out || '').trim().split(/\s+/)[0] || 'python3';
+    const req = target.requirements || 'requirements.txt';
+    const pip = await sshRun('cd ' + q + ' && ' + python + ' -m pip install -r ' + req + ' --quiet 2>&1 | tail -3', DEPLOY_STEP_TIMEOUT);
+    push('pip install（' + python + '）', pip.ok, pip.ok ? '依赖已安装' : pip.err || pip.out);
+    if (!pip.ok) return fail('pip install 失败');
+    if (target.importCheck) {
+      const mods = target.importCheck.split(',').map((entry) => entry.trim()).filter(Boolean);
+      const code = mods.map((mod) => 'import ' + mod).join('; ');
+      const check = await sshRun(python + ' -c ' + JSON.stringify(code), 120000);
+      push('依赖自检', check.ok, check.ok ? 'import ' + mods.join(', ') + ' 通过' : check.err || check.out);
+      if (!check.ok) return fail('依赖自检未通过');
+    }
+  } else {
+    const workdir = target.appDir ? target.remotePath + '/' + target.appDir.replace(/^\/+/, '') : target.remotePath;
+    const install = await sshRun('cd ' + JSON.stringify(workdir) + ' && npm install --registry https://registry.npmmirror.com 2>&1 | tail -3', DEPLOY_STEP_TIMEOUT);
+    push('npm install', install.ok, install.ok ? '依赖已安装' : install.err || install.out);
+    if (!install.ok) return fail('npm install 失败');
+    const build = await sshRun('cd ' + JSON.stringify(workdir) + ' && npm run build 2>&1 | tail -5', DEPLOY_STEP_TIMEOUT);
+    push('npm run build', build.ok, build.ok ? '构建完成' : build.err || build.out);
+    if (!build.ok) return fail('构建失败');
+  }
+
+  const restart = await sshRun(
+    'systemctl stop ' + target.systemd + ' 2>/dev/null; sleep 2; fuser -k ' + target.port + '/tcp 2>/dev/null; sleep 1; systemctl start ' + target.systemd + '; sleep 2; systemctl is-active ' + target.systemd,
+    120000,
+  );
+  const state = (restart.out || '').trim().split(/\r?\n/).pop() || '';
+  push('重启服务', state === 'active', target.systemd + ' → ' + (state || restart.err || '未知'));
+  if (state !== 'active') return fail('服务未能启动（' + (state || '无输出') + '），看 journalctl -u ' + target.systemd);
+
+  let code = '';
+  for (let i = 0; i < 30; i += 1) {
+    const probe = await sshRun("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:" + target.port + '/ || echo 000', 20000);
+    code = (probe.out || '').trim().slice(-3);
+    if (code.startsWith('2') || code.startsWith('3')) break;
+    await new Promise((done) => setTimeout(done, 2000));
+  }
+  const healthy = code.startsWith('2') || code.startsWith('3');
+  push('健康检查', healthy, 'HTTP ' + (code || '---') + '（端口 ' + target.port + '）');
+  if (!healthy) return fail('健康检查未通过');
+  return { success: true, steps };
+}
+
+async function deployRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const board = loadBoard();
+  if (req.method === 'GET') {
+    const snapshot = await deploySnapshot();
+    const creds = sshCreds();
+    return sendJson(res, 200, {
+      configured: creds.ready,
+      server: snapshot.ok && snapshot.server ? (snapshot.server.hostname || '') + ':' + (snapshot.server.port || 22) : '',
+      rows: snapshot.ok ? snapshot.rows : [],
+      targets: snapshot.targets || [],
+      error: snapshot.ok ? '' : snapshot.error || '',
+      recent: (board.actions || []).filter((entry) => entry.type === 'deploy' || entry.type === 'deploy-done').slice(-20),
+    });
+  }
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const action = textOf(body && body.action);
+  const project = textOf(body && body.project);
+  const part = ['frontend', 'files'].includes(textOf(body && body.part)) ? textOf(body.part) : 'backend';
+  const tag = textOf(body && body.tag);
+
+  if (action === 'tags') {
+    if (!project) return sendJson(res, 400, { error: '缺少 project' });
+    const reg = deployTargets();
+    const target = (reg.targets || []).find((entry) => entry.project === project && entry.part === part);
+    if (!target) return sendJson(res, 400, { error: '注册表里没有 ' + project + '/' + part });
+    const listed = await sshRun(
+      'cd ' + JSON.stringify(target.remotePath) + ' && git ls-remote --tags --refs origin 2>/dev/null | sed "s#.*refs/tags/##" | sort -V | tail -40',
+      60000,
+    );
+    const tags = (listed.out || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .reverse();
+    return sendJson(res, 200, { tags, error: listed.ok ? '' : listed.err || '列 tag 失败' });
+  }
+
+  if (action === 'run') {
+    if (!project || !tag) return sendJson(res, 400, { error: '需要 project 与 tag' });
+    const store = loadGrants();
+    const decision = checkGrant(store, { category: 'deploy', scope: [project] }, Date.now());
+    if (decision.decision === 'deny') {
+      return sendJson(res, 200, { success: false, steps: [], error: '授权台账拒绝：' + decision.why, decision: 'deny' });
+    }
+    if (decision.decision !== 'allow' && body.confirm !== true) {
+      return sendJson(res, 200, { needConfirm: true, decision: decision.decision, why: decision.why, preview: { project: project, part: part, tag: tag } });
+    }
+    logAction(board, 'human', 'deploy', { project, part, tag, decision: decision.decision });
+    saveBoard(board);
+    const outcome = await deployRun(project, part, tag, body.force === true);
+    const after = loadBoard();
+    logAction(after, 'system', 'deploy-done', {
+      project,
+      part,
+      tag,
+      success: Boolean(outcome.success),
+      steps: (outcome.steps || []).map((step) => (step.ok ? '✓ ' : '✗ ') + step.name).join(' | ').slice(0, 300),
+      error: outcome.error || '',
+    });
+    saveBoard(after);
+    return sendJson(res, 200, { ...outcome, decision: decision.decision });
+  }
+
+  if (action === 'test-ssh') {
+    const probe = await sshRun('echo SSH_OK; uname -sr; systemctl --version | head -1', 30000);
+    return sendJson(res, 200, { ok: probe.ok, detail: probe.ok ? probe.out || '连接成功' : probe.err });
+  }
+
+  return sendJson(res, 400, { error: '未知动作 ' + action });
+}
+
+function statusRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const busy = [...BUSY.values()].map((entry) => ({ label: entry.label, startedAt: entry.startedAt }));
+  // 顺带把调度队列报出来：公告要能回答「在干啥、还排着什么」。
+  let sched = null;
+  try {
+    const board = loadBoard();
+    const cfg = schedCfg(board);
+    sched = {
+      enabled: Boolean(cfg.enabled),
+      mode: cfg.mode,
+      queued: (cfg.jobs || []).length,
+      jobs: (cfg.jobs || []).slice(0, 5).map((job) => ({ id: job.id, itemId: job.itemId, kind: job.kind })),
+      lastTickAt: Number(cfg.lastTick || 0),
+    };
+  } catch {
+    sched = null;
+  }
+  return sendJson(res, 200, { busy, count: busy.length, sched, at: Date.now(), version: 'status-2' });
+}
+
+function diagRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') return sendJson(res, 200, { events: diagEvents });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  return readBody(req)
+    .then((body) => {
+      diagEvents.push({ at: Date.now(), ...body });
+      while (diagEvents.length > 40) diagEvents.shift();
+      return sendJson(res, 200, { ok: true, events: diagEvents.length });
+    })
+    .catch((error) => sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' }));
+}
+
+/* ------------------------------------------------------------------ */
+/* 授权台账（grants）                                                   */
+/*                                                                     */
+/* 只存「授权记录」：谁、哪一类、什么范围、什么机制、到哪天。            */
+/* 不存令牌 / 密码本体 —— 红线要求凭据只存在于 .env，这里记变量名。      */
+/* 机制四档：always 永久 / timed 限时（到期自动失效）/ ask 总是询问 /     */
+/*          never 不授权。查一次授权 = deny 优先，其次 active allow。     */
+/* ------------------------------------------------------------------ */
+
+const GRANT_MODES = new Set(['always', 'timed', 'ask', 'never']);
+
+function grantsPath() {
+  return path.join(homeDir(), 'focus-board', 'grants.json');
+}
+
+function emptyGrants() {
+  return { version: 1, seq: 0, grants: [] };
+}
+
+function normalizeScope(value) {
+  const list = Array.isArray(value) ? value : textOf(value) ? String(textOf(value)).split(/[,，、\s]+/) : [];
+  return [...new Set(list.map((entry) => textOf(entry)).filter(Boolean))].slice(0, 20);
+}
+
+function normalizeGrant(raw, fallbackSeq) {
+  const grant = raw && typeof raw === 'object' ? raw : {};
+  return {
+    id: textOf(grant.id) || `g-${fallbackSeq}`,
+    name: textOf(grant.name) || '未命名授权',
+    category: textOf(grant.category),
+    scope: normalizeScope(grant.scope),
+    mode: GRANT_MODES.has(grant.mode) ? grant.mode : 'ask',
+    expiresAt: Number(grant.expiresAt || 0),
+    days: Number(grant.days || 0),
+    secretRef: textOf(grant.secretRef),
+    secretNote: textOf(grant.secretNote).slice(0, 300),
+    note: textOf(grant.note).slice(0, 300),
+    decidedAt: Number(grant.decidedAt || 0),
+    history: (Array.isArray(grant.history) ? grant.history : []).slice(-8),
+  };
+}
+
+/* 凭据引用（secretRef）不是凭据本体：它只是一串「去哪里取」的地址。
+   台账因此可以随便看、随便同步，真正的秘密仍在 .env / 本地文件 / 系统凭据里。
+   支持的前缀：
+     env:NAME                    .env 变量
+     file:/path#KEY              本地文件里的某个键（建议 ~/.dsh/secrets/focus-board.env，不进任何仓库）
+     conv:SESSION_ID[@关键词]     某段历史对话（面板上可一键跳过去）
+     mem:/hindsight:/engram:ID   记忆条目
+     keychain:NAME               系统凭据管理器
+     note:自由文本                只是提醒，机器自己取不到                                   */
+
+const SECRET_SCHEMES = new Set(['env', 'file', 'conv', 'mem', 'hindsight', 'engram', 'keychain', 'vault', 'note']);
+
+const SECRET_LABEL = {
+  env: '.env 变量',
+  file: '本地文件',
+  conv: '历史对话',
+  mem: '记忆条目',
+  hindsight: '记忆条目',
+  engram: '记忆条目',
+  keychain: '系统凭据',
+  vault: '外部保险库',
+  note: '自由文本',
+  none: '未登记',
+};
+
+function parseSecretRef(ref) {
+  const raw = textOf(ref);
+  if (raw === '') return { kind: 'none', label: SECRET_LABEL.none, target: '', raw: '' };
+  const index = raw.indexOf(':');
+  const scheme = index > 0 ? raw.slice(0, index).toLowerCase() : '';
+  if (!SECRET_SCHEMES.has(scheme)) return { kind: 'note', label: SECRET_LABEL.note, target: raw, raw };
+  return { kind: scheme, label: SECRET_LABEL[scheme], target: raw.slice(index + 1), raw };
+}
+
+/** 只回答「机器现在能不能取到」，绝不把值读出来。 */
+function secretPresence(parsed) {
+  try {
+    if (parsed.kind === 'env') return Boolean(process.env[parsed.target]);
+    if (parsed.kind === 'file') {
+      const [pathPart, keyPart] = parsed.target.split('#');
+      if (!pathPart) return false;
+      const file = pathPart.startsWith('~') ? path.join(os.homedir(), pathPart.slice(1)) : pathPart;
+      const body = fs.readFileSync(file, 'utf8');
+      if (!keyPart) return body.trim().length > 0;
+      const escaped = keyPart.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`^\\s*${escaped}\\s*=`, 'm').test(body);
+    }
+  } catch {
+    return false;
+  }
+  return null; // 对话 / 记忆 / 系统凭据：机器判断不了，标「需你确认」
+}
+
+/** 取用规矩：从哪取都一样——只用不抄。 */
+const SECRET_USAGE_RULE = '取值时只在命令里用，不打印、不复述、不写进任何文件或对话。';
+
+function loadGrants() {
+  try {
+    const data = JSON.parse(fs.readFileSync(grantsPath(), 'utf8'));
+    const list = Array.isArray(data && data.grants) ? data.grants : [];
+    return {
+      version: 1,
+      seq: Number(data && data.seq) || list.length,
+      grants: list.map((grant, index) => normalizeGrant(grant, index + 1)),
+    };
+  } catch {
+    return emptyGrants();
+  }
+}
+
+function saveGrants(store) {
+  const file = grantsPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+/** 一条授权此刻的真实效力：限时到期自动失效，不靠人回来改。 */
+function grantState(grant, now) {
+  if (grant.mode === 'never') return { code: 'deny', label: '不授权', daysLeft: 0 };
+  if (grant.mode === 'ask') return { code: 'ask', label: '总是询问', daysLeft: 0 };
+  if (grant.mode === 'always') return { code: 'allow', label: '永久授权', daysLeft: 0 };
+  const left = grant.expiresAt - now;
+  if (!(left > 0)) return { code: 'expired', label: '已过期', daysLeft: 0 };
+  const daysLeft = Math.max(1, Math.ceil(left / 86400000));
+  return { code: 'allow', label: `限时 · 剩 ${daysLeft} 天`, daysLeft };
+}
+
+/** 同类问题查一次：deny 优先（安全默认），其次命中范围内的有效授权，最后才是 ask。 */
+function checkGrant(store, query, now) {
+  const category = textOf(query && query.category);
+  const keyword = textOf(query && query.query);
+  const scope = normalizeScope(query && query.scope);
+  const hits = store.grants.filter((grant) => {
+    // 绑定了项目的授权（scope 非空）只对该项目生效：否则 supercompute 的「谨慎」会被
+    // 别的项目那条「宽松」直接短路成 allow（2026-11-04 按项目授权时发现）。
+    const scoped = Array.isArray(grant.scope) && grant.scope.length > 0;
+    const scopeOk = !scoped || (scope.length > 0 && grant.scope.some((entry) => scope.includes(entry)));
+    const byCategory = category !== '' && grant.category === category && scopeOk;
+    // 只在「没给类别」时才允许纯按范围命中：否则 g-1(git-push, scope 含 supercompute)
+    // 会把 supercompute 的部署查询直接判成 allow（2026-11-04 实测踩到）。
+    const byScope = category === '' && scope.length > 0 && grant.scope.some((entry) => scope.includes(entry));
+    const byKeyword =
+      keyword !== '' &&
+      scopeOk &&
+      `${grant.name} ${grant.category} ${grant.scope.join(' ')}`.toLowerCase().includes(keyword.toLowerCase());
+    return byCategory || byScope || byKeyword;
+  });
+  if (hits.length === 0) {
+    return { decision: 'ask', why: '没有匹配的授权记录，按「总是询问」处理：先问望月', grant: null };
+  }
+  const states = hits.map((grant) => ({ grant, state: grantState(grant, now) }));
+  const denied = states.find((entry) => entry.state.code === 'deny');
+  if (denied) return { decision: 'deny', why: `${denied.grant.id} ${denied.grant.name}：不授权`, grant: denied.grant };
+  const allowed = states.find((entry) => entry.state.code === 'allow');
+  if (allowed) {
+    return {
+      decision: 'allow',
+      why: `${allowed.grant.id} ${allowed.grant.name}：${allowed.state.label}${
+        allowed.grant.secretRef ? `，凭据 ${allowed.grant.secretRef}` : ''
+      }`,
+      grant: allowed.grant,
+    };
+  }
+  const expired = states.find((entry) => entry.state.code === 'expired');
+  if (expired) {
+    return {
+      decision: 'ask',
+      why: `${expired.grant.id} ${expired.grant.name} 的限时授权已过期，需要重新授权`,
+      grant: expired.grant,
+    };
+  }
+  return { decision: 'ask', why: '命中的记录都是「总是询问」', grant: null };
+}
+
+/* ---------------- 焦点缺授权：就地授权需要的「权限项」 ---------------- */
+/*
+ * 望月的要求（2026-11-04）：缺授权的焦点要能在卡片里直接改机制；如果授权台里还没有
+ * 这一项，得先把它加进台账，别让人先去「授权」页手建一条再回来。
+ */
+
+const GRANT_HINT_NAME = {
+  'db-write-prod': '生产库写入',
+  'db-write-dev': '非生产库写入（开发/测试库）',
+  deploy: '生产部署',
+  'git-push': 'git push 到 gitee',
+  merge: '合并分支到 main',
+  'gitee-console': 'Gitee 后台操作',
+  'api-spend': '花钱类调用',
+};
+
+const GRANT_HINTS = [
+  { category: 'db-write-prod', words: ['生产库写', '生产库', '跑 sql', '跑迁移', '迁移 ', '写库', '执行 sql'] },
+  { category: 'db-write-dev', words: ['开发库', '测试库', '非生产库'] },
+  { category: 'deploy', words: ['部署', '上线', '重启服务', '拉 superassets', '发布到'] },
+  { category: 'git-push', words: ['push', '推送', '提交到远端'] },
+  { category: 'merge', words: ['合并到 main', '合并分支', '打 tag', '打tag'] },
+  { category: 'gitee-console', words: ['分支保护', '令牌', '后台设置', '仓库设置'] },
+  { category: 'api-spend', words: ['花钱', '付费', '投放', '采购'] },
+];
+
+/** 这条焦点要动哪些权限：显式声明的优先；没声明就按卡点 / 下一步的措辞认。 */
+function grantCategoriesOf(item) {
+  const explicit = textOf(item.grantCategory)
+    .split(/[,，\s]+/)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  if (explicit.length) return [...new Set(explicit)].slice(0, 3);
+  const owner = item.stall && textOf(item.stall.owner);
+  if (owner !== 'authorization') return [];
+  const hay = `${textOf(item.stall && item.stall.note)} ${textOf(item.next)} ${textOf(item.title)}`.toLowerCase();
+  const out = [];
+  for (const hint of GRANT_HINTS) {
+    if (out.length >= 2) break;
+    if (hint.words.some((word) => hay.includes(word.toLowerCase()))) out.push(hint.category);
+  }
+  return out;
+}
+
+const ensuredGrants = new Set();
+let lastEnsureAt = 0;
+
+/** 焦点要的权限项在授权台里没有 → 先补一条 ask，让面板与台账是同一份真相。 */
+function ensureGrantsFor(items, now = Date.now()) {
+  const wanted = new Map();
+  for (const item of items) {
+    for (const category of grantCategoriesOf(item)) {
+      if (!wanted.has(category)) wanted.set(category, item);
+    }
+  }
+  if (wanted.size === 0) return [];
+  const store = loadGrants();
+  const created = [];
+  for (const [category, item] of wanted) {
+    if (store.grants.some((grant) => grant.category === category)) {
+      ensuredGrants.add(category);
+      continue;
+    }
+    if (ensuredGrants.has(category)) continue;
+    const result = upsertGrant(
+      store,
+      {
+        category,
+        name: GRANT_HINT_NAME[category] || category,
+        mode: 'ask',
+        note: `由焦点 ${item.id} 就地登记：这条要动 ${category}，先问望月。`,
+      },
+      now,
+    );
+    created.push({ category, grantId: result.grant.id, itemId: item.id });
+    ensuredGrants.add(category);
+  }
+  if (created.length) {
+    saveGrants(store);
+    const board = loadBoard();
+    for (const row of created) {
+      logAction(board, 'machine', 'grant-auto-create', { category: row.category, grantId: row.grantId, itemId: row.itemId });
+    }
+    saveBoard(board);
+  }
+  return created;
+}
+
+function grantsPayload() {
+  const store = loadGrants();
+  const now = Date.now();
+  const grants = store.grants.map((grant) => {
+    const state = grantState(grant, now);
+    const parsed = parseSecretRef(grant.secretRef);
+    return {
+      ...grant,
+      state: { code: state.code, label: state.label, daysLeft: state.daysLeft },
+      expiresIn: grant.expiresAt ? Math.max(0, grant.expiresAt - now) : 0,
+      secret: {
+        kind: parsed.kind,
+        label: parsed.label,
+        target: parsed.target,
+        present: secretPresence(parsed),
+      },
+    };
+  });
+  const count = (code) => grants.filter((grant) => grant.state.code === code).length;
+  return {
+    counts: {
+      total: grants.length,
+      allow: count('allow'),
+      ask: count('ask'),
+      deny: count('deny'),
+      expired: count('expired'),
+    },
+    grants,
+  };
+}
+
+/** 每步注入的授权摘要：让机器先查表再决定「直接做 / 先问」。 */
+function grantsDigest() {
+  const payload = grantsPayload();
+  if (payload.counts.total === 0) {
+    return '授权台账：空。底层权限需求（push / 部署 / 生产库写 / 花钱）一律先问望月；可在「授权台」面板登记后自动执行。';
+  }
+  const lines = payload.grants.map((grant) => {
+    const secret = grant.secret.kind === 'none' ? '无凭据' : `${grant.secret.label}${grant.secret.present === true ? '✔已就位' : grant.secret.present === false ? '✖取不到' : ''} ${grant.secretRef}`;
+    return `${grant.id}${grant.category ? `[${grant.category}]` : ''} ${grant.name} → ${grant.state.label}（${secret}）`;
+  });
+  return [
+    `授权台账 ${payload.counts.total} 条：有效 ${payload.counts.allow} · 询问 ${payload.counts.ask} · 不授权 ${payload.counts.deny} · 过期 ${payload.counts.expired}。`,
+    lines.join('；'),
+    `遇到底层权限问题先 grant check（给 category 或 scope）：allow 直接做并注明依据；deny 不做；ask 才问望月。凭据按 secretRef 的地址去取（env / file / conv / mem），${SECRET_USAGE_RULE}`,
+  ].join(' ');
+}
+
+/* ------------------------------------------------------------------ */
+/* 授权写入：面板与工具共用                                             */
+/* ------------------------------------------------------------------ */
+
+function upsertGrant(store, input, now) {
+  const grants = store.grants;
+  const id = textOf(input && input.id);
+  const category = textOf(input && input.category);
+  const name = textOf(input && input.name);
+  let grant =
+    (id ? grants.find((entry) => entry.id === id) : null) ||
+    (!id && category ? grants.find((entry) => entry.category === category && (!name || entry.name === name)) : null) ||
+    null;
+  const created = !grant;
+  if (created) {
+    store.seq = Number(store.seq || 0) + 1;
+    grant = normalizeGrant({ id: `g-${store.seq}` }, store.seq);
+    grants.push(grant);
+  }
+  const before = { mode: grant.mode, days: grant.days, expiresAt: grant.expiresAt };
+  if (name) grant.name = name.slice(0, 120);
+  if (category) grant.category = category.slice(0, 60);
+  if (input && input.scope !== undefined) grant.scope = normalizeScope(input.scope);
+  if (input && GRANT_MODES.has(input.mode)) {
+    grant.mode = input.mode;
+    if (input.mode === 'timed') {
+      const days = Math.max(1, Math.min(3650, Number((input && input.days) || grant.days || 7)));
+      grant.days = days;
+      grant.expiresAt = now + days * 86400000;
+    } else {
+      grant.days = 0;
+      grant.expiresAt = 0;
+    }
+  }
+  if (input && input.secretRef !== undefined) grant.secretRef = textOf(input.secretRef).slice(0, 160);
+  if (input && input.secretNote !== undefined) grant.secretNote = textOf(input.secretNote).slice(0, 300);
+  if (input && input.note !== undefined) grant.note = textOf(input.note).slice(0, 300);
+  grant.decidedAt = now;
+  const changed = before.mode !== grant.mode || before.days !== grant.days;
+  if (changed) {
+    grant.history = [
+      ...(Array.isArray(grant.history) ? grant.history : []),
+      { at: now, from: before.mode, to: grant.mode, days: grant.days, note: textOf(input && input.note).slice(0, 120) },
+    ].slice(-8);
+  }
+  return { grant, created };
+}
+
+async function grantRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') return sendJson(res, 200, grantsPayload());
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const store = loadGrants();
+  const action = textOf(body && body.action) || 'set';
+  if (action === 'remove') {
+    const id = textOf(body && body.id);
+    const before = store.grants.length;
+    store.grants = store.grants.filter((grant) => grant.id !== id);
+    if (store.grants.length === before) return sendJson(res, 404, { error: 'unknown grant' });
+  } else {
+    upsertGrant(store, body, Date.now());
+  }
+  saveGrants(store);
+  return sendJson(res, 200, grantsPayload());
+}
+
+function runGrant(input) {
+  const args = input && typeof input === 'object' ? input : {};
+  const action = textOf(args.action) || 'list';
+  const store = loadGrants();
+  const now = Date.now();
+  if (action === 'check') {
+    const result = checkGrant(store, args, now);
+    const parsed = parseSecretRef(result.grant && result.grant.secretRef);
+    const presence = secretPresence(parsed);
+    const secretLine =
+      parsed.kind === 'none'
+        ? '这条没有登记凭据地址'
+        : `凭据地址：${parsed.raw}（${parsed.label}${
+            presence === true ? '，已就位' : presence === false ? '，取不到，先补' : '，需人工确认'
+          }）；${SECRET_USAGE_RULE}`;
+    return {
+      ok: true,
+      decision: result.decision,
+      text: `授权判定：${result.decision.toUpperCase()} —— ${result.why}\n${secretLine}`,
+    };
+  }
+  if (action === 'remove') {
+    const id = textOf(args.id);
+    const before = store.grants.length;
+    store.grants = store.grants.filter((grant) => grant.id !== id);
+    if (store.grants.length === before) return { ok: false, text: `没有 ${id} 这条授权` };
+    saveGrants(store);
+    return { ok: true, text: `已删除授权 ${id}` };
+  }
+  if (action === 'upsert' || action === 'set') {
+    const { grant, created } = upsertGrant(store, args, now);
+    saveGrants(store);
+    const state = grantState(grant, now);
+    return {
+      ok: true,
+      id: grant.id,
+      text: `${created ? '新增' : '更新'}授权 ${grant.id}「${grant.name}」→ ${
+        state.label
+      }${grant.secretRef ? `（凭据 ${grant.secretRef}）` : ''}`,
+    };
+  }
+  const payload = grantsPayload();
+  if (payload.counts.total === 0) return { ok: true, text: '授权台账是空的。要登记就用 grant upsert（name / category / mode / days）。' };
+  return {
+    ok: true,
+    text: [
+      `授权台账 ${payload.counts.total} 条：有效 ${payload.counts.allow} · 询问 ${payload.counts.ask} · 不授权 ${payload.counts.deny} · 过期 ${payload.counts.expired}`,
+      ...payload.grants.map(
+        (grant) =>
+          `${grant.id}${grant.category ? `[${grant.category}]` : ''} ${grant.name} → ${grant.state.label}${
+            grant.scope.length ? ` · 范围 ${grant.scope.join('/')}` : ''
+          }${
+            grant.secret.kind === 'none'
+              ? ''
+              : ` · 凭据 ${grant.secretRef}（${
+                  grant.secret.present === true ? '已就位' : grant.secret.present === false ? '取不到' : '需确认'
+                }）`
+          }`,
+      ),
+    ].join('\n'),
+  };
+}
+
+const GRANT_TOOL = {
+  name: 'grant',
+  description:
+    '授权台账：回答「这类操作望月是否已授权」。只记录授权（谁 / 哪一类 / 范围 / 机制 / 到期）与凭据的 .env 变量名，绝不存令牌或密码本体。相同 category 只需登记一次，之后同类问题直接按记录执行：allow 直接做、deny 不做、ask 先问。',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['list', 'check', 'upsert', 'remove'],
+        description: 'list 看全部；check 查这类是否已授权；upsert 新增或改机制（同 id 或同 category 即更新）；remove 删除。',
+      },
+      id: { type: 'string', description: 'upsert/remove 用：授权 id（g-1）。' },
+      name: { type: 'string', description: 'upsert 用：这是什么操作（一句话，别写秘密）。' },
+      category: {
+        type: 'string',
+        description: '同类归并键：git-push / deploy / db-write / gitee-console / api-spend 等。同类问题共用一条记录。',
+      },
+      scope: { type: 'array', items: { type: 'string' }, description: '影响范围：仓库名 / 服务名 / 主机名。' },
+      mode: {
+        type: 'string',
+        enum: ['always', 'timed', 'ask', 'never'],
+        description: 'always=永久授权；timed=限时（配 days，到期自动失效）；ask=总是询问；never=不授权。',
+      },
+      days: { type: 'number', description: 'mode=timed 时的天数（默认 7）。' },
+      secretRef: {
+        type: 'string',
+        description:
+          '凭据「地址」而非凭据本体：env:NAME（.env 变量）/ file:/path#KEY（本地文件某键，建议 ~/.dsh/secrets/focus-board.env）/ conv:SESSION_ID（历史对话，面板可跳过去）/ mem:|hindsight:|engram:ID（记忆条目）/ keychain:NAME（系统凭据）。永不填令牌或密码的值。',
+      },
+      secretNote: { type: 'string', description: '取用说明：这个凭据从哪来、谁能取、注意事项（不写值）。' },
+      note: { type: 'string', description: '备注（为什么授权、谁同意的）。' },
+      query: { type: 'string', description: 'check 用：按名称/类别/范围模糊匹配。' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: {
+      type: 'object',
+      properties: { ok: { type: 'boolean' }, decision: { type: 'string' }, text: { type: 'string' } },
+    },
+    render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }],
+  },
+  async execute(args) {
+    try {
+      return runGrant(args);
+    } catch (error) {
+      return { ok: false, text: `授权台账写入失败：${error && error.message ? error.message : String(error)}` };
+    }
+  },
+};
+
+
+/* ------------------------------------------------------------------ */
+/* 习惯（自动决策阈值）与项目大纲（内置可编辑，不再依赖 AI_GUARD）       */
+/* ------------------------------------------------------------------ */
+
+function autoConfig(board) {
+  const raw = board && board.auto && typeof board.auto === 'object' ? board.auto : {};
+  return {
+    enabled: raw.enabled !== false,
+    minHits: Math.max(1, Math.min(20, Number(raw.minHits) || AUTO_MIN_HITS)),
+    ratio: Math.max(0.5, Math.min(1, Number(raw.ratio) || AUTO_MIN_RATIO)),
+  };
+}
+
+/** 把 choiceLog 里学到的东西摊开给人看，而不是藏在代码里。 */
+function habitsPayload() {
+  const board = loadBoard();
+  const raw = Array.isArray(board.choiceLog) ? board.choiceLog : [];
+  // 老账本里混着「同题多次点击」的记录，按 itemId 只保留最后一次；读的时候不再污染。
+  const lastByItem = new Map();
+  for (const entry of raw) {
+    const key = textOf(entry.itemId) || `anon-${entry.at}`;
+    lastByItem.set(key, entry);
+  }
+  const log = [...lastByItem.values()];
+  const map = new Map();
+  for (const entry of log) {
+    const label = textOf(entry.label);
+    if (!label) continue;
+    const row = map.get(label) || { label, count: 0, auto: 0, lastAt: 0 };
+    row.count += 1;
+    if (entry.auto) row.auto += 1;
+    row.lastAt = Math.max(row.lastAt, Number(entry.at || 0));
+    map.set(label, row);
+  }
+  const rows = [...map.values()].sort((a, b) => b.count - a.count).slice(0, 20);
+  return {
+    auto: autoConfig(board),
+    total: log.length,
+    rawTotal: raw.length,
+    rows,
+    recent: log.slice(-8).reverse(),
+  };
+}
+
+async function habitRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') return sendJson(res, 200, habitsPayload());
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const board = loadBoard();
+  if (body && body.clearLog === true) board.choiceLog = [];
+  if (body && body.dedupe === true) board.choiceLog = dedupeChoiceLog(board.choiceLog).slice(-200);
+  const cfg = autoConfig(board);
+  board.auto = {
+    enabled: body && body.enabled !== undefined ? Boolean(body.enabled) : cfg.enabled,
+    minHits: body && body.minHits !== undefined ? Math.max(1, Math.min(20, Number(body.minHits) || cfg.minHits)) : cfg.minHits,
+    ratio: body && body.ratio !== undefined ? Math.max(0.5, Math.min(1, Number(body.ratio) || cfg.ratio)) : cfg.ratio,
+  };
+  saveBoard(board);
+  return sendJson(res, 200, habitsPayload());
+}
+
+/** 大纲：内置机制，可在面板里直接改；AI_GUARD 只作为「还没建自己的大纲」时的兼容来源。 */
+function outlinePayload() {
+  const found = loadOutline();
+  const base = found ? found.base : outlineBases()[0] || process.cwd();
+  const rel = found ? found.path : 'docs/项目大纲.md';
+  let text = '';
+  try {
+    text = fs.readFileSync(path.join(base, rel), 'utf8');
+  } catch {
+    text = '';
+  }
+  const isGuard = /ai_guard/i.test(rel);
+  return {
+    base,
+    path: rel,
+    chars: text.length,
+    text,
+    editable: rel === 'docs/项目大纲.md' || /项目大纲/.test(rel),
+    source: isGuard ? 'AI_GUARD 兼容（建议改成自己的 docs/项目大纲.md）' : '内置大纲',
+  };
+}
+
+async function outlineRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') return sendJson(res, 200, outlinePayload());
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const text = textOf(body && body.text);
+  const current = outlinePayload();
+  const rel = current.editable ? current.path : 'docs/项目大纲.md';
+  const full = path.join(current.base, rel);
+  try {
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, text, 'utf8');
+  } catch (error) {
+    return sendJson(res, 500, { error: String((error && error.message) || error) });
+  }
+  return sendJson(res, 200, outlinePayload());
+}
+
+/* ------------------------------------------------------------------ */
+/* Gitee 维护：数据来源是 Gitee / 本地 git，不依赖对话                    */
+/* 复用 opsgui 的 python 引擎（engine/opslib/gitee.py），不重复造轮子     */
+/* ------------------------------------------------------------------ */
+
+/* Gitee / 多仓维护这部分依赖「本机有一棵代码仓库根目录 + 一个 python 引擎」。
+ * 这两样是可选集成，不是插件本体：不配置时整个 Gitee 子看板与部署子看板降级为
+ * 「未配置」，账本 / 条带 / 调度 / 授权照常工作。配置来源见 pluginConfig()。 */
+
+const GITEE_ENGINE_DIR = textOf(process.env.DSH_FOCUS_GITEE_ENGINE) || configText('giteeEngine');
+const GITEE_PY = textOf(process.env.OPSCTL_PYTHON) || configText('python') || 'python';
+const ARRAY_ROOT = textOf(process.env.DSH_FOCUS_ARRAY_ROOT) || configText('arrayRoot');
+/** 主人名：注入给模型的规则里用它指代「人」。别人的机器上不该看见我的名字。 */
+const OWNER = textOf(process.env.DSH_FOCUS_OWNER) || configText('owner') || '用户';
+
+/**
+ * 引擎里的 GITEE_TOKEN 可能已过期（实测 ls-remote 报 Incorrect username or password），
+ * 所以只要涉及网络的 git 动作，一律用本机 git（走系统凭据管理器），不经过引擎的凭据注入。
+ */
+/**
+ * 长期授权令牌的**地址**（不是值）：只在子进程环境里用，不打印、不复述、不写进任何文件或对话。
+ * 令牌换新只改这一处；文件不存在就退回到系统凭据管理器。
+ */
+let cachedGitToken = null;
+function secretToken() {
+  if (cachedGitToken !== null) return cachedGitToken;
+  cachedGitToken = '';
+  const file = path.join(os.homedir(), '.dsh', 'secrets', 'focus-board.env');
+  try {
+    for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+      const matched = line.match(/^\s*GITEE_TOKEN\s*=\s*(.+?)\s*$/);
+      if (matched) {
+        cachedGitToken = matched[1].replace(/^["']|["']$/g, '').trim();
+        break;
+      }
+    }
+  } catch {
+    /* 没有就不注入 */
+  }
+  return cachedGitToken;
+}
+
+function gitEnv() {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const token = secretToken();
+  if (token) {
+    // 令牌只活在这次子进程里：清空继承的 helper，再塞一个只回显环境变量的 helper。
+    env.GITEE_TOKEN = token;
+    env.GIT_CONFIG_COUNT = '2';
+    env.GIT_CONFIG_KEY_0 = 'credential.helper';
+    env.GIT_CONFIG_VALUE_0 = '';
+    env.GIT_CONFIG_KEY_1 = 'credential.helper';
+    env.GIT_CONFIG_VALUE_1 = '!f() { echo "username=geraldyip"; echo "password=$GITEE_TOKEN"; }; f';
+  }
+  return env;
+}
+
+/* 后台动作登账：让界面能显示「插件正在忙」。全部是模块级，跨请求共享。 */
+const BUSY = new Map();
+
+function withBusy(label, fn) {
+  const id = `${label}-${Date.now()}`;
+  BUSY.set(id, { label, startedAt: Date.now() });
+  const done = () => BUSY.delete(id);
+  try {
+    const result = fn();
+    if (result && typeof result.then === 'function') return result.finally(done);
+    done();
+    return result;
+  } catch (error) {
+    done();
+    throw error;
+  }
+}
+
+/** 非阻塞版 git：用子进程事件回调，避免把宿主事件循环卡住（/gitee 曾因此 15s）。 */
+function gitInAsync(dir, args, timeout = 120000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      resolve(payload);
+    };
+    let child;
+    try {
+      child = spawn('git', ['-c', 'core.quotepath=false', ...args], { cwd: dir, env: gitEnv() });
+    } catch (error) {
+      finish({ ok: false, out: '', err: String((error && error.message) || error).slice(0, 400), code: 1 });
+      return;
+    }
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* 已经结束 */
+      }
+      finish({ ok: false, out, err: '超时', code: 1 });
+    }, timeout);
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+      if (out.length > 64 * 1024 * 1024) out = out.slice(-1024);
+    });
+    child.stderr.on('data', (chunk) => {
+      err += chunk.toString();
+      if (err.length > 8192) err = err.slice(-1024);
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      finish({ ok: false, out, err: String((error && error.message) || error).slice(0, 400), code: 1 });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const token = secretToken();
+      const masked = token ? err.split(token).join('***') : err;
+      finish({ ok: code === 0, out, err: masked.slice(0, 400), code: Number(code) });
+    });
+  });
+}
+
+/** 非阻塞版引擎调用（同样只为不再卡住宿主）。没配引擎就直接返回 null。 */
+function runGiteeEngineAsync(args, timeout = 180000) {
+  return new Promise((resolve) => {
+    if (!GITEE_ENGINE_DIR) {
+      resolve(null);
+      return;
+    }
+    let child;
+    try {
+      child = spawn(GITEE_PY, ['ops.py', ...args], {
+        cwd: GITEE_ENGINE_DIR,
+        env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let out = '';
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        /* 已结束 */
+      }
+      resolve(null);
+    }, timeout);
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+    });
+    child.stderr.on('data', () => {});
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on('close', () => {
+      clearTimeout(timer);
+      const lines = String(out || '').split(/\r?\n/);
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        const line = lines[index].trim();
+        if (!line.startsWith('[') && !line.startsWith('{')) continue;
+        try {
+          resolve(JSON.parse(line));
+          return;
+        } catch {
+          /* 继续往前找 */
+        }
+      }
+      resolve(null);
+    });
+  });
+}
+
+function gitIn(dir, args, timeout = 120000) {
+  try {
+    const out = execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout,
+      maxBuffer: 64 * 1024 * 1024,
+      env: gitEnv(),
+    });
+    return { ok: true, out: String(out || '') };
+  } catch (error) {
+    const stderr = String((error && error.stderr) || (error && error.message) || error);
+    // 令牌不该出现在任何返回里：出参前先抹掉
+    const token = secretToken();
+    const masked = token ? stderr.split(token).join('***') : stderr;
+    return {
+      ok: false,
+      out: String((error && error.stdout) || ''),
+      err: masked.slice(0, 400),
+      code: error && typeof error.status === 'number' ? error.status : 1,
+    };
+  }
+}
+
+/** 项目名 → 本地仓库目录（新阵列 / 旧阵列 / ops 三处找）。没配 arrayRoot 就当没有。 */
+function repoDirOf(project) {
+  if (!ARRAY_ROOT || !textOf(project)) return '';
+  const candidates = [
+    path.join(ARRAY_ROOT, 'array', project),
+    path.join(ARRAY_ROOT, project),
+    path.join(ARRAY_ROOT, 'ops', project),
+  ];
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(path.join(dir, '.git'))) return dir;
+    } catch {
+      /* ignore */
+    }
+  }
+  return '';
+}
+
+function parseLsRemote(text) {
+  const rows = [];
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length === 2 && parts[1].startsWith('refs/heads/')) {
+      rows.push({ branch: parts[1].slice('refs/heads/'.length), sha: parts[0] });
+    }
+  }
+  return rows;
+}
+
+/** 跑引擎命令，取输出里最后一行可解析的 JSON。没配引擎就返回空。 */
+function runGiteeEngine(args, timeout = 180000) {
+  if (!GITEE_ENGINE_DIR) return [];
+  const out = execFileSync(GITEE_PY, ['ops.py', ...args], {
+    cwd: GITEE_ENGINE_DIR,
+    encoding: 'utf8',
+    timeout,
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+  });
+  const lines = String(out || '').split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index].trim();
+    if (!line.startsWith('[') && !line.startsWith('{')) continue;
+    try {
+      return JSON.parse(line);
+    } catch {
+      /* 继续往前找 */
+    }
+  }
+  return null;
+}
+
+async function giteeStatus(fresh) {
+  // 缓存 120 秒：状态页不再每次都跑引擎（它曾让 /gitee 慢到 15s 并卡住宿主）。
+  const cached = giteeStatusCache;
+  if (!fresh && cached && Date.now() - cached.at < 120000) return cached.payload;
+  const rows = (await withBusy('Gitee 状态', () => runGiteeEngineAsync(['gitee', 'status', '--no-fetch', '--json']))) || [];
+  const list = (Array.isArray(rows) ? rows : []).map((row) => ({
+    ...row,
+    dirtyCount: Array.isArray(row.changes) ? row.changes.length : 0,
+    dirExists: Boolean(repoDirOf(row.project)),
+  }));
+  const payload = { rows: list, at: Date.now() };
+  giteeStatusCache = payload;
+  return payload;
+}
+
+let giteeStatusCache = null;
+
+/** 主分支名：优先远端 HEAD，取不到就 main。 */
+function mainBranchOf(dir) {
+  const head = gitIn(dir, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']);
+  const name = head.ok ? head.out.trim().replace(/^origin\//, '') : '';
+  return name || 'main';
+}
+
+/**
+ * 分支一览：远端分支 + 与主分支的领先/落后 + 冲突判定（merge-tree）+ 作者/时间/主题。
+ * 全程用本机 git 与 commit sha（不改工作区），不再走引擎的凭据注入。
+ */
+function giteeBranches(project, opts = {}) {
+  const dir = repoDirOf(project);
+  if (!dir) return { project, rows: [], error: '本地没有这个仓库的 .git' };
+  if (opts.fetch) gitIn(dir, ['fetch', '--quiet', 'origin', '+refs/heads/*:refs/remotes/origin/*'], 240000);
+
+  const authError = (message) => ({
+    project,
+    rows: [],
+    error: String(message || '').slice(0, 300),
+    auth: true,
+  });
+
+  const ls = gitIn(dir, ['ls-remote', '--heads', 'origin'], 120000);
+  let heads = ls.ok ? parseLsRemote(ls.out) : [];
+  if (!ls.ok) {
+    if (/Authentication failed|Incorrect username/i.test(ls.err || '')) {
+      return authError(`Gitee 认证失败（本机凭据无效）：${ls.err}`);
+    }
+    heads = [];
+  }
+  if (heads.length === 0) {
+    // 兜底：远端读不到就用本地分支，但明确标出来
+    const local = gitIn(dir, ['for-each-ref', '--format=%(objectname) %(refname:short)', 'refs/heads/']);
+    heads = local.ok
+      ? local.out
+          .split(/\r?\n/)
+          .map((line) => line.trim().split(/\s+/))
+          .filter((parts) => parts.length === 2)
+          .map((parts) => ({ sha: parts[0], branch: parts[1] }))
+      : [];
+  }
+
+  const mainBranch = mainBranchOf(dir);
+  const mainSha = (heads.find((row) => row.branch === mainBranch) || {}).sha || '';
+  const current = (gitIn(dir, ['rev-parse', '--abbrev-ref', 'HEAD']).out || '').trim();
+  const hasObject = (sha) => gitIn(dir, ['cat-file', '-e', `${sha}^{commit}`]).ok;
+
+  const rows = heads.map((row) => {
+    const isMain = row.branch === mainBranch;
+    const out = {
+      branch: row.branch,
+      sha: row.sha,
+      is_main: isMain,
+      current: row.branch === current,
+      ahead: 0,
+      behind: 0,
+      conflict: null,
+      conflicts: [],
+      files: 0,
+      author: '',
+      at: 0,
+      subject: '',
+      missing: false,
+    };
+    if (!hasObject(row.sha)) {
+      out.missing = true;
+      return out;
+    }
+    const meta = gitIn(dir, ['log', '-1', '--format=%an|%at|%s', row.sha]);
+    if (meta.ok) {
+      const [author, at, ...rest] = meta.out.trim().split('|');
+      out.author = author || '';
+      out.at = Number(at || 0) * 1000;
+      out.subject = rest.join('|').slice(0, 120);
+    }
+    if (isMain || !mainSha) return out;
+    const counts = gitIn(dir, ['rev-list', '--left-right', '--count', `${mainSha}...${row.sha}`]);
+    if (counts.ok) {
+      const [ahead, behind] = counts.out.trim().split(/\s+/);
+      out.ahead = Number(ahead || 0);
+      out.behind = Number(behind || 0);
+    }
+    const files = gitIn(dir, ['diff', '--name-only', `${mainSha}...${row.sha}`]);
+    if (files.ok) out.files = files.out.split(/\r?\n/).filter(Boolean).length;
+    // 领先若干提交、但内容与主分支完全一致 = 只是历史不同（常见于 squash/rebase 后），不是"待合并的改动"。
+    out.identical = out.ahead > 0 && out.files === 0;
+    const tree = gitIn(dir, ['merge-tree', '--write-tree', '--name-only', mainSha, row.sha]);
+    if (tree.ok) {
+      out.conflict = false;
+    } else if (/CONFLICT/i.test(`${tree.out}${tree.err}`)) {
+      out.conflict = true;
+      out.conflicts = Array.from(
+        new Set(
+          `${tree.out}\n${tree.err}`
+            .split(/\r?\n/)
+            .map((line) => (line.match(/Merge conflict in (.+)$/) || line.match(/CONFLICT \([^)]+\): (.+)$/) || [])[1])
+            .filter(Boolean)
+            .map((name) => name.trim()),
+        ),
+      );
+    }
+    return out;
+  });
+
+  rows.sort((a, b) => (a.is_main === b.is_main ? a.branch.localeCompare(b.branch) : a.is_main ? -1 : 1));
+  return { project, dir, main: mainBranch, rows, at: Date.now() };
+}
+
+/** 冲突包：把「这为什么冲突、两边各改了什么」写成一段可以直接发的任务。 */
+function conflictPackage(repo, mainBranch, row) {
+  const files = Array.isArray(row.conflicts) ? row.conflicts : [];
+  return [
+    `【Gitee 冲突判断】${repo} 的 ${row.branch} 合入 ${mainBranch} 有冲突，需要你判断怎么合。`,
+    `分支状态：领先 ${row.ahead} 个提交 / 落后 ${row.behind} 个提交。`,
+    `冲突文件（${files.length}）：${files.length ? files.join('、') : '（引擎没给出文件清单）'}`,
+    '请这样处理：',
+    `1) 在 ${repo} 里跑 \`git diff ${mainBranch}...${row.branch} -- <每个冲突文件>\` 看两边各自改了什么；`,
+    '2) 按 AI_GUARD 的约定给出合并方案（保留谁 / 怎么拼），能确定就直接改并本地提交；',
+    '3) 拿不准的部分列成「待你定」给我，别猜；',
+    '4) 合完把结果写回这条焦点（note + next），并说明还差什么。',
+  ].join('\n');
+}
+
+function createGiteeJudgeItem(repo, mainBranch, row, sessionId) {
+  const board = loadBoard();
+  const title = `Gitee 冲突判断：${repo} ${row.branch} → ${mainBranch}`;
+  const existing = board.items.find((item) => isOpen(item) && item.title === title);
+  if (existing) return { ok: true, id: existing.id, reused: true };
+  board.seq += 1;
+  const now = Date.now();
+  const item = {
+    id: `f-${board.seq}`,
+    title: title.slice(0, 160),
+    intent: `分支 ${row.branch} 与主分支 ${mainBranch} 冲突（${(row.conflicts || []).length} 个文件），由 DSH 判断合并方案。`,
+    status: 'open',
+    sessionId: textOf(sessionId),
+    createdAt: now,
+    updatedAt: now,
+    notes: [],
+    next: '按冲突包逐文件给方案：能定的直接改，拿不准的列给我',
+    artifacts: [],
+    plan: [],
+    links: [],
+    kind: 'task',
+    options: [],
+    issues: [],
+    stall: { owner: 'machine', note: '机器可读代码、可改；有异议的列给望月' },
+    verify: { mode: 'machine', checklist: [], result: null },
+    decision: null,
+    conclusion: '',
+    promptOverride: conflictPackage(repo, mainBranch, row),
+    gitee: { repo, branch: row.branch, main: mainBranch, conflicts: row.conflicts || [] },
+    source: 'gitee',
+  };
+  board.items.push(item);
+  saveBoard(board);
+  return { ok: true, id: item.id, reused: false };
+}
+
+/**
+ * 本地未提交改动也值得一条焦点：它往往就是某个正在进行的工作（可能已经和某条焦点相关），
+ * 至少要让它在账本里可见、带 gitee 标志，而不是只在 Gitee 页里安静地"跳过"。
+ */
+function ensureDirtyItem(project, dirtyCount, mainBranch) {
+  const board = loadBoard();
+  const title = `${project} 有未提交改动（${dirtyCount} 处）`;
+  const existing = board.items.find((item) => isOpen(item) && item.title === title);
+  if (existing) {
+    existing.updatedAt = Date.now();
+    existing.noteDirtyCount = dirtyCount;
+    saveBoard(board);
+    return { ok: true, id: existing.id, reused: true };
+  }
+  board.seq += 1;
+  const now = Date.now();
+  const item = {
+    id: `f-${board.seq}`,
+    title: title.slice(0, 160),
+    intent: `Gitee 盘查发现 ${project} 工作区有 ${dirtyCount} 处未提交改动；可能是某条在进行的工作，也可能需要独立收尾。`,
+    status: 'open',
+    sessionId: '',
+    createdAt: now,
+    updatedAt: now,
+    notes: [],
+    next: '判断这些改动属于哪条焦点：属于某条就并进去（note 记一句），不属于就作为独立工作提交或丢弃',
+    artifacts: [],
+    plan: [],
+    links: [],
+    kind: 'task',
+    options: [],
+    issues: [],
+    stall: { owner: 'human', note: '要不要提交这些改动得你点头' },
+    verify: { mode: 'machine', checklist: [], result: null },
+    decision: null,
+    conclusion: '',
+    source: 'gitee',
+    gitee: { repo: project, main: mainBranch || 'main', dirty: dirtyCount },
+  };
+  board.items.push(item);
+  saveBoard(board);
+  return { ok: true, id: item.id, reused: false };
+}
+
+/**
+ * 合并分支到主分支并打 CalVer tag、推送（等价于引擎的 gitee merge，但用本机 git 凭据）。
+ * 只在望月点按钮（confirm:true）时执行；任何一步失败都回滚并如实返回。
+ */
+function giteeMerge(project, branch, sha) {
+  const dir = repoDirOf(project);
+  const steps = [];
+  if (!dir) return { success: false, message: '本地没有这个仓库的 .git', steps };
+  const dirty = gitIn(dir, ['status', '--porcelain']);
+  const dirtyLines = String(dirty.out || '').split(/\r?\n/).filter(Boolean);
+  if (dirtyLines.length) {
+    return { success: false, reason: 'dirty', message: `工作区有 ${dirtyLines.length} 处未提交改动，先提交或清理`, steps };
+  }
+  const original = String(gitIn(dir, ['rev-parse', '--abbrev-ref', 'HEAD']).out || '').trim();
+  const main = mainBranchOf(dir);
+  steps.push(`当前分支 ${original}，主分支 ${main}`);
+  const fetched = gitIn(dir, ['fetch', '--quiet', 'origin'], 240000);
+  if (!fetched.ok) return { success: false, message: `fetch 失败：${fetched.err}`, steps };
+  const co = gitIn(dir, ['checkout', main]);
+  if (!co.ok) return { success: false, message: `切到 ${main} 失败：${co.err}`, steps };
+  const align = gitIn(dir, ['merge', '--ff-only', `origin/${main}`]);
+  steps.push(align.ok ? `本地 ${main} 已对齐 origin/${main}` : `对齐 origin/${main} 未成功：${align.err}`);
+  const merged = gitIn(dir, ['merge', '--no-ff', '--no-edit', textOf(sha) || `origin/${branch}`], 180000);
+  if (!merged.ok) {
+    const conflicts = String(gitIn(dir, ['diff', '--name-only', '--diff-filter=U']).out || '')
+      .split(/\r?\n/)
+      .filter(Boolean);
+    gitIn(dir, ['merge', '--abort']);
+    gitIn(dir, ['checkout', original]);
+    return {
+      success: false,
+      reason: 'conflict',
+      message: `合并被拒（${conflicts.length} 个冲突文件）或提交钩子拦截`,
+      conflicts,
+      steps,
+      detail: merged.err,
+    };
+  }
+  steps.push(`已合并 ${branch} → ${main}`);
+
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const base = `v${now.getFullYear()}.${pad(now.getMonth() + 1)}.${pad(now.getDate())}`;
+  const taken = new Set(String(gitIn(dir, ['tag', '--list', `${base}*`]).out || '').split(/\r?\n/).filter(Boolean));
+  let tag = base;
+  let index = 2;
+  while (taken.has(tag)) {
+    tag = `${base}.${index}`;
+    index += 1;
+  }
+  const made = gitIn(dir, ['tag', '-a', tag, '-m', `${tag} @ ${now.toISOString().slice(0, 16).replace('T', ' ')} - merge ${branch}`]);
+  if (!made.ok) {
+    gitIn(dir, ['checkout', original]);
+    return { success: false, message: `打 tag 失败：${made.err}`, steps };
+  }
+  steps.push(`已打 tag ${tag}`);
+  const pushMain = gitIn(dir, ['push', 'origin', main], 300000);
+  const pushTag = gitIn(dir, ['push', 'origin', tag], 300000);
+  const back = gitIn(dir, ['checkout', original]);
+  if (back.ok) steps.push(`已切回 ${original}`);
+  return {
+    success: pushMain.ok && pushTag.ok,
+    tag,
+    steps,
+    message: pushMain.ok && pushTag.ok ? '' : `推送失败：${(pushMain.err || '') || (pushTag.err || '')}`,
+    pushed: { main: pushMain.ok, tag: pushTag.ok },
+  };
+}
+
+async function giteeRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const view = textOf(url.searchParams.get('view')) || 'status';
+  try {
+    if (req.method === 'GET') {
+      if (view === 'branches') {
+        const repo = textOf(url.searchParams.get('repo'));
+        if (!repo) return sendJson(res, 400, { error: 'repo required' });
+        return sendJson(res, 200, giteeBranches(repo, { fetch: url.searchParams.get('fetch') === '1' }));
+      }
+      return sendJson(res, 200, await giteeStatus(url.searchParams.get('fresh') === '1'));
+    }
+    if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+    }
+    const action = textOf(body && body.action);
+    const repo = textOf(body && body.repo);
+    if (action === 'branches') return sendJson(res, 200, giteeBranches(repo, { fetch: Boolean(body && body.fetch) }));
+    if (action === 'judge') {
+      const row = (body && body.row) || {};
+      const mainBranch = textOf(body && body.main) || 'main';
+      const created = createGiteeJudgeItem(repo, mainBranch, row, body && body.sessionId);
+      return sendJson(res, 200, created);
+    }
+    if (action === 'unpushed') {
+      const dir = repoDirOf(repo);
+      if (!dir) return sendJson(res, 404, { error: 'no repo' });
+      const log = gitIn(dir, ['log', '--oneline', `origin/${mainBranchOf(dir)}..HEAD`]);
+      return sendJson(res, 200, { repo, commits: String(log.out || '').split(/\r?\n/).filter(Boolean) });
+    }
+    if (action === 'merge') {
+      const branch = textOf(body && body.branch);
+      if (!repo || !branch) return sendJson(res, 400, { error: 'repo/branch required' });
+      if (body.confirm !== true) return sendJson(res, 400, { error: '需要 confirm:true（合并会打 tag 并推送）' });
+      // 合并会 checkout → merge → 打 tag → push，属发版动作；只在望月点按钮时执行。
+      return sendJson(res, 200, { result: giteeMerge(repo, branch) });
+    }
+    return sendJson(res, 400, { error: `unknown action ${action}` });
+  } catch (error) {
+    // 只回环可达的路由：带上栈，方便一次定位（不打凭据）。
+    return sendJson(res, 500, {
+      error: String((error && error.message) || error).slice(0, 400),
+      stack: String((error && error.stack) || '').slice(0, 1600),
+    });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 凭据管理：望月在面板里填一次，值只落在 ~/.dsh/secrets，AI 随取随用     */
+/* 任何响应/错误里都不回显值；只回「有没有配、什么时候配的」。            */
+/* ------------------------------------------------------------------ */
+
+const SECRET_FILE = path.join(os.homedir(), '.dsh', 'secrets', 'focus-board.env');
+const SECRET_META = path.join(os.homedir(), '.dsh', 'secrets', 'focus-board.meta.json');
+const SECRET_KEYS = [
+  { key: 'GITEE_TOKEN', label: 'Gitee 访问令牌', hint: '仓库读写、建仓、分支合并都用它；建议只勾 repo 权限', testable: true },
+  { key: 'PYPI_TOKEN', label: 'PyPI 发布令牌', hint: 'twine 上传用；不填不影响其它功能', testable: false },
+  { key: 'SSH_HOST', label: '部署目标主机', hint: '1 号机地址，如 172.20.28.29；填这条才会出现「部署」可用状态', testable: false, minLen: 3 },
+  { key: 'SSH_PORT', label: 'SSH 端口', hint: '默认 22，可留空', testable: false, minLen: 1 },
+  { key: 'SSH_USER', label: 'SSH 账号', hint: '默认 root', testable: false, minLen: 1 },
+  { key: 'SSH_PASSWORD', label: 'SSH 密码', hint: '与私钥二选一；只写进 ~/.dsh/secrets/focus-board.env', testable: true, minLen: 4 },
+  { key: 'SSH_KEY_PATH', label: 'SSH 私钥路径', hint: '可选，填了就用密钥登录（如 C:\\Users\\你\\.ssh\\id_rsa）', testable: true, minLen: 4 },
+];
+
+function readMeta() {
+  try {
+    return JSON.parse(fs.readFileSync(SECRET_META, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeMeta(meta) {
+  try {
+    fs.mkdirSync(path.dirname(SECRET_META), { recursive: true });
+    fs.writeFileSync(SECRET_META, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+  } catch {
+    /* 元信息丢了不影响取值 */
+  }
+}
+
+/** 解析 env 文件：保留注释与其它键，只关心 KEY=VALUE 行。 */
+function parseSecretFile() {
+  const map = new Map();
+  let text = '';
+  try {
+    text = fs.readFileSync(SECRET_FILE, 'utf8');
+  } catch {
+    text = '';
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const matched = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)$/);
+    if (matched) map.set(matched[1], matched[2]);
+  }
+  return { map, text };
+}
+
+function writeSecret(key, value) {
+  const { text } = parseSecretFile();
+  const lines = text ? text.split(/\r?\n/) : [
+    '# 焦点台凭据（不在任何 git 仓库里；值只在 git 子进程里用，不回显、不进对话）',
+  ];
+  const next = [];
+  let replaced = false;
+  for (const line of lines) {
+    const matched = line.match(/^\s*([A-Z0-9_]+)\s*=\s*/);
+    if (matched && matched[1] === key) {
+      next.push(`${key}=${value}`);
+      replaced = true;
+    } else if (line.trim() !== '' || next.length > 0) {
+      next.push(line);
+    } else {
+      next.push(line);
+    }
+  }
+  if (!replaced) {
+    while (next.length && next[next.length - 1].trim() === '') next.pop();
+    next.push(`${key}=${value}`);
+  }
+  fs.mkdirSync(path.dirname(SECRET_FILE), { recursive: true });
+  fs.writeFileSync(SECRET_FILE, `${next.join('\n').replace(/\n+$/, '')}\n`, 'utf8');
+  cachedGitToken = null;
+  const meta = readMeta();
+  meta[key] = { at: Date.now() };
+  writeMeta(meta);
+}
+
+function clearSecret(key) {
+  const { text } = parseSecretFile();
+  const kept = text
+    .split(/\r?\n/)
+    .filter((line) => {
+      const matched = line.match(/^\s*([A-Z0-9_]+)\s*=\s*/);
+      return !(matched && matched[1] === key);
+    })
+    .join('\n')
+    .replace(/\n+$/, '');
+  fs.mkdirSync(path.dirname(SECRET_FILE), { recursive: true });
+  fs.writeFileSync(SECRET_FILE, `${kept}\n`, 'utf8');
+  cachedGitToken = null;
+  const meta = readMeta();
+  delete meta[key];
+  writeMeta(meta);
+}
+
+function secretsPayload() {
+  const { map } = parseSecretFile();
+  const meta = readMeta();
+  return {
+    file: '~/.dsh/secrets/focus-board.env',
+    rows: SECRET_KEYS.map((entry) => ({
+      key: entry.key,
+      label: entry.label,
+      hint: entry.hint,
+      testable: Boolean(entry.testable),
+      set: map.has(entry.key) && String(map.get(entry.key)).trim() !== '',
+      updatedAt: (meta[entry.key] && meta[entry.key].at) || 0,
+    })),
+  };
+}
+
+async function secretsRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') return sendJson(res, 200, secretsPayload());
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const key = textOf(body && body.key).toUpperCase();
+  const allowed = SECRET_KEYS.map((entry) => entry.key);
+  if (!allowed.includes(key)) return sendJson(res, 400, { error: `不认识的凭据 ${key || '（空）'}` });
+
+  if (body && body.test === true) {
+    if (key === 'SSH_PASSWORD' || key === 'SSH_KEY_PATH') {
+      const probe = await sshRun('echo SSH_OK; uname -sr; systemctl --version 2>/dev/null | head -1', 30000);
+      return sendJson(res, 200, { ok: probe.ok, detail: probe.ok ? probe.out || '连接成功' : probe.err });
+    }
+    if (key !== 'GITEE_TOKEN') return sendJson(res, 400, { error: '这条凭据没有连通性测试' });
+    cachedGitToken = null; // 测之前用最新的值
+    const dir = repoDirOf('superportal');
+    if (!dir) return sendJson(res, 200, { ok: false, detail: '本机找不到 superportal 仓库' });
+    const ls = gitIn(dir, ['ls-remote', '--heads', 'origin'], 60000);
+    if (!ls.ok) return sendJson(res, 200, { ok: false, detail: ls.err || 'ls-remote 失败' });
+    const count = parseLsRemote(ls.out).length;
+    return sendJson(res, 200, { ok: count > 0, detail: `能读到远端 ${count} 个分支` });
+  }
+
+  if (body && body.clear === true) {
+    clearSecret(key);
+    return sendJson(res, 200, secretsPayload());
+  }
+
+  const value = textOf(body && body.value);
+  if (!value) return sendJson(res, 400, { error: '值是空的' });
+  const meta = SECRET_KEYS.find((entry) => entry.key === key) || {};
+  const minLen = Number(meta.minLen) || 8;
+  if (value.length < minLen) return sendJson(res, 400, { error: `太短了（${key} 至少要 ${minLen} 个字符）` });
+  writeSecret(key, value);
+  // 响应里只回元信息，绝不回显值
+  return sendJson(res, 200, secretsPayload());
+}
+
+/* ---------------- Gitee 每 5 分钟盘查 + 自动合并（望月 2026-11-04 指令） ---------------- */
+/* 规则：分支有更新（领先>0 且有文件差异）时——无冲突直接合并到 main；有冲突则建一条
+   「整合」焦点交给 DSH 读代码处理，整合出语义矛盾再由它留一条请示人的焦点。 */
+
+const GITEE_AUTO_DEFAULT = { autoMerge: true, intervalMin: 180, lastRun: 0, lastReason: '', log: [], whitelist: ['dev/*'] };
+
+function branchAllowed(patterns, branch) {
+  const name = textOf(branch);
+  if (!name) return false;
+  const list = Array.isArray(patterns) ? patterns : [];
+  return list.some((pattern) => {
+    const raw = textOf(pattern);
+    if (!raw) return false;
+    if (raw === '*') return true;
+    const star = raw.indexOf('*');
+    if (star < 0) return raw === name;
+    return name.startsWith(raw.slice(0, star)) && name.endsWith(raw.slice(star + 1));
+  });
+}
+
+function giteeCfg(board) {
+  const raw = board && board.gitee && typeof board.gitee === 'object' ? board.gitee : {};
+  return {
+    autoMerge: raw.autoMerge !== false,
+    intervalMin: Math.max(1, Math.min(720, Number(raw.intervalMin) || 180)),
+    lastRun: Number(raw.lastRun || 0),
+    lastReason: textOf(raw.lastReason),
+    whitelist: Array.isArray(raw.whitelist) && raw.whitelist.length ? raw.whitelist.map((entry) => textOf(entry)).filter(Boolean) : ['dev/*'],
+    log: Array.isArray(raw.log) ? raw.log.slice(0, 60) : [],
+  };
+}
+
+let giteeTickBusy = false;
+
+/** 盘查一轮：返回逐条动作，并写进账本 gitee.log。 */
+async function giteeAutoTick(reason) {
+  if (giteeTickBusy) return { skipped: '上一轮还没跑完' };
+  const board = loadBoard();
+  const cfg = giteeCfg(board);
+  if (!cfg.autoMerge) return { skipped: '自动合并已关闭' };
+  giteeTickBusy = true;
+  const actions = [];
+  try {
+    const projects = ((await withBusy('Gitee 盘查', () => giteeStatus(false))).rows || [])
+      .filter((row) => row.status === 'ok')
+      .map((row) => row.project);
+    for (const project of projects) {
+      if (!repoDirOf(project)) continue;
+      const dirPath = repoDirOf(project);
+      const dirtyCount = dirPath
+        ? String(gitIn(dirPath, ['status', '--porcelain']).out || '').split(/\r?\n/).filter(Boolean).length
+        : 0;
+      const snap = giteeBranches(project, { fetch: true });
+      if (snap.error) {
+        actions.push({ at: Date.now(), project, action: 'skip', detail: snap.error });
+        continue;
+      }
+      for (const row of snap.rows) {
+        if (row.is_main || row.missing) continue;
+        if (row.ahead === 0 || row.files === 0) continue; // 没有真实改动
+        if (!branchAllowed(cfg.whitelist, row.branch)) {
+          actions.push({ at: Date.now(), project, branch: row.branch, action: 'outside-whitelist', files: row.files });
+          continue;
+        }
+        if (row.conflict === true) {
+          const created = createGiteeJudgeItem(project, snap.main || 'main', row, '');
+          actions.push({ at: Date.now(), project, branch: row.branch, action: 'judge', id: created.id, reused: Boolean(created.reused), files: row.conflicts.length });
+          continue;
+        }
+        if (row.conflict === false) {
+          const merged = giteeMerge(project, row.branch, row.sha);
+          if (!merged.success && merged.reason === 'dirty') {
+            const dirty = ensureDirtyItem(project, dirtyCount, snap.main);
+            actions.push({ at: Date.now(), project, action: 'dirty', id: dirty.id, detail: merged.message });
+            continue;
+          }
+          actions.push({
+            at: Date.now(),
+            project,
+            branch: row.branch,
+            action: 'merge',
+            ok: Boolean(merged.success),
+            tag: merged.tag || '',
+            detail: merged.message || (merged.steps || []).join('；').slice(0, 300),
+          });
+        }
+      }
+    }
+  } finally {
+    giteeTickBusy = false;
+  }
+  const fresh = loadBoard();
+  const now = Date.now();
+  logAction(fresh, 'scheduler', 'gitee-audit', { reason: textOf(reason) || 'timer', actions: actions.length });
+  fresh.gitee = {
+    ...giteeCfg(fresh),
+    lastRun: now,
+    lastReason: textOf(reason) || 'timer',
+    log: [...actions.map((action) => ({ ...action, at: action.at || now })), ...giteeCfg(fresh).log].slice(0, 60),
+  };
+  saveBoard(fresh);
+  return { at: now, actions };
+}
+
+async function giteeAutoRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  let body = {};
+  if (req.method === 'POST') {
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+    }
+  }
+  const board = loadBoard();
+  const cfg = giteeCfg(board);
+  if (body && body.enabled !== undefined) {
+    board.gitee = { ...cfg, autoMerge: Boolean(body.enabled) };
+    saveBoard(board);
+  }
+  if (body && body.run === true) {
+    const result = await giteeAutoTick('manual');
+    return sendJson(res, 200, { cfg: giteeCfg(loadBoard()), result });
+  }
+  return sendJson(res, 200, { cfg: giteeCfg(loadBoard()) });
+}
+
+/* ---------------- 会话变动检测：支持「对话变了就自动重新判断」 ---------------- */
+/* 只看会话文件的 mtime（不读内容）：对话动过 → 账本里的结论可能已经过时。 */
+
+let sessionIndexCache = { at: 0, map: new Map() };
+
+function sessionIndex() {
+  if (Date.now() - sessionIndexCache.at < 30000) return sessionIndexCache.map;
+  const map = new Map();
+  const root = path.join(os.homedir(), '.dsh', 'sessions');
+  try {
+    for (const ws of fs.readdirSync(root)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(path.join(root, ws), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(root, ws, entry.name);
+        let fileName = '';
+        try {
+          fileName = fs.readdirSync(dir).find((name) => /^session.*\.jsonl\.zstd$/.test(name)) || '';
+        } catch {
+          continue;
+        }
+        if (!fileName) continue;
+        try {
+          map.set(entry.name, fs.statSync(path.join(dir, fileName)).mtimeMs);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* 没有会话目录就当作没有变动 */
+  }
+  sessionIndexCache = { at: Date.now(), map };
+  return map;
+}
+
+/* ---------------- 新增 AI 回答检测：只认「回答」，不认提示词 ---------------- */
+/*
+ * v0.60 及以前：会话文件 mtime 一动就等于「对话变了」，于是整条对话的焦点全部排「重新判断」。
+ * 人发提示词算、插件自己发包算、机器答一句也算 —— 太轻易，token 花在大量无关条目上
+ * （2026-11-04 望月判定「机制太轻易」）。
+ *
+ * v0.61 起：只读 AI 的**成稿回答**（assistant/message 且不含 tool-call），拿回答正文去比对每条
+ * 焦点自己的关键词信号，命中够分的才排「重新判断」。插件自己发的【重新判断】/【自动推进】不算。
+ */
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+const ANSWER_TAIL_BYTES = 1024 * 1024; // 先只读文件尾部 1MB（实测：14MB 会话 ~30ms，够拿到最近 5 条回答）
+const ANSWER_TAIL_MAX = 8 * 1024 * 1024; // 尾部找不到再退到 8MB，最后才读全文
+const ANSWER_LIMIT = 3; // 每条焦点每次最多回看 3 条回答
+const ANSWER_TEXT_MAX = 4000; // 只取回答开头（先结论后依据，开头就够判相关）
+const SIGNAL_TOKEN_MAX = 420; // 单条焦点的信号上限，防止长文档把扫描拖慢
+const SIGNAL_STOP = new Set([
+  'focus',
+  'update',
+  'close',
+  'open',
+  'drop',
+  'list',
+  'review',
+  'decide',
+  'auto',
+  'brief',
+  'note',
+  'notes',
+  'step',
+  'plan',
+  'link',
+  'links',
+  'item',
+  'items',
+  'task',
+  'true',
+  'false',
+  'null',
+  'undefined',
+  'http',
+  'https',
+  'www',
+  'com',
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'this',
+  'that',
+  'json',
+  'yaml',
+  'html',
+]);
+
+let sessionFileCache = { at: 0, map: new Map() };
+const answerCache = new Map();
+
+/** 会话 id → 会话文件路径（与 sessionIndex 同源，只读目录）。 */
+function sessionFiles() {
+  if (Date.now() - sessionFileCache.at < 30000) return sessionFileCache.map;
+  const map = new Map();
+  const root = path.join(os.homedir(), '.dsh', 'sessions');
+  try {
+    for (const ws of fs.readdirSync(root)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(path.join(root, ws), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(root, ws, entry.name);
+        let fileName = '';
+        try {
+          fileName = fs.readdirSync(dir).find((name) => /^session.*\.jsonl\.zstd$/.test(name)) || '';
+        } catch {
+          continue;
+        }
+        if (fileName) map.set(entry.name, path.join(dir, fileName));
+      }
+    }
+  } catch {
+    /* 没有会话目录 */
+  }
+  sessionFileCache = { at: Date.now(), map };
+  return map;
+}
+
+/** DSH 的会话文件是「多帧 zstd 追加」：只读尾部若干字节，按 magic 切帧解压（首帧可能被截断，跳过）。 */
+function transcriptTailLines(file, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    if (len <= 0) return [];
+    const buf = Buffer.allocUnsafe(len);
+    fs.readSync(fd, buf, 0, len, size - len);
+    const whole = size <= maxBytes;
+    const from = whole ? 0 : buf.indexOf(ZSTD_MAGIC, 0);
+    if (from < 0) return [];
+    const offsets = [];
+    let at = buf.indexOf(ZSTD_MAGIC, from);
+    while (at !== -1) {
+      offsets.push(at);
+      at = buf.indexOf(ZSTD_MAGIC, at + 4);
+    }
+    const parts = [];
+    for (let i = 0; i < offsets.length; i += 1) {
+      const slice = buf.subarray(offsets[i], i + 1 < offsets.length ? offsets[i + 1] : buf.length);
+      try {
+        parts.push(zlib.zstdDecompressSync(slice));
+      } catch {
+        /* 半帧（上一帧被截断）跳过 */
+      }
+    }
+    return Buffer.concat(parts).toString('utf8').split('\n').slice(1);
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/** 一条 message 里抽出文字 + 是否含工具调用（含 tool-call 的是过程步，不是成稿回答）。 */
+function messageSpeech(message) {
+  const content = message && Array.isArray(message.content) ? message.content : [];
+  const texts = [];
+  let hasTool = false;
+  for (const block of content) {
+    if (!block) continue;
+    if (block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+    if (block.type === 'tool-call') hasTool = true;
+  }
+  return { text: texts.join('\n').trim(), hasTool };
+}
+
+/**
+ * 只留「正文」：表格行一律丢掉。
+ * 原因很实在——每条答复结尾都会附一张焦点台小表，表里逐行列着所有条目的 id / 标题 / 下一步；
+ * 不剔掉它，任何一条回答都会「命中所有焦点」（v0.61 实测，5 条焦点被同一张表全部点亮）。
+ */
+function proseOnly(text) {
+  return textOf(text)
+    .split('\n')
+    .filter((line) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('|')) return false; // 表格行
+      if (/^[-:|\s]+$/.test(trimmed)) return false; // 表格分隔行
+      return true;
+    })
+    .join('\n')
+    .slice(0, ANSWER_TEXT_MAX);
+}
+
+/** 会话最近几条「成稿回答」：seq / 时间 / 正文 / 是不是插件自己催出来的。 */
+function transcriptAnswers(sessionId) {
+  const sid = textOf(sessionId);
+  if (!sid) return [];
+  const file = sessionFiles().get(sid);
+  if (!file) return [];
+  let stat;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return [];
+  }
+  const key = `${sid}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+  if (answerCache.has(key)) return answerCache.get(key);
+  const parse = (lines) => {
+    let lastUser = '';
+    let sawPluginPrompt = false;
+    let sawHumanPrompt = false;
+    const answers = [];
+    for (const line of lines) {
+      if (!line) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (rec.type === 'user/message') {
+        lastUser = messageSpeech(rec.data && rec.data.message).text;
+        if (PLUGIN_MARKS.some((mark) => lastUser.indexOf(mark) !== -1)) sawPluginPrompt = true;
+        continue;
+      }
+      // 真正的人话与插件注入都落在这里（DSH 把提示词记成 agent/inbox/spliced，并且每步还会
+      // 再插一条 user/message 的运行时上下文）。所以「上一条用户文本」靠不住 ——
+      // 改成累计标记：这一轮里出现过【重新判断】/【自动推进】，答案就算插件催出来的。
+      if (rec.type === 'agent/inbox/spliced') {
+        const inserted = rec.data && Array.isArray(rec.data.inserted) ? rec.data.inserted : [];
+        const text = inserted
+          .map((message) => messageSpeech(message).text)
+          .filter(Boolean)
+          .join('\n');
+        if (text) {
+          lastUser = text;
+          if (PLUGIN_MARKS.some((mark) => lastUser.indexOf(mark) !== -1)) sawPluginPrompt = true;
+          else sawHumanPrompt = true;
+        }
+        continue;
+      }
+      if (rec.type !== 'assistant/message') continue;
+      const speech = messageSpeech(rec.data && rec.data.message);
+      if (speech.hasTool || !speech.text) continue;
+      answers.push({
+        seq: Number(rec.seq || 0),
+        at: Number(rec.time || 0),
+        text: proseOnly(speech.text),
+        fromPlugin: sawPluginPrompt,
+        // 尾部窗口是从文件中间截的：这一轮的发问可能落在窗口之前 → 只能靠时间窗兜底。
+        unknown: !sawPluginPrompt && !sawHumanPrompt,
+      });
+      sawPluginPrompt = false;
+      sawHumanPrompt = false;
+    }
+    return answers;
+  };
+  // 尾部 1MB 就够（通常是几帧）；找不到再退到 8MB，最后才读全文。都是同步读，但只读尾部。
+  let found = [];
+  for (const budget of [ANSWER_TAIL_BYTES, ANSWER_TAIL_MAX, stat.size]) {
+    const answers = parse(transcriptTailLines(file, budget));
+    if (answers.length > 0) {
+      found = answers.slice(-ANSWER_LIMIT);
+      break;
+    }
+    if (budget >= stat.size) break;
+  }
+  if (answerCache.size > 32) answerCache.clear();
+  answerCache.set(key, found);
+  return found;
+}
+
+/** 从一条焦点里抽「关键词信号」：条目 id（10）/ 路径与文件名（5）/ 英文词（3）/ 中文 4~6 字片段（4~6）。 */
+function signalTokens(item) {
+  const tokens = new Map();
+  const add = (token, weight) => {
+    const key = textOf(token).toLowerCase();
+    if (key.length < 2) return;
+    tokens.set(key, Math.max(Number(tokens.get(key) || 0), weight));
+  };
+  add(item.id, 10);
+  // 只取「定义这条焦点身份」的字段：标题 / 初衷 / 下一步 / 步骤名 / 产物 / 标签。
+  // 进展与结论是长散文，词太杂，放进来会把无关回答也判成相关（v0.61 实测过）。
+  const fields = [
+    item.title,
+    item.intent,
+    item.next,
+    ...(Array.isArray(item.plan) ? item.plan.map((step) => textOf(step && step.title)) : []),
+    ...(Array.isArray(item.artifacts) ? item.artifacts : []),
+    ...(Array.isArray(item.tags) ? item.tags : []),
+  ];
+  for (const field of fields) {
+    const src = textOf(field);
+    if (!src) continue;
+    for (const raw of src.match(/[A-Za-z][A-Za-z0-9._/-]{2,}/g) || []) {
+      const token = raw.replace(/[.,;:]+$/, '');
+      if (token.length < 3 || SIGNAL_STOP.has(token.toLowerCase())) continue;
+      // 目录前缀（以 / 结尾）不算强信号：好几条焦点的产物都落在同一个 docs 目录下。
+      const dirLike = token.endsWith('/');
+      add(token, dirLike ? 3 : /[._/-]/.test(token) ? 5 : 3);
+    }
+    for (const run of src.split(/[^\u4e00-\u9fa5]+/)) {
+      if (run.length < 4) continue;
+      const series = run.slice(0, 60);
+      for (let len = 4; len <= Math.min(6, series.length); len += 1) {
+        for (let i = 0; i + len <= series.length; i += 1) add(series.slice(i, i + len), len);
+      }
+    }
+  }
+  if (tokens.size <= SIGNAL_TOKEN_MAX) return tokens;
+  const kept = [...tokens.entries()].sort((a, b) => b[1] - a[1]).slice(0, SIGNAL_TOKEN_MAX);
+  return new Map(kept);
+}
+
+/**
+ * 回答正文 × 焦点信号 → { score, ok, hits }。
+ * 只统计「最长命中」：`品牌推广` 命中时它里面的 `品牌推` 不再加分，避免一个短语刷出高分。
+ * 判相关（宁少不滥）：命中条目 id / 命中一个文件名或路径 / 命中两个 5 字以上短语 /
+ * 一个 5 字以上短语加一个 4 字短语。单纯撞上一个短词不算。
+ */
+function scoreAnswer(text, tokens, df, itemId) {
+  const haystack = textOf(text).toLowerCase();
+  const idToken = textOf(itemId).toLowerCase();
+  const matched = [];
+  for (const [token, weight] of tokens) {
+    const cjk = /^[\u4e00-\u9fa5]+$/.test(token);
+    if (cjk && Number(df.get(token) || 0) >= 2) continue; // 两条以上都有的中文词，不足以判定「就是在说这一条」
+    if (haystack.indexOf(token) === -1) continue;
+    matched.push({ token, weight, cjk });
+  }
+  matched.sort((a, b) => b.token.length - a.token.length);
+  const kept = [];
+  for (const entry of matched) {
+    if (kept.some((other) => other.token.indexOf(entry.token) !== -1)) continue;
+    kept.push(entry);
+  }
+  const score = kept.reduce((sum, entry) => sum + entry.weight, 0);
+  const idHit = kept.some((entry) => entry.token === idToken);
+  const fileHit = kept.some((entry) => !entry.cjk && entry.weight === 5 && !entry.token.endsWith('/'));
+  const longCjk = kept.filter((entry) => entry.cjk && entry.weight >= 5);
+  const midCjk = kept.filter((entry) => entry.cjk && entry.weight === 4);
+  const ok = idHit || fileHit || longCjk.length >= 2 || (longCjk.length >= 1 && midCjk.length >= 1);
+  return { score, ok, idHit, fileHit, hits: kept.slice(0, 8).map((entry) => entry.token) };
+}
+
+/**
+ * 扫一遍「新增回答 → 命中的焦点」。
+ * 只读、不产出 job；把进度写进 board.sched.seen，把上一轮结果写进 board.sched.scan。
+ */
+function scanAnswers(board, items, now = Date.now()) {
+  const prevSeen = board.sched && board.sched.seen && typeof board.sched.seen === 'object' ? board.sched.seen : {};
+  const seen = { ...prevSeen };
+  const tokensByItem = new Map();
+  const df = new Map();
+  for (const item of items) {
+    const tokens = signalTokens(item);
+    tokensByItem.set(item.id, tokens);
+    for (const token of tokens.keys()) df.set(token, Number(df.get(token) || 0) + 1);
+  }
+  const bySession = new Map();
+  const matched = [];
+  const rows = [];
+  for (const item of items) {
+    const sid = textOf(item.sendSessionId || item.sessionId);
+    if (!sid) continue;
+    if (!bySession.has(sid)) bySession.set(sid, transcriptAnswers(sid));
+    const answers = bySession.get(sid) || [];
+    if (answers.length === 0) continue;
+    const prevSeq = Number((seen[item.id] && seen[item.id].seq) || 0);
+    const hasBaseline = Object.prototype.hasOwnProperty.call(prevSeen, item.id);
+    // 第一次看到这条焦点：只记基线，不追认历史回答。
+    // 否则插件一装上就把过去所有回答重判一遍（实测会一次排满队列，白烧 token）。
+    if (!hasBaseline) {
+      const latest = answers[answers.length - 1];
+      seen[item.id] = {
+        seq: Number(latest.seq || 0),
+        at: Number(latest.at || 0),
+        score: 0,
+        hits: [],
+        matched: false,
+        why: '基线：开始观察之前的回答不追认',
+      };
+      rows.push({ itemId: item.id, seq: latest.seq, score: 0, matched: false, why: 'baseline' });
+      continue;
+    }
+    const fresh = answers.filter((answer) => Number(answer.seq || 0) > prevSeq);
+    if (fresh.length === 0) continue;
+    for (const answer of fresh) {
+      // 插件自己催出来的回答不算新回答：提示词标记命中，或者这条回答正好落在插件最近一次发问之后。
+      const sentAt = Math.max(Number(item.lastPluginSendAt || 0), Number(item.lastJudgeAt || 0));
+      // 6 小时：回答可能拖很久（实测一条重新判断过了 76 分钟才被回），窗口太窄会漏判。
+      const byWindow =
+        sentAt > 0 && Number(answer.at || 0) >= sentAt - 2000 && Number(answer.at || 0) <= sentAt + 6 * 60 * 60 * 1000;
+      if (answer.fromPlugin || (answer.unknown && byWindow)) {
+        seen[item.id] = { seq: answer.seq, at: answer.at, score: 0, hits: [], matched: false, why: '插件自己催出来的回答' };
+        rows.push({ itemId: item.id, seq: answer.seq, score: 0, matched: false, why: 'plugin' });
+        continue;
+      }
+      const scored = scoreAnswer(answer.text, tokensByItem.get(item.id), df, item.id);
+      const ok = scored.ok;
+      seen[item.id] = { seq: answer.seq, at: answer.at, score: scored.score, hits: scored.hits.slice(0, 6), matched: ok };
+      rows.push({ itemId: item.id, seq: answer.seq, score: scored.score, matched: ok, hits: scored.hits.slice(0, 4) });
+      if (ok) matched.push({ itemId: item.id, seq: answer.seq, at: answer.at, score: scored.score, hits: scored.hits.slice(0, 6) });
+    }
+  }
+  // 进度表别无限长：只保留还在清单里的条目 + 最近 7 天看过的。
+  const live = new Set(items.map((item) => item.id));
+  for (const [itemId, mark] of Object.entries(seen)) {
+    if (!live.has(itemId) && now - Number((mark && mark.at) || 0) > 7 * DAY_MS) delete seen[itemId];
+  }
+  const scan = { at: now, scanned: items.length, matched: matched.length, rows: rows.slice(-12) };
+  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), seen, scan };
+  return { matched, seen, scan, rows };
+}
+
+const PLUGIN_MARKS = [REJUDGE_PROMPT_MARK, AUTO_PROMPT_MARK];
+
+/**
+ * v0.61 起 generation 是「回答序号」（几千几万），v0.60 及以前是时间戳（1.7e12）。
+ * 两种单位混在一起，老条目的 lastGeneration 会永远大于新序号，新链路就再也排不出动作。
+ * 所以老值一律归零 —— 宁可多判一次，也不要机制静默失效。
+ */
+const LEGACY_GENERATION = 1e11;
+
+function normalizeRuns(raw) {
+  const runs = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const [itemId, run] of Object.entries(runs)) {
+    const gen = Number((run && run.lastGeneration) || 0);
+    out[itemId] = { ...run, lastGeneration: gen > LEGACY_GENERATION ? 0 : gen };
+  }
+  return out;
+}
+
+function rejudgeCfg(board) {
+  const raw = board && board.rejudge && typeof board.rejudge === 'object' ? board.rejudge : {};
+  // 默认开：有新的 AI 回答命中某条焦点，就自动重新判断一次；
+  // cascade = 判断完之后若这条又能推进，就顺手发出去（触一发而动全身）。
+  return { auto: raw.auto !== false, cascade: raw.cascade !== false };
+}
+
+async function rejudgeRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'POST') {
+    let body = {};
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+    }
+    const board = loadBoard();
+    const cfg = rejudgeCfg(board);
+    board.rejudge = {
+      auto: body && body.auto !== undefined ? Boolean(body.auto) : cfg.auto,
+      cascade: body && body.cascade !== undefined ? Boolean(body.cascade) : cfg.cascade,
+    };
+    saveBoard(board);
+    return sendJson(res, 200, { cfg: rejudgeCfg(board) });
+  }
+  return sendJson(res, 200, { cfg: rejudgeCfg(loadBoard()) });
+}
+
+/* ------------------------------------------------------------------ */
+/* 调度器：唯一的「什么时候该跑什么」的权威                              */
+/* 宿主决定该跑哪些动作（重新判断 / 发送），客户端只是执行器并回报结果；   */
+/* 每条都受「最小间隔 + 每小时上限 + 同一代去重」约束，从根上防自激循环。  */
+/* ------------------------------------------------------------------ */
+
+const SCHED_DEFAULT = {
+  enabled: true,
+  cascade: true,
+  tickSec: 60,
+  maxPerTick: 3,
+  minGapMin: 10,
+  maxPerHour: 2,
+  jobs: [],
+  runs: {},
+  lastTick: 0,
+  seq: 0,
+};
+
+function schedCfg(board) {
+  const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  // 只有望月显式设过的才写进 overrides；节奏本身由当期模式推导，别把推出来的数当配置存回去。
+  const ov = raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {};
+  const activity = activityState(board);
+  const eff =
+    activity.mode === 'collab'
+      ? { tickSec: 300, minGapMin: 15, maxPerHour: 1, maxPerTick: 2 }
+      : { tickSec: 3600, minGapMin: 60, maxPerHour: 3, maxPerTick: 2 };
+  return {
+    enabled: raw.enabled !== false,
+    cascade: raw.cascade !== false,
+    tickSec: Math.max(60, Math.min(7200, Number(ov.tickSec) || eff.tickSec)),
+    maxPerTick: Math.max(1, Math.min(20, Number(ov.maxPerTick) || eff.maxPerTick)),
+    minGapMin: Math.max(1, Math.min(240, Number(ov.minGapMin) || eff.minGapMin)),
+    maxPerHour: Math.max(1, Math.min(50, Number(ov.maxPerHour) || eff.maxPerHour)),
+    overrides: ov,
+    jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
+    runs: normalizeRuns(raw.runs),
+    lastTick: Number(raw.lastTick || 0),
+    seq: Number(raw.seq || 0),
+    // 新增回答检测的进度（每条焦点看到第几条回答）与上一轮扫描结果。
+    seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
+    scan: raw.scan && typeof raw.scan === 'object' ? raw.scan : null,
+    mode: activity.mode,
+    modeLabel: activity.mode === 'collab' ? '人机协同' : '人类休息（自主推进）',
+    lastSessionAt: activity.lastSessionAt,
+    lastPluginSendAt: activity.lastPluginSendAt,
+  };
+}
+
+/** 一条 item 这一小时跑了几次（用 runs[itemId].at 数组算）。 */
+function runsWithinHour(run, now) {
+  const at = Array.isArray(run && run.at) ? run.at : [];
+  return at.filter((stamp) => now - Number(stamp) < 60 * 60 * 1000);
+}
+
+/** 调度一轮：只产出 jobs，不直接发任何东西。 */
+function schedTick(now = Date.now()) {
+  const board = loadBoard();
+  const cfg = schedCfg(board);
+  if (!cfg.enabled) {
+    board.sched = { ...cfg, lastTick: now };
+    saveBoard(board);
+    return { enqueued: 0, jobs: [], mode: cfg.mode, skipped: '调度已暂停' };
+  }
+  // 不着急：没到下一次盘点就什么都不做（白天 5 分钟一次、夜里 1 小时一次）
+  if (now - cfg.lastTick < cfg.tickSec * 1000) {
+    // 模式切换与「长时间空转」仍要留痕，但别每 60 秒刷屏
+    const lastMode = textOf((board.sched && board.sched.lastMode) || '');
+    if (lastMode && lastMode !== cfg.mode) {
+      logAction(board, 'scheduler', 'mode-change', { from: lastMode, to: cfg.mode });
+      board.sched = { ...cfg, lastMode: cfg.mode };
+      saveBoard(board);
+    } else if (!lastMode) {
+      board.sched = { ...cfg, lastMode: cfg.mode };
+      saveBoard(board);
+    }
+    return { enqueued: 0, jobs: [], mode: cfg.mode, skipped: `未到盘点时间（每 ${cfg.tickSec}s）` };
+  }
+  const open = board.items.filter((item) => isOpen(item));
+  const scan = scanAnswers(board, open, now);
+  const seen = scan.seen;
+  const pending = new Set(cfg.jobs.map((job) => `${job.itemId}:${job.kind}`));
+  const runs = { ...cfg.runs };
+  const enqueued = [];
+  const dormantDays = 14;
+  for (const item of open) {
+    if (cfg.jobs.length + enqueued.length >= cfg.maxPerTick) break;
+    // 隔离太久没动静的：不参与自动调度（人仍能在面板上手动点）
+    if (now - Number(item.updatedAt || item.createdAt || 0) > dormantDays * 24 * 60 * 60 * 1000) continue;
+    const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
+    // 冷静期：这段时间里不花 token 去重新判断 / 发送
+    if (Number(run.nextAt || 0) > now) continue;
+    const recent = runsWithinHour(run, now);
+    if (recent.length >= cfg.maxPerHour) continue;
+    const judgedAt = Number(item.lastJudgeAt || 0);
+    const coolUntil = now + cfg.minGapMin * 60 * 1000;
+    // 1) 只认「新增的 AI 回答」：这条回答命中了本条目（关键词够分），才排「重新判断」。
+    //    v0.60 及以前是「对话文件一动就整条对话的焦点全排」，太轻易（2026-11-04 改）。
+    //    去重靠「回答序号」：同一条回答只排一次；插件自己催出来的回答在扫描阶段就被排除。
+    const mark = seen[item.id];
+    const generation = Number(mark && mark.seq ? mark.seq : 0);
+    if (
+      mark &&
+      mark.matched &&
+      generation > Number(run.lastGeneration || 0) &&
+      Number(mark.at || 0) > judgedAt
+    ) {
+      if (pending.has(`${item.id}:rejudge`)) continue;
+      cfg.seq += 1;
+      enqueued.push({
+        id: `j-${cfg.seq}`,
+        itemId: item.id,
+        kind: 'rejudge',
+        at: now,
+        generation,
+        title: item.title,
+        hits: Array.isArray(mark.hits) ? mark.hits.slice(0, 6) : [],
+        score: Number(mark.score || 0),
+      });
+      runs[item.id] = { ...run, nextAt: coolUntil };
+      continue;
+    }
+    // 2) 重新判断过、账本说这条能推进 → 该发送（同一条回答只一次）
+    if (cfg.cascade && judgedAt && run.lastKind === 'rejudge' && run.lastGeneration === generation) {
+      const loop = item.loop && item.loop.ok;
+      if (!loop) continue;
+      if (pending.has(`${item.id}:send`)) continue;
+      cfg.seq += 1;
+      enqueued.push({ id: `j-${cfg.seq}`, itemId: item.id, kind: 'send', at: now, generation, title: item.title });
+      runs[item.id] = { ...run, nextAt: coolUntil };
+    }
+  }
+  logAction(board, 'scheduler', 'tick', {
+    mode: cfg.mode,
+    enqueued: enqueued.length,
+    matched: scan.matched.map((hit) => `${hit.itemId}#${hit.seq}(${hit.score})`),
+    jobs: enqueued.map((job) => `${job.id}:${job.kind}:${job.itemId}`),
+  });
+  board.sched = { ...cfg, seen, scan: scan.scan, runs, jobs: [...cfg.jobs, ...enqueued], lastTick: now };
+  saveBoard(board);
+  return { enqueued: enqueued.length, jobs: enqueued, mode: cfg.mode, scan: scan.scan };
+}
+
+/** 客户端执行完回报：清掉 job，记一次 run（含代次，供去重）。 */
+function schedReport(jobId, result, note) {
+  const board = loadBoard();
+  const cfg = schedCfg(board);
+  const job = cfg.jobs.find((entry) => entry.id === jobId);
+  if (!job) return { ok: false, reason: 'job 已不在队列' };
+  const now = Date.now();
+  const runs = { ...cfg.runs };
+  const run = runs[job.itemId] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '' };
+  runs[job.itemId] = {
+    at: [...run.at, now].slice(-20),
+    lastKind: job.kind,
+    lastGeneration: Number(job.generation || 0),
+    lastResult: textOf(result) + (textOf(note) ? `:${textOf(note).slice(0, 80)}` : ''),
+    nextAt: Number(run.nextAt || 0),
+  };
+  logAction(board, 'scheduler', job.kind, { itemId: job.itemId, result: textOf(result), note: textOf(note).slice(0, 120) });
+  board.sched = { ...cfg, runs, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+  saveBoard(board);
+  return { ok: true, runs: runs[job.itemId], mode: cfg.mode };
+}
+
+/** 日志接口：?limit=50&item=f-21&actor=human */
+async function actionsRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const limit = Math.max(1, Math.min(500, Number(url.searchParams.get('limit')) || 80));
+  const itemId = textOf(url.searchParams.get('item'));
+  const actor = textOf(url.searchParams.get('actor'));
+  const board = loadBoard();
+  let rows = Array.isArray(board.actions) ? board.actions : [];
+  if (itemId) rows = rows.filter((row) => row.itemId === itemId);
+  if (actor) rows = rows.filter((row) => row.actor === actor);
+  return sendJson(res, 200, { total: rows.length, rows: rows.slice(-limit).reverse() });
+}
+
+async function schedRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') {
+    const board = loadBoard();
+    return sendJson(res, 200, { cfg: schedCfg(board) });
+  }
+  let body = {};
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  if (body && body.report) {
+    const result = textOf(body.result) || 'done';
+    return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
+  }
+  if (body && body.tick === true) return sendJson(res, 200, { tick: schedTick(), cfg: schedCfg(loadBoard()) });
+  // 手动扫一次「新增回答 → 命中焦点」（只读探测，不看节奏限制，不产出 job）。
+  if (body && body.scan === true) {
+    const fresh = loadBoard();
+    const live = fresh.items.filter((item) => isOpen(item));
+    const result = scanAnswers(fresh, live, Date.now());
+    saveBoard(fresh);
+    return sendJson(res, 200, { scan: result.scan, matched: result.matched, seen: result.seen });
+  }
+  const board = loadBoard();
+  const cfg = schedCfg(board);
+  const overrides = { ...(cfg.overrides || {}) };
+  for (const key of ['tickSec', 'minGapMin', 'maxPerHour', 'maxPerTick']) {
+    if (body[key] !== undefined) overrides[key] = Number(body[key]);
+  }
+  board.sched = {
+    ...cfg,
+    overrides,
+    enabled: body.enabled !== undefined ? Boolean(body.enabled) : cfg.enabled,
+    cascade: body.cascade !== undefined ? Boolean(body.cascade) : cfg.cascade,
+  };
+  logAction(board, 'human', 'sched-config', { enabled: board.sched.enabled, overrides: Object.keys(overrides) });
+  saveBoard(board);
+  return sendJson(res, 200, { cfg: schedCfg(board) });
+}
+
+/* ------------------------------------------------------------------ */
+/* 动作日志：焦点台里发生的一切都留痕（对话之外的动态也在内）             */
+/* ------------------------------------------------------------------ */
+
+const ACTION_LOG_MAX = 1200;
+
+/** 记一条动作。actor: human | machine | scheduler。 */
+function logAction(board, actor, type, detail = {}) {
+  const log = Array.isArray(board.actions) ? board.actions : [];
+  log.push({ at: Date.now(), actor: textOf(actor) || 'machine', type: textOf(type), ...detail });
+  board.actions = log.slice(-ACTION_LOG_MAX);
+  return board;
+}
+
+/** 人类活动识别：最近 20 分钟内有会话文件变动，且不是我们自己发的 → 人机协同期。 */
+function activityState(board) {
+  const now = Date.now();
+  const windowMs = 20 * 60 * 1000;
+  let lastSession = 0;
+  for (const mtime of sessionIndex().values()) {
+    if (mtime > lastSession) lastSession = mtime;
+  }
+  const actions = Array.isArray(board.actions) ? board.actions : [];
+  let lastPluginSend = 0;
+  for (const entry of actions) {
+    if (entry && (entry.type === 'rejudge' || entry.type === 'send') && Number(entry.at || 0) > lastPluginSend) {
+      lastPluginSend = Number(entry.at);
+    }
+  }
+  // 会话在我们最后一次发送之后又动过 60 秒以上 → 判为人在输入
+  const humanRecent = lastSession > lastPluginSend + 60 * 1000 && now - lastSession < windowMs;
+  return {
+    mode: humanRecent ? 'collab' : 'night',
+    lastSessionAt: lastSession,
+    lastPluginSendAt: lastPluginSend,
+  };
+}
+
+export const name = NS;
+export const inject = ['tools', 'systemPrompt', 'webServer'];
+
+export function apply(ctx) {
+  ctx.effect(() => ctx.tools.register(TOOL));
+  ctx.effect(() => ctx.tools.register(GRANT_TOOL));
+
+  ctx.effect(() =>
+    ctx.systemPrompt.section({
+      name: `${NS}:rules`,
+      order: 1500,
+      text: RULES.split('望月').join(OWNER),
+    }),
+  );
+
+  ctx.effect(() =>
+    ctx.systemPrompt.context({
+      name: `${NS}:open-items`,
+      order: 120,
+      text: () => digest(loadBoard()),
+    }),
+  );
+
+  // 项目大纲：比条目更稳的决策依据。缺失时这一段为空，规则第 13 条要求主动引导补建。
+  ctx.effect(() =>
+    ctx.systemPrompt.context({
+      name: `${NS}:outline`,
+      order: 110,
+      text: () => outlineDigest(loadOutline()),
+    }),
+  );
+
+  // 授权台账：底层权限问题先查表，查得到就按望月定的机制直接办。
+  ctx.effect(() =>
+    ctx.systemPrompt.context({
+      name: `${NS}:grants`,
+      order: 105,
+      text: () => grantsDigest(),
+    }),
+  );
+
+  // Two aliases per endpoint. `/api/...` is the family the browser page already
+  // reaches with its own credentials (same one dsh-switchman uses); the bare path
+  // is reachable from a plain local probe, which is what verifies the handler.
+  for (const prefix of ['/api/focus-board', '/focus-board']) {
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/item`, handler: itemRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/loop`, handler: loopRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grants`, handler: grantRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grant`, handler: grantRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/habit`, handler: habitRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/outline`, handler: outlineRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee`, handler: giteeRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/secrets`, handler: secretsRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/rejudge`, handler: rejudgeRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/actions`, handler: actionsRoute }));
+    // 调度器：只产出「该跑什么」的队列，由客户端执行；节流全在这里管。
+    // 调度器：每 60s 醒一次，但是否真的盘点由 schedTick 按当期节奏（白天 5 分钟 / 夜里 1 小时）决定。
+    ctx.effect(() => {
+      const timer = setInterval(() => {
+        try {
+          schedTick();
+        } catch {
+          /* 单轮失败不影响下一轮 */
+        }
+      }, 60 * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+      return () => clearInterval(timer);
+    });
+    // 每 N 分钟盘查一次 Gitee 分支：无冲突直接合并到 main，有冲突建「整合」焦点。
+    ctx.effect(() => {
+      const tick = () => {
+        try {
+          giteeAutoTick('timer').catch(() => {});
+        } catch {
+          /* 单轮失败不拖垮插件 */
+        }
+      };
+      const timer = setInterval(tick, Math.max(1, giteeCfg(loadBoard()).intervalMin) * 60 * 1000);
+      if (typeof timer.unref === 'function') timer.unref();
+      return () => clearInterval(timer);
+    });
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/diag`, handler: diagRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/status`, handler: statusRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/deploy`, handler: deployRoute }));
+  }
+}
