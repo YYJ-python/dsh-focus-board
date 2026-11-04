@@ -2991,6 +2991,10 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState('');
       const [busy, setBusy] = React.useState('');
       const [armed, setArmed] = React.useState('');
+      // 自定义变量（常用环境变量）：与内置凭据同一份文件，默认可见，勾「当秘密」后不回显。
+      const [customKey, setCustomKey] = React.useState('');
+      const [customValue, setCustomValue] = React.useState('');
+      const [customSecret, setCustomSecret] = React.useState(true);
       const timerRef = React.useRef(null);
       const say = (text) => {
         setNotice(text);
@@ -3037,6 +3041,46 @@ window.__ModuleLoader__.load({
         setBusy('');
         if (next) { setData(next); say(`${row.label} 已清除`); }
         else say('清除失败');
+      };
+
+      const saveCustom = async () => {
+        const key = customKey.trim().toUpperCase();
+        if (!/^[A-Z][A-Z0-9_]{1,60}$/.test(key)) {
+          say('变量名要大写字母开头，只含 A-Z 0-9 _');
+          return;
+        }
+        const value = customValue.trim();
+        if (!value) {
+          say('值不能为空');
+          return;
+        }
+        setBusy('custom-new');
+        const next = await postSecrets({ key, value, secret: customSecret });
+        setBusy('');
+        if (next) {
+          setData(next);
+          setCustomKey('');
+          setCustomValue('');
+          say(`${key} 已保存${customSecret ? '（按秘密处理，不回显）' : ''}`);
+        } else {
+          say(`${key} 保存失败`);
+        }
+      };
+
+      const clearCustom = async (row) => {
+        if (armed !== row.key) {
+          setArmed(row.key);
+          say('再点一次确认删除这个变量');
+          return;
+        }
+        setArmed('');
+        const next = await postSecrets({ key: row.key, clear: true });
+        if (next) {
+          setData(next);
+          say(`${row.key} 已删除`);
+        } else {
+          say('删除失败');
+        }
       };
 
       if (!data) return h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '读取凭据状态…');
@@ -3117,6 +3161,109 @@ window.__ModuleLoader__.load({
                   )
                 : null,
             ),
+          ),
+        ),
+        h(
+          'div',
+          { style: { fontWeight: 600, marginTop: 4 } },
+          `自定义变量 · ${(data.custom || []).length} 条`,
+        ),
+        h(
+          'div',
+          { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, lineHeight: '18px' } },
+          '常用环境变量放这儿（和上面同一份文件，但它属于配置而不是秘密）：默认看得见、能复制，勾了「当秘密」就只显示是否就位。名字形如 PROD_HOST、DEFAULT_PROJECT，引用时用 env:NAME。',
+        ),
+        ...(data.custom || []).map((row) =>
+          h(
+            'div',
+            {
+              key: `custom-${row.key}`,
+              style: {
+                display: 'flex',
+                gap: 8,
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                padding: '6px 10px',
+                border: '1px solid var(--dsw-alias-border-l1)',
+                borderRadius: 8,
+                fontSize: 12,
+              },
+            },
+            h('span', { style: { fontWeight: 600, minWidth: 140 } }, row.key),
+            h(
+              'span',
+              { style: { flex: '1 1 220px', color: 'var(--dsw-alias-label-primary)', wordBreak: 'break-all' } },
+              row.secret ? '••••••（按秘密处理，不回显）' : row.value || '（空）',
+            ),
+            h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, row.updatedAt ? agoText(row.updatedAt) : ''),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: () => clearCustom(row),
+                style: {
+                  ...BUTTON_STYLE,
+                  border: `1px solid ${armed === row.key ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-border-l1)'}`,
+                  color: armed === row.key ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              armed === row.key ? '确认删除？' : '删除',
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+          h('input', {
+            type: 'text',
+            value: customKey,
+            placeholder: '变量名，如 PROD_HOST',
+            onChange: (event) => setCustomKey(event.target.value.toUpperCase()),
+            style: {
+              width: 180,
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-base)',
+              color: 'var(--dsw-alias-label-primary)',
+              fontFamily: 'inherit',
+              fontSize: 12,
+            },
+          }),
+          h('input', {
+            type: customSecret ? 'password' : 'text',
+            value: customValue,
+            placeholder: '值',
+            onChange: (event) => setCustomValue(event.target.value),
+            style: {
+              flex: '1 1 240px',
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-base)',
+              color: 'var(--dsw-alias-label-primary)',
+              fontFamily: 'inherit',
+              fontSize: 12,
+            },
+          }),
+          h(
+            'label',
+            { style: { display: 'flex', gap: 4, alignItems: 'center', color: 'var(--dsw-alias-label-secondary)' } },
+            h('input', {
+              type: 'checkbox',
+              checked: customSecret,
+              onChange: (event) => setCustomSecret(event.target.checked),
+            }),
+            '当秘密处理',
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: saveCustom,
+              style: { ...BUTTON_STYLE, border: '1px solid var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)', fontWeight: 600 },
+            },
+            busy === 'custom-new' ? '保存中…' : '新增 / 覆盖',
           ),
         ),
       );

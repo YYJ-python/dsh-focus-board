@@ -3481,6 +3481,35 @@ function clearSecret(key) {
   writeMeta(meta);
 }
 
+/**
+ * 自定义变量：与内置凭据同一份文件（~/.dsh/secrets/focus-board.env），
+ * 但语义分开：内置那几条是「秘密，永不回显」；自定义这组默认是「配置，可看可改」，
+ * 逐条勾「当秘密处理」后就跟内置一样只显示是否就位。
+ * 来源：望月问「常用环境变量要不要单开一页」—— 不单开，以免两套页面各记一半。
+ */
+const CUSTOM_KEY_RE = /^[A-Z][A-Z0-9_]{1,60}$/;
+
+function customVars() {
+  const { map } = parseSecretFile();
+  const meta = readMeta();
+  const preset = new Set(SECRET_KEYS.map((entry) => entry.key));
+  const rows = [];
+  for (const [key, rawValue] of map) {
+    if (preset.has(key) || !CUSTOM_KEY_RE.test(key)) continue;
+    const secret = Boolean((meta[key] && meta[key].secret) === true);
+    rows.push({
+      key,
+      secret,
+      set: String(rawValue).trim() !== '',
+      // 只有明确标成「非秘密」的才回显值：点一下就能复制去用。
+      value: secret ? '' : String(rawValue),
+      updatedAt: (meta[key] && meta[key].at) || 0,
+    });
+  }
+  rows.sort((a, b) => a.key.localeCompare(b.key));
+  return rows;
+}
+
 function secretsPayload() {
   const { map } = parseSecretFile();
   const meta = readMeta();
@@ -3494,6 +3523,7 @@ function secretsPayload() {
       set: map.has(entry.key) && String(map.get(entry.key)).trim() !== '',
       updatedAt: (meta[entry.key] && meta[entry.key].at) || 0,
     })),
+    custom: customVars(),
   };
 }
 
@@ -3509,15 +3539,18 @@ async function secretsRoute(req, res) {
   }
   const key = textOf(body && body.key).toUpperCase();
   const allowed = SECRET_KEYS.map((entry) => entry.key);
-  if (!allowed.includes(key)) return sendJson(res, 400, { error: `不认识的凭据 ${key || '（空）'}` });
+  const isPreset = allowed.includes(key);
+  // 自定义变量：名字像环境变量就收，值走同一套「写文件 + 不回显秘密」的逻辑。
+  if (!isPreset && !CUSTOM_KEY_RE.test(key)) {
+    return sendJson(res, 400, { error: `不认识的凭据 ${key || '（空）'}（自定义变量名要大写字母开头，只含 A-Z 0-9 _）` });
+  }
 
   if (body && body.test === true) {
     if (key === 'SSH_PASSWORD' || key === 'SSH_KEY_PATH') {
       const probe = await sshRun('echo SSH_OK; uname -sr; systemctl --version 2>/dev/null | head -1', 30000);
       return sendJson(res, 200, { ok: probe.ok, detail: probe.ok ? probe.out || '连接成功' : probe.err });
     }
-    if (key !== 'GITEE_TOKEN') return sendJson(res, 400, { error: '这条凭据没有连通性测试' });
-    cachedGitToken = null; // 测之前用最新的值
+    if (key !== 'GITEE_TOKEN') return sendJson(res, 400, { error: '这条凭据没有连通性测试' });    cachedGitToken = null; // 测之前用最新的值
     const dir = repoDirOf('superportal');
     if (!dir) return sendJson(res, 200, { ok: false, detail: '本机找不到 superportal 仓库' });
     const ls = gitIn(dir, ['ls-remote', '--heads', 'origin'], 60000);
@@ -3533,11 +3566,17 @@ async function secretsRoute(req, res) {
 
   const value = textOf(body && body.value);
   if (!value) return sendJson(res, 400, { error: '值是空的' });
-  const meta = SECRET_KEYS.find((entry) => entry.key === key) || {};
-  const minLen = Number(meta.minLen) || 8;
+  const preset = SECRET_KEYS.find((entry) => entry.key === key) || null;
+  const minLen = preset ? Number(preset.minLen) || 8 : 1;
   if (value.length < minLen) return sendJson(res, 400, { error: `太短了（${key} 至少要 ${minLen} 个字符）` });
   writeSecret(key, value);
-  // 响应里只回元信息，绝不回显值
+  if (!preset) {
+    // 自定义变量：记一笔「是不是当秘密处理」，决定面板要不要回显值。
+    const meta = readMeta();
+    meta[key] = { at: Date.now(), custom: true, secret: Boolean(body && body.secret === true) };
+    writeMeta(meta);
+  }
+  // 响应里只回元信息；秘密的值绝不回显
   return sendJson(res, 200, secretsPayload());
 }
 
