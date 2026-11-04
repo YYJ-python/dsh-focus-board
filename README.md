@@ -64,8 +64,12 @@ global sidebar as **焦点台 / Focus Board**.
   title, what happens / how to tell / the right move / why, and mandatory evidence. Only titles are
   injected each step (details come from `lesson list`), so the board stays cheap. `lesson promote`
   writes a real `~/.dsh/skills/<name>/SKILL.md`, which later sessions can select as a skill.
-- **Sub-boards:** items / machine / directions / lessons / pending ideas / deploy / human-only work /
-  Gitee / scheduler / grants / credentials / habits / outline.
+- **Tool registry (工具).** CLI commands, MCP servers, executable scripts and the board's own tools live
+  in one tab: name, purpose, the full command, the directory it runs in, a copy-paste example, and a
+  "is it on PATH?" probe. A starter set ships with the plugin. It records *how to use* a tool — it
+  never executes anything for you.
+- **Sub-boards:** items / machine / directions / lessons / tools / pending ideas / deploy / human-only
+  work / Gitee / scheduler / grants / credentials / habits / outline.
 
 ## Tools
 

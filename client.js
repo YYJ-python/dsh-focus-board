@@ -4349,6 +4349,362 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 工具：CLI / MCP / 脚本 / 插件自带能力的留档。
+     * 只登记「怎么用」，不负责执行 —— 真跑还是走 shell 与授权。
+     */
+    function ToolboxPanel(props) {
+      const board = props.board;
+      const rows = board && Array.isArray(board.tools) ? board.tools : [];
+      const say = props.say || (() => {});
+      const refresh = props.refresh || (() => {});
+      const [mode, setMode] = React.useState('');
+      const [name, setName] = React.useState('');
+      const [kind, setKind] = React.useState('cli');
+      const [command, setCommand] = React.useState('');
+      const [cwd, setCwd] = React.useState('');
+      const [purpose, setPurpose] = React.useState('');
+      const [example, setExample] = React.useState('');
+      const [tags, setTags] = React.useState('');
+      const [query, setQuery] = React.useState('');
+      const [kindFilter, setKindFilter] = React.useState('');
+      const [busy, setBusy] = React.useState('');
+      const [showRetired, setShowRetired] = React.useState(false);
+
+      const startNew = () => {
+        setMode('new');
+        setName('');
+        setKind('cli');
+        setCommand('');
+        setCwd('');
+        setPurpose('');
+        setExample('');
+        setTags('');
+      };
+      const startEdit = (entry) => {
+        setMode(entry.id);
+        setName(entry.name || '');
+        setKind(entry.kind || 'cli');
+        setCommand(entry.command || '');
+        setCwd(entry.cwd || '');
+        setPurpose(entry.purpose || '');
+        setExample(entry.example || '');
+        setTags((entry.tags || []).join(' '));
+      };
+      const send = async (payload, note) => {
+        setBusy('all');
+        let data = null;
+        try {
+          const response = await fetch(`${API}toolbox`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (response.ok) data = await response.json();
+        } catch {
+          data = null;
+        }
+        setBusy('');
+        if (!data || data.ok === false) {
+          say((data && data.text) || '没成功（Host 没重载？）');
+          return null;
+        }
+        say(note || data.text || '已更新');
+        refresh();
+        return data;
+      };
+      const save = async () => {
+        if (!name.trim()) return say('先给这个工具一个名字');
+        const payload = {
+          action: mode === 'new' ? 'add' : 'update',
+          id: mode === 'new' ? undefined : mode,
+          name: name.trim(),
+          kind,
+          command: command.trim(),
+          cwd: cwd.trim(),
+          purpose: purpose.trim(),
+          example: example.trim(),
+          tags: tags.split(/[\s,，]+/).map((tag) => tag.trim()).filter(Boolean),
+        };
+        const data = await send(payload, '工具已留档');
+        if (data) setMode('');
+      };
+
+      const keyword = query.trim().toLowerCase();
+      const visible = rows
+        .filter((entry) => showRetired || entry.status === 'active')
+        .filter((entry) => !kindFilter || entry.kind === kindFilter)
+        .filter(
+          (entry) =>
+            !keyword ||
+            `${entry.name}\n${entry.purpose}\n${entry.command}\n${entry.example}\n${(entry.tags || []).join(' ')}`
+              .toLowerCase()
+              .includes(keyword),
+        );
+
+      const form = h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 12,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            borderRadius: 10,
+            background: 'var(--dsw-alias-bg-layer-2)',
+          },
+        },
+        h('div', { style: { fontSize: 13, fontWeight: 600 } }, mode === 'new' ? '留档一个工具' : `改工具 ${mode}`),
+        h('input', {
+          value: name,
+          onChange: (event) => setName(event.target.value),
+          placeholder: '名字：psql / mcp:github / deploy.sh',
+          style: INPUT_STYLE,
+        }),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 12 } },
+          ...['cli', 'mcp', 'script', 'internal', 'http'].map((key) =>
+            h(
+              'button',
+              {
+                key,
+                type: 'button',
+                onClick: () => setKind(key),
+                style: {
+                  ...BUTTON_STYLE,
+                  border: `1px solid ${kind === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                  color: kind === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              key,
+            ),
+          ),
+        ),
+        h('input', {
+          value: purpose,
+          onChange: (event) => setPurpose(event.target.value),
+          placeholder: '它能干什么、什么时候该用它（一句话）',
+          style: INPUT_STYLE,
+        }),
+        h('input', {
+          value: command,
+          onChange: (event) => setCommand(event.target.value),
+          placeholder: '完整命令 / 调用方式（含常用参数）',
+          style: { ...INPUT_STYLE, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
+        }),
+        h('input', {
+          value: cwd,
+          onChange: (event) => setCwd(event.target.value),
+          placeholder: '在哪个目录下用（可空）',
+          style: INPUT_STYLE,
+        }),
+        h('input', {
+          value: example,
+          onChange: (event) => setExample(event.target.value),
+          placeholder: '一条能直接照着跑的例子',
+          style: { ...INPUT_STYLE, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
+        }),
+        h('input', {
+          value: tags,
+          onChange: (event) => setTags(event.target.value),
+          placeholder: '标签（空格分隔）',
+          style: INPUT_STYLE,
+        }),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8 } },
+          h('button', { type: 'button', onClick: save, disabled: busy !== '', style: { ...BUTTON_STYLE, fontWeight: 600 } }, busy ? '保存中…' : '保存'),
+          h('button', { type: 'button', onClick: () => setMode(''), style: BUTTON_STYLE }, '取消'),
+        ),
+      );
+
+      const cards = visible.map((entry) =>
+        h(
+          'div',
+          {
+            key: entry.id,
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+              padding: 12,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              borderRadius: 10,
+              background: 'var(--dsw-alias-bg-layer-1)',
+              opacity: entry.status === 'active' ? 1 : 0.6,
+            },
+          },
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, entry.id),
+            h('span', { style: { fontSize: 13, fontWeight: 600 } }, entry.name),
+            h(
+              'span',
+              {
+                style: {
+                  fontSize: 11,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              entry.kind,
+            ),
+            entry.status !== 'active'
+              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, '已退役')
+              : null,
+            entry.verifiedAt
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' }, title: entry.lastResult || '' },
+                  `查过：${entry.lastResult || '—'}`,
+                )
+              : null,
+          ),
+          entry.purpose
+            ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', lineHeight: 1.5 } }, entry.purpose)
+            : null,
+          entry.command
+            ? h(
+                'div',
+                {
+                  style: {
+                    fontSize: 12,
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: 'var(--dsw-alias-bg-base)',
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-all',
+                  },
+                },
+                entry.command,
+              )
+            : null,
+          entry.example
+            ? h(
+                'div',
+                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                `例：${entry.example}`,
+              )
+            : null,
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+            entry.command || entry.example
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      if (navigator.clipboard) navigator.clipboard.writeText(entry.command || entry.example);
+                      say('命令已复制');
+                    },
+                    style: BUTTON_STYLE,
+                  },
+                  '复制命令',
+                )
+              : null,
+            h('button', { type: 'button', onClick: () => startEdit(entry), style: BUTTON_STYLE }, '编辑'),
+            entry.kind === 'cli'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy !== '',
+                    onClick: () => send({ action: 'check', id: entry.id }, `${entry.name} 查过了`),
+                    style: BUTTON_STYLE,
+                  },
+                  '查在不在 PATH',
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy !== '',
+                onClick: () => send({ action: 'retire', id: entry.id }, `已退役 ${entry.name}`),
+                style: BUTTON_STYLE,
+              },
+              '退役',
+            ),
+          ),
+        ),
+      );
+
+      return h(
+        'div',
+        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
+        h(
+          'div',
+          {
+            style: {
+              padding: '10px 12px',
+              borderRadius: 10,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              fontSize: 12,
+              lineHeight: 1.6,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          h(
+            'div',
+            { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
+            `工具台账 · ${rows.filter((entry) => entry.status === 'active').length} 个在用`,
+          ),
+          'CLI / MCP / 可执行脚本 / 焦点台自带的工具都登记在这：名字、用途、完整命令、在哪个目录、能直接跑的例子。它不替你执行，只是让下一个会话（或明天的你）不用再猜参数。',
+        ),
+        h(
+          'div',
+          { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          mode === ''
+            ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, fontWeight: 600 } }, '＋ 留档一个工具')
+            : null,
+          h('input', {
+            value: query,
+            onChange: (event) => setQuery(event.target.value),
+            placeholder: '搜名字 / 用途 / 命令',
+            style: { ...INPUT_STYLE, flex: '1 1 200px' },
+          }),
+          ...['', 'cli', 'mcp', 'script', 'internal', 'http'].map((key) =>
+            h(
+              'button',
+              {
+                key: key || 'all',
+                type: 'button',
+                onClick: () => setKindFilter(key),
+                style: {
+                  ...BUTTON_STYLE,
+                  border: `1px solid ${kindFilter === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                  color: kindFilter === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              key || '全部',
+            ),
+          ),
+          h(
+            'button',
+            { type: 'button', onClick: () => setShowRetired((prev) => !prev), style: BUTTON_STYLE },
+            showRetired ? '只看在用' : '连退役一起看',
+          ),
+        ),
+        mode !== '' ? form : null,
+        cards.length
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
+          : h(
+              'div',
+              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+              query || kindFilter ? '没有匹配的工具。' : '台账是空的（正常安装会自动带一份底稿）。点上面那个按钮补一个。',
+            ),
+      );
+    }
+
+    /**
      * 经验：踩过的坑 / 定下来的做法。攒够了可以升级成真正的 skill
      * （Host 写 ~/.dsh/skills/<name>/SKILL.md，下个会话的技能目录里就出现）。
      */
@@ -6311,13 +6667,15 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'machine', 'directions', 'lessons', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...['items', 'machine', 'directions', 'lessons', 'tools', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
             const active = view === key;
             const label =
               key === 'items'
                 ? `焦点 ${latest.length}`
                 : key === 'machine'
                   ? `机机 ${(board && Array.isArray(board.machine) ? board.machine.length : 0)}`
+                : key === 'tools'
+                  ? `工具 ${(board && Array.isArray(board.tools) ? board.tools.filter((entry) => entry.status === 'active').length : 0)}`
                 : key === 'lessons'
                   ? `经验 ${(board && Array.isArray(board.lessons) ? board.lessons.filter((lesson) => lesson.status === 'active').length : 0)}`
                 : key === 'directions'
@@ -6361,7 +6719,7 @@ window.__ModuleLoader__.load({
             );
           }),
         ),
-        view === 'grants' || view === 'machine' || view === 'lessons' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'machine' || view === 'lessons' || view === 'tools' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
           ? h(
               'div',
               {
@@ -6383,6 +6741,8 @@ window.__ModuleLoader__.load({
                   ? h(MachinePanel, { board: board, say: say, refresh: refresh })
                 : view === 'lessons'
                   ? h(LessonsPanel, { board: board, say: say, refresh: refresh })
+                : view === 'tools'
+                  ? h(ToolboxPanel, { board: board, say: say, refresh: refresh })
                 : view === 'directions'
                   ? h(DirectionsPanel, { board: board, say: say, refresh: refresh, sessionId: props.sessionId })
                 : view === 'pending'

@@ -84,7 +84,8 @@ const RULES = `## 焦点台（Focus Board）
 24. **授权判定必须同时按 category 与 scope**：只看 category 会把「全局那条」盖过「项目那条」；只看 scope 会让 g-1(git-push, scope 写死了几个项目) 把那些项目的部署查询判成 allow。正确做法：给了 category 就只比同 category 且（该条无 scope 或 scope 命中）的记录，scope 单独命中只在没给 category 时成立。2026-11-04 按项目授权时踩到，实测修好后 supercompute 部署 ASK、superportal 部署 ALLOW。
 25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
 26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
-27. **经验要沉淀，别靠记性**：踩过一次的坑、定下来的做法，用 lesson add 留一条 —— 标题一句话（会被注入到每一步，所以必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、必须带证据（文件:行 / commit / 命令输出），没证据的经验容易变成迷信。同一个坑第二次出现还没沉淀，就是失职。攒到三五条、确认可复用，用 lesson promote 升级成真正的 skill（写进 ~/.dsh/skills/），以后每个会话都能选中它。经验库在「经验」页。`;
+27. **经验要沉淀，别靠记性**：踩过一次的坑、定下来的做法，用 lesson add 留一条 —— 标题一句话（会被注入到每一步，所以必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、必须带证据（文件:行 / commit / 命令输出），没证据的经验容易变成迷信。同一个坑第二次出现还没沉淀，就是失职。攒到三五条、确认可复用，用 lesson promote 升级成真正的 skill（写进 ~/.dsh/skills/），以后每个会话都能选中它。经验库在「经验」页。
+28. **工具先查再拼**：外部 CLI / MCP / 脚本 / 不常用的入口，动手前先用 toolbox list 查台账（命令、目录、示例、坑），别凭记忆拼参数；新接上的东西用 toolbox add 留档，退役了 retire。台账只登记「怎么用」，不替你执行 —— 真跑还走 shell 与授权。工具库在「工具」页。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -142,7 +143,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'items']);
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'tools', 'toolSeq', 'items']);
     const extras = {};
     for (const [key, value] of Object.entries(data)) {
       if (!known.has(key)) extras[key] = value;
@@ -159,6 +160,9 @@ function loadBoard() {
       // 经验：踩过的坑 / 定下的做法；攒够了可以升级成真正的 skill。
       lessons: normalizeLessons(data.lessons),
       lessonSeq: Number.isFinite(Number(data.lessonSeq)) ? Number(data.lessonSeq) : 0,
+      // 工具：CLI / MCP / 脚本 / 插件自带能力的留档。
+      tools: normalizeTools(data.tools),
+      toolSeq: Number.isFinite(Number(data.toolSeq)) ? Number(data.toolSeq) : 0,
       ...extras,
     };
   } catch {
@@ -779,6 +783,211 @@ function lessonRoute(req, res) {
       saveBoard(board);
     }
     return sendJson(res, result.ok ? 200 : 400, { ...result, lessons: normalizeLessons(board.lessons) });
+  })();
+}
+
+/* ------------------------------------------------------------------ */
+/* 工具（v0.66）：CLI / MCP / 可执行代码 / 插件自带能力的留档。          */
+/* 只登记「怎么用」，不负责执行 —— 真正跑还是要走 ops shell 与授权。      */
+/* ------------------------------------------------------------------ */
+
+const TOOLBOX_MAX = 300;
+const TOOLBOX_DIGEST = 8;
+const TOOLBOX_KINDS = new Set(['cli', 'mcp', 'script', 'internal', 'http']);
+const TOOLBOX_STATUS = new Set(['active', 'retired']);
+
+function normalizeToolEntry(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  return {
+    id: textOf(src.id),
+    name: textOf(src.name).slice(0, 80),
+    kind: TOOLBOX_KINDS.has(textOf(src.kind)) ? textOf(src.kind) : 'cli',
+    command: textOf(src.command).slice(0, 2000),
+    cwd: textOf(src.cwd).slice(0, 300),
+    purpose: textOf(src.purpose).slice(0, 600),
+    example: textOf(src.example).slice(0, 1000),
+    tags: shortList(src.tags).slice(0, 8),
+    status: TOOLBOX_STATUS.has(textOf(src.status)) ? textOf(src.status) : 'active',
+    source: textOf(src.source).slice(0, 20) || 'human',
+    verifiedAt: Number(src.verifiedAt || 0),
+    lastResult: textOf(src.lastResult).slice(0, 200),
+    createdAt: Number(src.createdAt || 0),
+    updatedAt: Number(src.updatedAt || 0),
+  };
+}
+
+function normalizeTools(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((entry) => entry && typeof entry.id === 'string').slice(-TOOLBOX_MAX).map(normalizeToolEntry);
+}
+
+/** 插件自带的四个工具 + 本地命令，装好就有一份可用清单，不用人先手填。 */
+function seedTools(now) {
+  const builtin = [
+    ['focus', 'internal', '焦点账本：open / update / close / drop / list / review / decide / auto / brief', 'focus list', '所有跨会话待办与结论都记在这，不要在聊天里许愿。'],
+    ['grant', 'internal', '授权台账：list / check / upsert / remove，回答「这类操作是否已授权」', "grant check category='deploy'", '动手前先查，allow 直接做、ask 才问人。'],
+    ['lesson', 'internal', '经验库：add / list / update / retire / promote（可升级成真正的 skill）', 'lesson list', '同一个坑第二次出现就来这留一条，别靠记性。'],
+    ['toolbox', 'internal', '本页：CLI / MCP / 可执行代码的留档。add / list / update / retire / check', 'toolbox list', '要用外部命令前先查这里，别凭记忆拼参数。'],
+    ['git', 'cli', '版本控制：本阵列 8 个仓都在 C:\\Users\\tieshou\\supertrend_array\\array 下', 'git status --porcelain', '提交前先看 status；禁止 git add -A。'],
+    ['node', 'cli', "Node.js 运行时（本机 v24）；插件自检用 node --check <file>", 'node --check index.js', '改完 js 先跑一遍语法检查，再谈功能。'],
+    ['curl', 'cli', '探本机 HTTP 路由（焦点台路由前缀 /focus-board 或 /api/focus-board）', 'curl -s http://127.0.0.1:59492/focus-board/board', '宿主重载后用它确认新路由 200。'],
+    ['pwsh', 'cli', 'Windows PowerShell：注册表 / 服务 / 系统级操作（bash 工具优先，这里只放必要的）', 'pwsh -Command "Get-Service"', '能用 bash 就别切，两种语法混用是事故源。'],
+  ];
+  return builtin.map(([name, kind, purpose, example, note], index) => ({
+    id: `t-${index + 1}`,
+    name,
+    kind,
+    command: '',
+    cwd: '',
+    purpose: `${purpose}${note ? `　${note}` : ''}`,
+    example,
+    tags: kind === 'internal' ? ['focus-board'] : ['local'],
+    status: 'active',
+    source: 'builtin',
+    verifiedAt: 0,
+    lastResult: '',
+    createdAt: now,
+    updatedAt: now,
+  }));
+}
+
+function toolDigest(board) {
+  const rows = normalizeTools(board && board.tools).filter((entry) => entry.status === 'active');
+  if (!rows.length) return '';
+  const shown = rows.slice(0, TOOLBOX_DIGEST);
+  const lines = shown.map((entry) => `- ${entry.id} ${entry.name}（${entry.kind}）${entry.purpose.slice(0, 60)}`);
+  const more = rows.length > shown.length ? `\n- …另有 ${rows.length - shown.length} 个，用 toolbox list 查` : '';
+  return `[工具] 留档 ${rows.length} 个（CLI / MCP / 脚本 / 插件自带）。要用前先查，别凭记忆拼参数；新工具用 toolbox add 留档。\n${lines.join('\n')}${more}`;
+}
+
+function toolLine(entry) {
+  return `${entry.id} [${entry.kind}/${entry.status}] ${entry.name}${entry.command ? ` — ${entry.command.slice(0, 60)}` : ''}`;
+}
+
+function toolboxListText(board, args) {
+  const query = textOf(args && args.query).toLowerCase();
+  const kind = textOf(args && args.kind);
+  const includeRetired = Boolean(args && args.all);
+  const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 12)));
+  let rows = normalizeTools(board.tools);
+  if (!includeRetired) rows = rows.filter((entry) => entry.status === 'active');
+  if (kind) rows = rows.filter((entry) => entry.kind === kind);
+  if (query) {
+    rows = rows.filter((entry) =>
+      `${entry.name}\n${entry.purpose}\n${entry.command}\n${entry.example}\n${entry.tags.join(' ')}`
+        .toLowerCase()
+        .includes(query),
+    );
+  }
+  const shown = rows.slice(0, limit);
+  if (!shown.length) return '工具台账里没有匹配的条目。';
+  const lines = shown.map((entry) =>
+    [
+      toolLine(entry),
+      entry.purpose ? `  用途：${entry.purpose}` : '',
+      entry.example ? `  例：${entry.example}` : '',
+      entry.cwd ? `  目录：${entry.cwd}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  );
+  return `工具 ${rows.length} 个（显示 ${shown.length}）：\n${lines.join('\n')}`;
+}
+
+/** 只做「这个命令在不在」的只读探测，不执行参数。 */
+function whichCommand(name) {
+  const cmd = textOf(name).split(/\s+/)[0];
+  if (!cmd) return { ok: false, text: '没有命令名可查' };
+  try {
+    const finder = process.platform === 'win32' ? 'where' : 'which';
+    const out = execFileSync(finder, [cmd], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+    return { ok: true, text: textOf(out.split(/\r?\n/)[0]).slice(0, 200) };
+  } catch {
+    return { ok: false, text: `没找到 ${cmd}` };
+  }
+}
+
+function toolboxAction(board, args, now) {
+  const action = textOf(args && args.action) || 'list';
+  const entries = normalizeTools(board.tools);
+  if (action === 'list') return { ok: true, text: toolboxListText(board, args) };
+  if (action === 'add') {
+    const name = textOf(args.name);
+    if (!name) return { ok: false, text: 'add 需要 name（工具名，比如 psql / mcp:github）。' };
+    if (entries.some((entry) => entry.status === 'active' && entry.name === name)) {
+      return { ok: false, text: `已有同名工具 ${name}，用 toolbox update 改它。` };
+    }
+    board.toolSeq = Number(board.toolSeq || 0) + 1;
+    const entry = normalizeToolEntry({
+      id: `t-${board.toolSeq}`,
+      name,
+      kind: textOf(args.kind) || 'cli',
+      command: textOf(args.command),
+      cwd: textOf(args.cwd),
+      purpose: textOf(args.purpose),
+      example: textOf(args.example),
+      tags: args.tags,
+      source: 'ai',
+      createdAt: now,
+      updatedAt: now,
+    });
+    entries.push(entry);
+    board.tools = entries;
+    return { ok: true, id: entry.id, text: `已留档工具 ${entry.id}：${entry.name}` };
+  }
+  const entry = entries.find((row) => row.id === textOf(args.id) || row.name === textOf(args.id));
+  if (!entry) return { ok: false, text: `找不到工具 ${textOf(args.id)}，先用 toolbox list 看现有 id。` };
+  if (action === 'update') {
+    if (args.name !== undefined) entry.name = textOf(args.name).slice(0, 80) || entry.name;
+    if (args.kind !== undefined && TOOLBOX_KINDS.has(textOf(args.kind))) entry.kind = textOf(args.kind);
+    if (args.command !== undefined) entry.command = textOf(args.command).slice(0, 2000);
+    if (args.cwd !== undefined) entry.cwd = textOf(args.cwd).slice(0, 300);
+    if (args.purpose !== undefined) entry.purpose = textOf(args.purpose).slice(0, 600);
+    if (args.example !== undefined) entry.example = textOf(args.example).slice(0, 1000);
+    if (args.tags !== undefined) entry.tags = shortList(args.tags).slice(0, 8);
+    if (args.status !== undefined && TOOLBOX_STATUS.has(textOf(args.status))) entry.status = textOf(args.status);
+    entry.updatedAt = now;
+    board.tools = entries;
+    return { ok: true, id: entry.id, text: `已更新 ${toolLine(entry)}` };
+  }
+  if (action === 'retire') {
+    entry.status = 'retired';
+    entry.updatedAt = now;
+    board.tools = entries;
+    return { ok: true, id: entry.id, text: `工具 ${entry.name} 已退役（还查得到，不再注入）。` };
+  }
+  if (action === 'check') {
+    const probe = whichCommand(entry.name);
+    entry.verifiedAt = now;
+    entry.lastResult = probe.text;
+    entry.updatedAt = now;
+    board.tools = entries;
+    return { ok: true, id: entry.id, text: probe.ok ? `${entry.name} 在：${probe.text}` : `${entry.name} 不在本机 PATH 上` };
+  }
+  return { ok: false, text: `未知动作 ${action}：add / list / update / retire / check。` };
+}
+
+function toolboxRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET') {
+    const board = loadBoard();
+    return sendJson(res, 200, { tools: normalizeTools(board.tools) });
+  }
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  return (async () => {
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+    }
+    const board = loadBoard();
+    const result = toolboxAction(board, body, Date.now());
+    if (result.ok && textOf(body.action) !== 'list') {
+      logAction(board, 'human', `toolbox-${textOf(body.action)}`, { toolId: textOf(result.id) || '' });
+      saveBoard(board);
+    }
+    return sendJson(res, result.ok ? 200 : 400, { ...result, tools: normalizeTools(board.tools) });
   })();
 }
 
@@ -1965,6 +2174,8 @@ function panelPayload() {
     }),
     // 经验：踩过的坑 / 定下的做法，攒够了可以升级成真正的 skill。
     lessons: normalizeLessons(board.lessons),
+    // 工具：CLI / MCP / 脚本 / 插件自带能力的留档（只登记怎么用，不负责执行）。
+    tools: normalizeTools(board.tools),
     // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
     directions: publicDirections(board, now),
     // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
@@ -3153,6 +3364,54 @@ const LESSON_TOOL = {
       return result;
     } catch (error) {
       return { ok: false, text: `经验库写入失败：${error && error.message ? error.message : String(error)}` };
+    }
+  },
+};
+
+const TOOLBOX_TOOL = {
+  name: 'toolbox',
+  description:
+    '工具台账：CLI / MCP server / 可执行脚本 / 插件自带能力（focus、grant、lesson、toolbox）的留档。要用某个外部命令或不常用的入口前先 list 查，别凭记忆拼参数；新接上的工具用 add 留档（命令 + 用途 + 示例），退役用 retire。它只登记「怎么用」，不替你执行 —— 真跑还是走 shell 与授权。',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['add', 'list', 'update', 'retire', 'check'],
+        description: 'add=留档；list=查；update=改；retire=退役（保留可查）；check=只读探测这个命令在不在 PATH 上。',
+      },
+      id: { type: 'string', description: 'update / retire / check 用：工具 id（t-3）或名字。' },
+      name: { type: 'string', description: 'add 必填：工具名（psql / mcp:github / deploy.sh）。' },
+      kind: { type: 'string', enum: ['cli', 'mcp', 'script', 'internal', 'http'], description: '哪一类，默认 cli。' },
+      command: { type: 'string', description: '完整命令或调用方式（含常用参数），可留空只写用途。' },
+      cwd: { type: 'string', description: '在哪个目录下用（不写就用当前工作区）。' },
+      purpose: { type: 'string', description: '它能干什么、什么时候该用它（一句话）。' },
+      example: { type: 'string', description: '一条能直接照着跑的例子。' },
+      tags: { type: 'array', items: { type: 'string' }, description: '检索标签。' },
+      query: { type: 'string', description: 'list 用：模糊匹配名字/用途/命令/示例/标签。' },
+      limit: { type: 'number', description: 'list 用：最多几条（默认 12）。' },
+      all: { type: 'boolean', description: 'list 用：连退役的一起列。' },
+      status: { type: 'string', enum: ['active', 'retired'], description: 'update 用。' },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+  output: {
+    schema: { type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'string' }, text: { type: 'string' } } },
+    render: (_args, value) => [{ type: 'text', text: String((value && value.text) || '') }],
+  },
+  async execute(args) {
+    const input = args && typeof args === 'object' ? args : {};
+    try {
+      const board = loadBoard();
+      const result = toolboxAction(board, input, Date.now());
+      if (result.ok && textOf(input.action) !== 'list') {
+        logAction(board, 'ai', `toolbox-${textOf(input.action)}`, { toolId: textOf(result.id) });
+        saveBoard(board);
+      }
+      return result;
+    } catch (error) {
+      return { ok: false, text: `工具台账写入失败：${error && error.message ? error.message : String(error)}` };
     }
   },
 };
@@ -5494,6 +5753,21 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register(TOOL));
   ctx.effect(() => ctx.tools.register(GRANT_TOOL));
   ctx.effect(() => ctx.tools.register(LESSON_TOOL));
+  ctx.effect(() => ctx.tools.register(TOOLBOX_TOOL));
+
+  // 工具台账冷启动：装好就有一份「焦点台自带 + 本机常用命令」的底稿，不用人先手填。
+  ctx.effect(() => {
+    try {
+      const board = loadBoard();
+      if (!Array.isArray(board.tools) || board.tools.length === 0) {
+        board.tools = seedTools(Date.now());
+        board.toolSeq = board.tools.length;
+        saveBoard(board);
+      }
+    } catch {
+      /* 种子失败不影响插件 */
+    }
+  });
 
   ctx.effect(() =>
     ctx.systemPrompt.section({
@@ -5538,6 +5812,15 @@ export function apply(ctx) {
     }),
   );
 
+  // 工具台账：同样只注入名字与一句用途（细节用 toolbox list 查）。
+  ctx.effect(() =>
+    ctx.systemPrompt.context({
+      name: `${NS}:tools`,
+      order: 95,
+      text: () => toolDigest(loadBoard()),
+    }),
+  );
+
   // Two aliases per endpoint. `/api/...` is the family the browser page already
   // reaches with its own credentials (same one dsh-switchman uses); the bare path
   // is reachable from a plain local probe, which is what verifies the handler.
@@ -5558,6 +5841,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/directions`, handler: directionRoute }));
     // 经验库：面板上增删改 / 升级成 skill。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/lesson`, handler: lessonRoute }));
+    // 工具台账：CLI / MCP / 脚本 / 插件自带能力的留档。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/toolbox`, handler: toolboxRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/actions`, handler: actionsRoute }));
     // 调度器：只产出「该跑什么」的队列，由客户端执行；节流全在这里管。
     // 调度器：每 60s 醒一次，但是否真的盘点由 schedTick 按当期节奏（白天 5 分钟 / 夜里 1 小时）决定。
