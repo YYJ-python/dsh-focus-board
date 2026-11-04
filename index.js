@@ -1274,12 +1274,8 @@ function machinePrompt(item) {
   const next = textOf(item.next);
   lines.push(next ? `下一步：${next}` : '下一步：先 focus list 核对账本，再决定下一步。');
   if (Number(item.rounds || 0) > 0) lines.push(`这是自动持续推进的第 ${Number(item.rounds) + 1} 轮。`);
-  lines.push('本轮交付要求（焦点台会按账本自动判断下一轮）：');
-  lines.push('1) 动手前先 focus list 看账本现状；');
-  lines.push('2) 干完用 focus update 写清进展（note）与新的下一步（next），有 plan 就 update step；');
-  lines.push('3) 产物变了就 focus review 重建基线，否则它会被标成「依据已变」而不再自动推进；');
-  lines.push('4) 要望月拍板的写成 kind:"choice" + options 并标 stall，别自己替他决定；');
-  lines.push('5) 真收尾才用 focus close。');
+  // 以前这里还列了 5 条「本轮交付要求」，其实只是复述已经注入的规则（RULES 2/3/5/11）。
+  // 重复的话不会让人更听话，只会让提示词更长、更像模板 —— 删掉（望月 2026-11-04）。
   return lines.join('\n');
 }
 

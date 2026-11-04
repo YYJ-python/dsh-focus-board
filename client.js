@@ -522,9 +522,50 @@ window.__ModuleLoader__.load({
       const [opened, setOpened] = React.useState({});
       const [sending, setSending] = React.useState('');
 
+      /**
+       * 从焦点台发出去的提示词必须是**规范**的（望月 2026-11-04）：
+       *   【焦点 f-19】标题        ← 身份行，人删掉也自动补回
+       *   正文（分类模板，人可编辑） ← 剔除只给人看的引导语与历史前缀
+       * 空正文时用账本的「下一步」兜底，绝不发一条只有标题的空话。
+       */
+      const cleanPromptBody = (item, raw) => {
+        let body = String(raw || '');
+        // 历史上的分类前缀（【我操作完了】/【授权】/【澄清】…）：身份已经由标题行表达
+        body = body.replace(/^【(自动推进|我操作完了|授权|放行|选择|澄清)】/gm, '');
+        // 只写给「人」看的引导语，发出去对模型没有意义
+        body = body
+          .replace(/（另两个是「部分成功」\/「失败」，留一个）/g, '')
+          .replace(/（有问题才写，没问题删掉这行）/g, '')
+          .replace(/（要限定范围就在这句后面补一句）/g, '')
+          .replace(/（可留空）/g, '')
+          .replace(/（可选）/g, '')
+          .replace(/<[^>]{0,40}>/g, '');
+        const lines = body.split('\n').filter((line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return false;
+          if (trimmed === `${item.id} ${item.title}`) return false;
+          if (trimmed.startsWith('继续推进焦点台条目')) return false;
+          if (item.title && trimmed.indexOf(item.title) !== -1) return false;
+          if (/^(证据|备注|理由)：\s*OK\s*$/.test(trimmed)) return false;
+          if (/^(证据|备注|理由)：\s*$/.test(trimmed)) return false;
+          return true;
+        });
+        const cleaned = lines
+          .map((line) => line.replace(/^(\d+\)\s*.*?)\s*[：:]\s*$/, '$1'))
+          .join('\n');
+        return cleaned.replace(/\n{3,}/g, '\n\n').trim();
+      };
+
+      const composePrompt = (item, raw) => {
+        const body = cleanPromptBody(item, raw);
+        const next = String(item.next || '').trim();
+        const filler = body || (next ? `下一步：${next}` : '按账本上的下一步继续。');
+        return `【焦点 ${item.id}】${item.title}\n\n${filler}`;
+      };
+
       const textFor = (item) => {
         const draft = drafts[item.id];
-        return draft != null ? draft : item.resumePrompt || continuePrompt(item);
+        return composePrompt(item, draft != null ? draft : item.resumePrompt || continuePrompt(item));
       };
       const toggleEdit = (item) => setOpened((prev) => ({ ...prev, [item.id]: !prev[item.id] }));
       const changeDraft = (item, value) => setDrafts((prev) => ({ ...prev, [item.id]: value }));
