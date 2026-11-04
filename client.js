@@ -4922,7 +4922,14 @@ window.__ModuleLoader__.load({
               ? h(
                   'span',
                   { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } },
-                  lesson.status === 'draft' ? '草稿·自动收' : '已退役',
+                  lesson.status === 'draft' ? '低置信·不进注入' : '已退役',
+                )
+              : null,
+            Number(lesson.hits || 0) > 0
+              ? h(
+                  'span',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  `用过 ${lesson.hits} 次`,
                 )
               : null,
             promoted
@@ -4963,18 +4970,6 @@ window.__ModuleLoader__.load({
             'div',
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
             h('button', { type: 'button', onClick: () => startEdit(lesson), style: BUTTON_STYLE }, '编辑'),
-            lesson.status === 'draft'
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => send({ action: 'update', id: lesson.id, status: 'active' }, '已采纳，之后会注入到每一步'),
-                    style: { ...BUTTON_STYLE, fontWeight: 600, border: '1px solid var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)' },
-                  },
-                  '采纳',
-                )
-              : null,
             h(
               'button',
               {
@@ -5057,7 +5052,7 @@ window.__ModuleLoader__.load({
             { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
             `经验库 · ${rows.filter((lesson) => lesson.status === 'active').length} 条在用`,
           ),
-          '踩过的坑、定下来的做法沉淀在这里。每条只把标题注入到每一步（细节让 agent 用 lesson list 查），所以标题写清楚比正文长更重要。攒到三五条、确认可复用，点「升级成 skill」写成真正的 SKILL.md —— 以后每个会话都能选中它。',
+          '这页是给机器用的，不是给你审批的：收尾焦点的结论由宿主自动收成经验（够扎实的直接进注入，不够的标「低置信」不进），被查过 3 次的经验会自动升级成真正的 SKILL.md。你偶尔翻一眼就行 —— 看到不对的删/退役，看到好的不用点任何东西。',
         ),
         h(
           'div',

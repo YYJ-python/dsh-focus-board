@@ -67,10 +67,11 @@ global sidebar as **焦点台 / Focus Board**.
   decision back to you** — the only endings are continue / wait for a condition / abandon; actions
   that need authorization are either routed around or parked with "what blocked it" written down.
   The human appears twice: writing the direction, and pressing "stop" if needed.
-- **Lessons → skills (经验).** Record a trap or a settled practice with `lesson add`: a one-line
-  title, what happens / how to tell / the right move / why, and mandatory evidence. Only titles are
-  injected each step (details come from `lesson list`), so the board stays cheap. `lesson promote`
-  writes a real `~/.dsh/skills/<name>/SKILL.md`, which later sessions can select as a skill.
+- **Lessons (经验): auto-sedimented, auto-used.** This tab is for the machine, not for approvals.
+  The host harvests the conclusion of every closed item into a lesson (solid ones go straight into the
+  injected digest, thin ones stay marked low-confidence), dedupes by title prefix, auto-promotes a
+  lesson into a real `~/.dsh/skills/<name>/SKILL.md` once it has been consulted 3 times, and retires
+  auto-lessons nobody touched for 45 days. You only skim the page now and then.
 - **Tool registry (工具).** CLI commands, MCP servers, executable scripts and the board's own tools live
   in one tab: name, purpose, the full command, the directory it runs in, a copy-paste example, and a
   "is it on PATH?" probe. A starter set ships with the plugin. It records *how to use* a tool — it

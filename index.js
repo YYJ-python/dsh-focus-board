@@ -84,7 +84,7 @@ const RULES = `## 焦点台（Focus Board）
 24. **授权判定必须同时按 category 与 scope**：只看 category 会把「全局那条」盖过「项目那条」；只看 scope 会让 g-1(git-push, scope 写死了几个项目) 把那些项目的部署查询判成 allow。正确做法：给了 category 就只比同 category 且（该条无 scope 或 scope 命中）的记录，scope 单独命中只在没给 category 时成立。2026-11-04 按项目授权时踩到，实测修好后 supercompute 部署 ASK、superportal 部署 ALLOW。
 25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
 26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
-27. **经验要沉淀，别靠记性**：踩过一次的坑、定下来的做法，用 lesson add 留一条 —— 标题一句话（会被注入到每一步，所以必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、必须带证据（文件:行 / commit / 命令输出），没证据的经验容易变成迷信。同一个坑第二次出现还没沉淀，就是失职。攒到三五条、确认可复用，用 lesson promote 升级成真正的 skill（写进 ~/.dsh/skills/），以后每个会话都能选中它。经验库在「经验」页。
+27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
 28. **工具先查再拼**：外部 CLI / MCP / 脚本 / 不常用的入口，动手前先用 toolbox list 查台账（命令、目录、示例、坑），别凭记忆拼参数；新接上的东西用 toolbox add 留档，退役了 retire。台账只登记「怎么用」，不替你执行 —— 真跑还走 shell 与授权。工具库在「工具」页。`;
 
 const TOOL_DESCRIPTION = [
@@ -637,10 +637,14 @@ function normalizeLessons(raw) {
 function lessonDigest(board) {
   const rows = normalizeLessons(board && board.lessons).filter((lesson) => lesson.status === 'active');
   if (!rows.length) return '';
-  const shown = rows.slice(-LESSON_DIGEST);
+  // 用得多的排前面：命中次数高的先注入，机器每次都能先看到被验证过的那几条。
+  const ranked = rows
+    .slice()
+    .sort((a, b) => Number(b.hits || 0) - Number(a.hits || 0) || Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  const shown = ranked.slice(0, LESSON_DIGEST);
   const lines = shown.map((lesson) => `- ${lesson.id} ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}`);
   const more = rows.length > shown.length ? `\n- …另有 ${rows.length - shown.length} 条，用 lesson list 查` : '';
-  return `[经验] 已沉淀 ${rows.length} 条（同一个坑第二次出现就来这留一条；细节用 lesson list，够了用 lesson promote 变成真正的 skill）。\n${lines.join('\n')}${more}`;
+  return `[经验] 已沉淀 ${rows.length} 条（自动收的，不用你采纳）。动手前先扫一眼标题，命中就先 lesson list 读全文再干；同一个坑第二次出现就 lesson add 留一条；一条经验被用满 3 次会自动升级成 skill。\n${lines.join('\n')}${more}`;
 }
 
 function lessonLine(lesson) {
@@ -666,6 +670,9 @@ function lessonListText(board, args) {
   }
   const shown = rows.slice(-limit).reverse();
   if (!shown.length) return '经验库里没有匹配的条目。';
+  // 被查过 = 被用过：命中次数累加，攒够自动升级成 skill（见 autoMaintain）。
+  for (const lesson of shown) lesson.hits = Number(lesson.hits || 0) + 1;
+  board.lessons = lessons;
   const lines = shown.map((lesson) => `${lessonLine(lesson)}：${lesson.body.replace(/\s+/g, ' ').slice(0, 100)}`);
   return `经验 ${rows.length} 条（显示 ${shown.length} 条，最近的在前）：\n${lines.join('\n')}`;
 }
@@ -784,7 +791,9 @@ function lessonRoute(req, res) {
     const board = loadBoard();
     const result = lessonAction(board, body, '', Date.now());
     if (result.ok) {
-      logAction(board, 'human', `lesson-${textOf(body.action) || 'list'}`, { lessonId: textOf(result.id) || '' });
+      if (textOf(body.action) !== 'list') {
+        logAction(board, 'human', `lesson-${textOf(body.action) || 'list'}`, { lessonId: textOf(result.id) || '' });
+      }
       saveBoard(board);
     }
     return sendJson(res, result.ok ? 200 : 400, { ...result, lessons: normalizeLessons(board.lessons) });
@@ -1121,9 +1130,13 @@ function autoMaintain(board, now = Date.now()) {
     if (report.secrets) report.changed = true;
   }
 
-  // 2) 经验：收尾超过 7 天的不再收；已经有对应经验的跳过
+  // 2) 经验：自动收、自动采纳、用多了自动升级。人只看，不需要点任何东西。
   const lessons = normalizeLessons(board.lessons);
   const harvested = new Set(lessons.map((lesson) => lesson.sourceItemId).filter(Boolean));
+  const titleKey = (value) => textOf(value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]/g, '').slice(0, 12);
+  const seenTitles = new Set(
+    lessons.filter((lesson) => lesson.status !== 'retired').map((lesson) => titleKey(lesson.title)),
+  );
   for (const item of board.items) {
     if (item.status !== 'done' && item.status !== 'dropped') continue;
     if (item.lessonAt) continue;
@@ -1133,6 +1146,9 @@ function autoMaintain(board, now = Date.now()) {
     item.lessonAt = now;
     report.changed = true;
     if (harvested.has(item.id)) continue;
+    const key = titleKey(item.title);
+    // 同一个坑不留两份：标题前 12 个字撞了就跳过（历史上曾一次收出 30 条近似条目）。
+    if (key && seenTitles.has(key)) continue;
     board.lessonSeq = Number(board.lessonSeq || 0) + 1;
     lessons.push(
       normalizeLesson({
@@ -1149,15 +1165,40 @@ function autoMaintain(board, now = Date.now()) {
         tags: ['auto-harvest'],
         evidence: `${item.id} 的收尾结论`,
         sourceItemId: item.id,
-        status: 'draft',
+            // 结论够长、标题够具体 → 直接算数（进注入）；短的就留草稿，等它被用到或退役。
+        status: conclusion.length >= 40 && textOf(item.title).length >= 6 ? 'active' : 'draft',
         source: 'auto',
         createdAt: now,
         updatedAt: now,
       }),
     );
     harvested.add(item.id);
+    if (key) seenTitles.add(key);
     report.lessons += 1;
     if (report.lessons >= AUTO_LESSON_PER_RUN) break;
+  }
+  // 2b) 用得多就自动升级成 skill：被 lesson list 查过 ≥3 次、正文够长、还没升级过的。
+  for (const lesson of lessons) {
+    if (lesson.status !== 'active' || lesson.promoted) continue;
+    if (Number(lesson.hits || 0) < 3) continue;
+    if (textOf(lesson.body).length < 40) continue;
+    try {
+      const written = promoteLesson(lesson, '');
+      lesson.promoted = { at: now, name: written.name, path: written.path };
+      lesson.updatedAt = now;
+      report.promoted = Number(report.promoted || 0) + 1;
+      report.changed = true;
+    } catch {
+      /* 写 skill 失败不影响别的 */
+    }
+  }
+  // 2c-1) 老草稿也按同一把尺子重新过一遍：够扎实的直接进注入（不需要人点采纳）。
+  for (const lesson of lessons) {
+    if (lesson.status !== 'draft' || lesson.source !== 'auto') continue;
+    if (textOf(lesson.title).length < 6 || textOf(lesson.body).length < 40) continue;
+    lesson.status = 'active';
+    lesson.updatedAt = now;
+    report.changed = true;
   }
   // 草稿不能无限涨：只留最近 AUTO_LESSON_KEEP 个自动草稿，多出来的自动退役（保留可查）。
   // 这一段每次维护都跑，不只在有新增时跑 —— 否则历史上堆下的草稿永远收不口。
@@ -1172,7 +1213,17 @@ function autoMaintain(board, now = Date.now()) {
     }
     report.changed = true;
   }
-  if (report.lessons || overflow > 0) {
+  // 2c) 长期没人用的自动经验退役（人写的、被用过的、已升级成 skill 的不动）。
+  const staleBefore = now - 45 * 24 * 60 * 60 * 1000;
+  for (const lesson of lessons) {
+    if (lesson.status !== 'active' || lesson.source !== 'auto') continue;
+    if (Number(lesson.hits || 0) > 0 || lesson.promoted) continue;
+    if (Number(lesson.createdAt || 0) > staleBefore) continue;
+    lesson.status = 'retired';
+    lesson.updatedAt = now;
+    report.changed = true;
+  }
+  if (report.lessons || report.promoted || overflow > 0) {
     board.lessons = lessons;
     report.changed = true;
   }
@@ -3724,8 +3775,11 @@ const LESSON_TOOL = {
     try {
       const board = loadBoard();
       const result = lessonAction(board, input, sessionId, Date.now());
-      if (result.ok && textOf(input.action) !== 'list') {
-        logAction(board, 'ai', `lesson-${textOf(input.action)}`, { lessonId: textOf(result.id) });
+      // list 也会抬高「用过几次」，所以 list 也要落盘（经验自动升级靠这个计数）。
+      if (result.ok) {
+        if (textOf(input.action) !== 'list') {
+          logAction(board, 'ai', `lesson-${textOf(input.action)}`, { lessonId: textOf(result.id) });
+        }
         saveBoard(board);
       }
       return result;
