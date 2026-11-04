@@ -85,7 +85,7 @@ const RULES = `## 焦点台（Focus Board）
 25. **DSH 会话记录里「提示词」不在 user/message 上**：人和插件的提示词都记成 \`agent/inbox/spliced\`（\`data.inserted[].content\`），而每一个执行步前还会插一条 \`user/message\` 的运行时上下文。所以「上一条用户文本」永远被上下文覆盖 —— 判断「这句话是谁说的」要累计标记（本轮出现过【重新判断】/【自动推进】就算插件发的），不要只看最近一条。2026-11-04 因此一度让插件自己的回答再次触发重新判断（一小时一次空转）。
 26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
 27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
-28. **工具先查再拼**：外部 CLI / MCP / 脚本 / 不常用的入口，动手前先用 toolbox list 查台账（命令、目录、示例、坑），别凭记忆拼参数；新接上的东西用 toolbox add 留档，退役了 retire。台账只登记「怎么用」，不替你执行 —— 真跑还走 shell 与授权。工具库在「工具」页。`;
+28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -809,6 +809,29 @@ const TOOLBOX_MAX = 300;
 const TOOLBOX_DIGEST = 8;
 const TOOLBOX_KINDS = new Set(['cli', 'mcp', 'script', 'internal', 'http']);
 const TOOLBOX_STATUS = new Set(['active', 'retired']);
+// 每天自动探一次的本机命令：只收「确实在 PATH 上」的，不用人填。
+const TOOLBOX_PROBE = [
+  'git',
+  'node',
+  'npm',
+  'pnpm',
+  'python',
+  'python3',
+  'psql',
+  'ssh',
+  'scp',
+  'curl',
+  'wget',
+  'docker',
+  'ffmpeg',
+  'rg',
+  'jq',
+  'tar',
+  'unzip',
+  'make',
+  'pwsh',
+];
+const AUTO_TOOL_PER_RUN = 8;
 
 function normalizeToolEntry(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -823,6 +846,8 @@ function normalizeToolEntry(raw) {
     tags: shortList(src.tags).slice(0, 8),
     status: TOOLBOX_STATUS.has(textOf(src.status)) ? textOf(src.status) : 'active',
     source: textOf(src.source).slice(0, 20) || 'human',
+    hits: Number(src.hits || 0),
+    missing: Number(src.missing || 0),
     verifiedAt: Number(src.verifiedAt || 0),
     lastResult: textOf(src.lastResult).slice(0, 200),
     createdAt: Number(src.createdAt || 0),
@@ -868,10 +893,19 @@ function seedTools(now) {
 function toolDigest(board) {
   const rows = normalizeTools(board && board.tools).filter((entry) => entry.status === 'active');
   if (!rows.length) return '';
-  const shown = rows.slice(0, TOOLBOX_DIGEST);
+  // 用得多的、最近查过还活着的排前面：机器每次先看到最可能用得上的那几个。
+  const ranked = rows
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(b.hits || 0) - Number(a.hits || 0) ||
+        Number(b.verifiedAt || 0) - Number(a.verifiedAt || 0) ||
+        Number(a.missing || 0) - Number(b.missing || 0),
+    );
+  const shown = ranked.slice(0, TOOLBOX_DIGEST);
   const lines = shown.map((entry) => `- ${entry.id} ${entry.name}（${entry.kind}）${entry.purpose.slice(0, 60)}`);
   const more = rows.length > shown.length ? `\n- …另有 ${rows.length - shown.length} 个，用 toolbox list 查` : '';
-  return `[工具] 留档 ${rows.length} 个（CLI / MCP / 脚本 / 插件自带）。要用前先查，别凭记忆拼参数；新工具用 toolbox add 留档。\n${lines.join('\n')}${more}`;
+  return `[工具] 留档 ${rows.length} 个（自动收的，不用你维护）。要用前先查，别凭记忆拼参数；新接上的用 toolbox add，用完发现不对就 update/retire。\n${lines.join('\n')}${more}`;
 }
 
 function toolLine(entry) {
@@ -883,7 +917,8 @@ function toolboxListText(board, args) {
   const kind = textOf(args && args.kind);
   const includeRetired = Boolean(args && args.all);
   const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 12)));
-  let rows = normalizeTools(board.tools);
+  const all = normalizeTools(board.tools);
+  let rows = all;
   if (!includeRetired) rows = rows.filter((entry) => entry.status === 'active');
   if (kind) rows = rows.filter((entry) => entry.kind === kind);
   if (query) {
@@ -895,6 +930,9 @@ function toolboxListText(board, args) {
   }
   const shown = rows.slice(0, limit);
   if (!shown.length) return '工具台账里没有匹配的条目。';
+  // 查过 = 用过：命中次数累加，用来排序注入（也用来判断哪些其实没人用）。
+  for (const entry of shown) entry.hits = Number(entry.hits || 0) + 1;
+  board.tools = all;
   const lines = shown.map((entry) =>
     [
       toolLine(entry),
@@ -1005,8 +1043,10 @@ function toolboxRoute(req, res) {
     }
     const board = loadBoard();
     const result = toolboxAction(board, body, Date.now());
-    if (result.ok && textOf(body.action) !== 'list') {
-      logAction(board, 'human', `toolbox-${textOf(body.action)}`, { toolId: textOf(result.id) || '' });
+    if (result.ok) {
+      if (textOf(body.action) !== 'list') {
+        logAction(board, 'human', `toolbox-${textOf(body.action)}`, { toolId: textOf(result.id) || '' });
+      }
       saveBoard(board);
     }
     return sendJson(res, result.ok ? 200 : 400, { ...result, tools: normalizeTools(board.tools) });
@@ -1264,6 +1304,71 @@ function autoMaintain(board, now = Date.now()) {
   if (report.tools) {
     board.tools = tools;
     report.changed = true;
+  }
+
+  // 4b) 每天探一次本机 PATH：存在的命令自动进台账（不用人填），缺的记一次 miss。
+  const probeAt = Number(board.toolsProbeAt || 0);
+  if (now - probeAt > 24 * 60 * 60 * 1000) {
+    board.toolsProbeAt = now;
+    report.changed = true;
+    const knownNames = new Set(tools.map((entry) => entry.name));
+    for (const name of TOOLBOX_PROBE) {
+      if (knownNames.has(name)) continue;
+      const probe = whichCommand(name);
+      if (!probe.ok) continue;
+      board.toolSeq = Number(board.toolSeq || 0) + 1;
+      tools.push(
+        normalizeToolEntry({
+          id: `t-${board.toolSeq}`,
+          name,
+          kind: 'cli',
+          purpose: `本机 PATH 上探到的命令（${probe.text.slice(0, 60)}）`,
+          tags: ['auto-probe'],
+          source: 'auto',
+          status: 'active',
+          verifiedAt: now,
+          lastResult: probe.text,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+      knownNames.add(name);
+      report.tools += 1;
+      if (report.tools >= AUTO_TOOL_PER_RUN) break;
+    }
+    board.tools = tools;
+  }
+
+  // 4c) 每条 cli 每天验一次还在不在；连续 3 次不在就退役（命令被卸了就别再假装有）。
+  let retiredTools = 0;
+  for (const entry of tools) {
+    if (entry.kind !== 'cli' || entry.status !== 'active') continue;
+    if (entry.missing >= 3) {
+      entry.status = 'retired';
+      entry.updatedAt = now;
+      retiredTools += 1;
+      continue;
+    }
+    if (now - Number(entry.verifiedAt || 0) < 24 * 60 * 60 * 1000) continue;
+    const probe = whichCommand(entry.name);
+    entry.verifiedAt = now;
+    entry.lastResult = probe.text.slice(0, 200);
+    entry.missing = probe.ok ? 0 : Number(entry.missing || 0) + 1;
+    entry.updatedAt = now;
+  }
+  // 4d) 60 天没人查、又不是人手工加的 → 退役（自动收的东西要能自己清出去）。
+  for (const entry of tools) {
+    if (entry.status !== 'active' || entry.source === 'human') continue;
+    if (Number(entry.hits || 0) > 0) continue;
+    if (now - Number(entry.createdAt || 0) < 60 * 24 * 60 * 60 * 1000) continue;
+    entry.status = 'retired';
+    entry.updatedAt = now;
+    retiredTools += 1;
+  }
+  if (retiredTools) {
+    board.tools = tools;
+    report.changed = true;
+    report.toolsRetired = retiredTools;
   }
 
   if (report.changed) {
@@ -3826,8 +3931,11 @@ const TOOLBOX_TOOL = {
     try {
       const board = loadBoard();
       const result = toolboxAction(board, input, Date.now());
-      if (result.ok && textOf(input.action) !== 'list') {
-        logAction(board, 'ai', `toolbox-${textOf(input.action)}`, { toolId: textOf(result.id) });
+      // list 也会抬高「用过几次」，所以 list 也要落盘（注入排序与退役判断都靠它）。
+      if (result.ok) {
+        if (textOf(input.action) !== 'list') {
+          logAction(board, 'ai', `toolbox-${textOf(input.action)}`, { toolId: textOf(result.id) });
+        }
         saveBoard(board);
       }
       return result;

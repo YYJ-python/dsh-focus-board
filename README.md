@@ -72,10 +72,11 @@ global sidebar as **焦点台 / Focus Board**.
   injected digest, thin ones stay marked low-confidence), dedupes by title prefix, auto-promotes a
   lesson into a real `~/.dsh/skills/<name>/SKILL.md` once it has been consulted 3 times, and retires
   auto-lessons nobody touched for 45 days. You only skim the page now and then.
-- **Tool registry (工具).** CLI commands, MCP servers, executable scripts and the board's own tools live
-  in one tab: name, purpose, the full command, the directory it runs in, a copy-paste example, and a
-  "is it on PATH?" probe. A starter set ships with the plugin. It records *how to use* a tool — it
-  never executes anything for you.
+- **Tool registry (工具): auto-maintained.** The host probes PATH daily and registers the commands that
+  actually exist, absorbs installed DSH plugins, re-verifies every CLI once a day, retires one after
+  three consecutive misses, and retires untouched auto entries after 60 days. The injected digest is
+  ordered by how often an entry was consulted. You only skim it now and then; it records *how to use*
+  a tool and never executes anything for you.
 - **Four ledgers that grow themselves.** Once an hour (and on install, and on "rescan this machine")
   the board auto-maintains: the tool registry absorbs installed DSH plugins; the lesson library
   harvests the conclusion of a just-closed item into a **draft** (drafts are never injected until you
