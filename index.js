@@ -1536,10 +1536,49 @@ async function hostDispatch() {
     const board = loadBoard();
     const cfg = schedCfg(board);
     // 先跑大方向那一轮（它负责派活），再跑机机（它负责把派出来的活推下去）。
+    // rejudge 也归宿主：以前只有客户端执行器认它，浏览器不在线时它会一直躺在队列里（f-6 的 j-126 就是这样）。
     const job =
       cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host') ||
-      cfg.jobs.find((entry) => entry.kind === 'auto' && entry.executor === 'host');
+      cfg.jobs.find((entry) => entry.kind === 'auto' && entry.executor === 'host') ||
+      cfg.jobs.find((entry) => entry.kind === 'rejudge' && entry.executor === 'host');
     if (!job) return { ok: true, ran: false };
+    if (job.kind === 'rejudge') {
+      const item = board.items.find((entry) => entry.id === job.itemId);
+      if (!item) {
+        schedReport(job.id, 'dropped', '账本里没有这条了');
+        return { ok: true, ran: false };
+      }
+      const sessionId = textOf(item.sessionId) || textOf(item.fromSessionId);
+      if (!sessionId) {
+        schedReport(job.id, 'skipped', '没有会话归属');
+        return { ok: true, ran: false };
+      }
+      const text = safeRejudgePrompt(item, board);
+      const viaSchedule = await fireViaSchedule(
+        sessionId,
+        `焦点 ${item.id}：重新判断`,
+        text,
+        5,
+      );
+      if (viaSchedule.ok) {
+        schedReport(job.id, 'scheduled', `schedule:${viaSchedule.id}`);
+        logAction(loadBoard(), 'scheduler', 'host-rejudge-scheduled', { itemId: item.id, sessionId, scheduleId: viaSchedule.id });
+        return { ok: true, ran: true, itemId: item.id, sessionId, viaSchedule: viaSchedule.id };
+      }
+      try {
+        const accepted = await controller.prompt(
+          { requestId: `fb-${job.id}-${Date.now()}`, sessionId, mode: 'queue', content: [{ type: 'text', text }] },
+          new AbortController().signal,
+        );
+        if (!accepted || accepted.accepted !== true) throw new Error('会话没有接收');
+        schedReport(job.id, 'done', `host-rejudge:${sessionId}`);
+        logAction(loadBoard(), 'scheduler', 'host-rejudge', { itemId: item.id, sessionId });
+        return { ok: true, ran: true, itemId: item.id, sessionId };
+      } catch (error) {
+        schedReport(job.id, 'failed', `宿主重判推不动：${String((error && error.message) || error)}`);
+        return { ok: false, reason: 'rejudge-prompt-failed' };
+      }
+    }
     if (job.kind === 'auto') {
       const item = board.items.find((entry) => entry.id === job.itemId);
       if (!item) {
