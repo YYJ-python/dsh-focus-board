@@ -13,6 +13,7 @@
  */
 
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -3405,6 +3406,56 @@ async function opsProbe(target, timeoutMs = 2500) {
 
 let opsProbeCache = { at: 0, probes: {} };
 
+/* 控制台只读地读 supertune：用 supetune 自己的 JWT_SECRET_KEY 签一个 120 秒的 ops_admin token，
+   只发 GET /api/v1/ops/plans 与 /runs，不打印、不落盘任何凭据。 */
+let opsTokenCache = { at: 0, token: '' };
+
+function opsUpstreamCfg() {
+  const cfg = (pluginConfig && pluginConfig()) || {};
+  return {
+    base: textOf(cfg.opsUpstreamUrl) || 'http://127.0.0.1:19002',
+    envFile: textOf(cfg.opsUpstreamEnvFile) || 'C:\\Users\\tieshou\\supertrend_array\\array\\supertune\\.env',
+    username: textOf(cfg.opsUpstreamUser) || 'panda',
+  };
+}
+
+function opsSignToken(secret, username) {
+  const b64 = (buf) => Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  const header = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = b64(JSON.stringify({ sub: username, exp: Math.floor(Date.now() / 1000) + 120 }));
+  const data = `${header}.${payload}`;
+  const sig = crypto.createHmac('sha256', secret).update(data).digest('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  return `${data}.${sig}`;
+}
+
+function opsUpstreamToken() {
+  if (Date.now() - opsTokenCache.at < 90000 && opsTokenCache.token) return opsTokenCache.token;
+  const cfg = opsUpstreamCfg();
+  const raw = fs.readFileSync(cfg.envFile, 'utf8');
+  const line = raw.split(/\r?\n/).find((row) => /^\s*JWT_SECRET_KEY\s*=/.test(row));
+  if (!line) throw new Error('supertune .env 里没有 JWT_SECRET_KEY');
+  const secret = line.replace(/^\s*JWT_SECRET_KEY\s*=\s*/, '').trim().replace(/^["\']|["\']$/g, '');
+  const token = opsSignToken(secret, cfg.username);
+  opsTokenCache = { at: Date.now(), token };
+  return token;
+}
+
+async function opsUpstream(pathname, timeoutMs = 5000) {
+  const cfg = opsUpstreamCfg();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(`${cfg.base}${pathname}`, {
+      signal: controller.signal,
+      headers: { authorization: `Bearer ${opsUpstreamToken()}` },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function opsPayload(board, now = Date.now()) {
   const ops = opsConfig(board);
   if (now - opsProbeCache.at > 30000) {
@@ -3412,19 +3463,50 @@ async function opsPayload(board, now = Date.now()) {
     await Promise.all(ops.targets.map(async (target) => { probes[target.id] = await opsProbe(target); }));
     opsProbeCache = { at: now, probes };
   }
+  // 上游：计划与执行记录都在 supertune（f-104 已上线）。取不到就如实标 unreachable，不编数据。
+  let plans = [];
+  let runs = [];
+  let executor = 'unreachable';
+  let upstreamError = '';
+  try {
+    const planRows = await opsUpstream('/api/v1/ops/plans');
+    const runRows = await opsUpstream('/api/v1/ops/plans/runs?limit=20');
+    plans = Array.isArray(planRows) ? planRows : [];
+    runs = Array.isArray(runRows) ? runRows : [];
+    executor = 'ok';
+  } catch (error) {
+    upstreamError = String((error && error.message) || error).slice(0, 160);
+  }
   return {
     at: now,
     enabled: ops.enabled,
-    // 执行器还没上线（supertune 侧 f-104）：这里如实说「未就绪」，不编计划。
-    executor: 'not-ready',
+    executor,
+    upstreamError,
     targets: ops.targets.map((target) => ({
       id: textOf(target.id),
       name: textOf(target.name),
       url: textOf(target.url),
       probe: opsProbeCache.probes[target.id] || null,
     })),
-    plans: [],
-    runs: [],
+    plans: plans.map((row) => ({
+      id: Number(row.id || 0),
+      name: textOf(row.name),
+      kind: textOf(row.kind),
+      target: textOf(row.target),
+      window: textOf(row.window_text) || 'always',
+      isActive: row.is_active !== false,
+      runnable: row.runnable === true,
+      blockedBy: textOf(row.blocked_by),
+      lastRunAt: textOf(row.last_run_at),
+    })),
+    runs: runs.map((row) => ({
+      id: Number(row.id || 0),
+      planId: Number(row.plan_id || 0),
+      phase: textOf(row.phase),
+      result: textOf(row.result),
+      blockedBy: textOf(row.blocked_by),
+      startedAt: textOf(row.started_at),
+    })),
   };
 }
 
