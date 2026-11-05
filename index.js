@@ -3254,6 +3254,7 @@ function clientDiagRoute(req, res) {
   const svc = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('clientModules') : null;
   if (!svc) return sendJson(res, 200, { ok: false, reason: '宿主里没有 clientModules 服务' });
   const out = { ok: true, ids: {} };
+  const force = /rebuild=1/.test(textOf(req.url));
   for (const id of ['@local/dsh-focus-board', 'dsh-focus-board']) {
     const row = { clientPath: '', baseline: null };
     try {
@@ -3265,6 +3266,14 @@ function clientDiagRoute(req, res) {
       row.baseline = typeof svc.artifactBaseline === 'function' ? svc.artifactBaseline(id) || null : null;
     } catch (error) {
       row.baseline = `错误：${String((error && error.message) || error)}`;
+    }
+    // ?rebuild=1：让 web 插件表就地重建这一条（HMR 走的就是这条路），不必重启应用。
+    if (force && typeof svc.rebuilt === 'function') {
+      try {
+        row.rebuilt = svc.rebuilt(id) || 'ok';
+      } catch (error) {
+        row.rebuilt = `错误：${String((error && error.message) || error)}`;
+      }
     }
     out.ids[id] = row;
   }
