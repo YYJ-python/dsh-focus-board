@@ -1646,7 +1646,13 @@ function openAction(board, args, sessionId, now) {
   // 来源标志：gitee = 这条来自 Gitee/本地 git（自动盘查发现），不是对话里提出来的。
   if (textOf(args.source)) item.source = textOf(args.source).slice(0, 20);
   // 车道路径：auto = 机器自留地（大方向派出来的活），单独一页、由调度器自己推进，不占人的待办。
-  if (textOf(args.lane) === 'auto') item.lane = 'auto';
+  if (textOf(args.lane) === 'auto') {
+    item.lane = 'auto';
+    // 「人提的机机活」走快节奏（3 分钟一轮）：这条是 agent 按人的要求当场建的，不是大方向扫描
+    // 批量派出来的，所以给人看得见的进度。别借用 origin='human' —— 那个字段会让条目置顶进
+    // 「焦点」页并每步注入，语义不同。
+    item.fast = true;
+  }
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
   // 机机条目一建出来就按机器车道的规矩收敛（否则一个 choice 就能把整条路堵死）。
   enforceMachineLane(item);
@@ -7546,7 +7552,9 @@ function schedTick(now = Date.now()) {
   const autoGap = AUTO_GAP_MIN * 60 * 1000;
   // 人提的机机条目（origin=human）用短间隔：让「我接下来会做什么」更快看到行动，
   // 其余机机活保持 8 分钟，避免 token 全面变大。
-  const gapOf = (item) => (item && item.origin === 'human' ? 3 : AUTO_GAP_MIN) * 60 * 1000;
+  // 快节奏判定：人提的截流条目（origin=human）与 agent 按人要求当场建的机机条目（fast=true）。
+  const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
+  const gapOf = (item) => (isFastAuto(item) ? 3 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机车道：多条大方向派出来的活轮着来 —— 上一次推进得最早的先排，别让一条霸占预算。
   const machineQueue = open
@@ -7618,7 +7626,7 @@ function schedTick(now = Date.now()) {
       title: item.title,
       // 机机也走宿主：浏览器关着同样能推（宿主直接往它那条会话里发下一轮）。
       executor: hostExecEnabled() ? 'host' : 'client',
-      priority: item.origin === 'human',
+      priority: isFastAuto(item),
     });
     autoQueued += 1;
     runs[item.id] = {
