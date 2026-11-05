@@ -3255,7 +3255,9 @@ function clientDiagRoute(req, res) {
   if (!svc) return sendJson(res, 200, { ok: false, reason: '宿主里没有 clientModules 服务' });
   const out = { ok: true, ids: {} };
   const force = /rebuild=1/.test(textOf(req.url));
-  for (const id of ['@local/dsh-focus-board', 'dsh-focus-board']) {
+  // 对照组：能正常加载的插件必须 clientPath 有值。若它们有、我们没有 → 差异在「这条包能不能被解析」，
+  // 不在加载环节。
+  for (const id of ['dsh-context', 'dsh-canvas-preview', '@local/dsh-focus-board', 'dsh-focus-board']) {
     const row = { clientPath: '', baseline: null };
     try {
       row.clientPath = typeof svc.clientPath === 'function' ? textOf(svc.clientPath(id)) : '';
