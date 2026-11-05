@@ -7905,17 +7905,10 @@ export function apply(ctx) {
   // Two aliases per endpoint. `/api/...` is the family the browser page already
   // reaches with its own credentials (same one dsh-switchman uses); the bare path
   // is reachable from a plain local probe, which is what verifies the handler.
-  // 页面 index 里插入一次 script：插件表不收本插件时，页面直接把这半拉起来。
-  // 加了 __dshFocusBoardBooted 守卫，插件表将来收录了我们也不会注册两遍。
-  ctx.effect(() =>
-    ctx.webServer.tapIndex((html) => {
-      const tag = '<script src="/focus-board/client.js"></script>';
-      if (typeof html !== 'string' || html.includes('/focus-board/client.js')) return html;
-      const at = html.lastIndexOf('</head>');
-      return at < 0 ? `${tag}${html}` : `${html.slice(0, at)}${tag}${html.slice(at)}`;
-    }),
-  );
-
+  // v0.91：撤掉 index 注入。插件表已经把本插件收进来了（entry 82→83），正规加载路径可用；
+  // 而 index 注入在桌面端是 dsh-app:// 自定义协议，/focus-board/client.js 取不到，还会和
+  // 表里的 import 抢同一个模块 id（守卫先置位 → 表的 import 拿不到注册 → 启动直接报
+  // 「web boot: 1 entry did not activate / dsh-focus-board: import failed」把应用顶崩）。
   for (const prefix of ['/api/focus-board', '/focus-board']) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
     // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。

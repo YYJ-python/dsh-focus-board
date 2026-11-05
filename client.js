@@ -24,9 +24,7 @@
  * far the browser actually got.
  */
 
-if (!window.__dshFocusBoardBooted) {
-  window.__dshFocusBoardBooted = true;
-  window.__ModuleLoader__.load({
+window.__ModuleLoader__.load({
   id: '@local/dsh-focus-board',
   factory(require) {
     const React = require('react');
@@ -8140,5 +8138,4 @@ if (!window.__dshFocusBoardBooted) {
       },
     };
   },
-  });
-}
+});
