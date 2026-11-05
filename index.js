@@ -2526,7 +2526,7 @@ function machinePrompt(item) {
   const stallNote = item.stall && textOf(item.stall.note);
   if (stallNote) lines.push(`已知卡点：${stallNote}`);
   // 依赖项的真实状态：过期结论最大的来源
-  for (const row of dependencyLinesOf(item, board)) lines.push(row);
+  for (const row of dependencyLinesOf(item)) lines.push(row);
   const next = textOf(item.next);
   lines.push(next ? `下一步：${next}` : '下一步：先 focus list 核对账本，再决定下一步。');
   if (Number(item.rounds || 0) > 0) lines.push(`这是自动持续推进的第 ${Number(item.rounds) + 1} 轮。`);
@@ -2667,6 +2667,7 @@ function rejudgePromptOf(item, board) {
   if (doneSteps.length) lines.push(`已完成步骤：${doneSteps.join('、').slice(0, 200)}`);
   const stallNote = item.stall && textOf(item.stall.note);
   if (stallNote) lines.push(`已知卡点：${stallNote}`);
+  for (const row of dependencyLinesOf(item, board)) lines.push(row);
   lines.push('要求：');
   lines.push('1) 先读现在的代码与文档（必要时 git log），确认这条是否仍然成立、有没有被后续改动间接覆盖；');
   if (closed) {
@@ -3092,7 +3093,12 @@ function panelPayload() {
 function boardRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
-  return sendJson(res, 200, panelPayload());
+  try {
+    return sendJson(res, 200, panelPayload());
+  } catch (error) {
+    // 面板整块塌掉时把真实原因吐出来，别让人对着 400 猜。
+    return sendJson(res, 500, { error: String((error && error.message) || error), stack: String((error && error.stack) || '').slice(0, 900) });
+  }
 }
 
 /**
