@@ -3233,6 +3233,28 @@ function boardUiHtml() {
   ].join('\n');
 }
 
+/**
+ * 把本包自己的 client.js 原样送到页面（不经过 clientModules 的插件表）。
+ * 只读本地文件、只认本机回环，不引入任何外部依赖。
+ */
+function clientBootRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  let body = '';
+  try {
+    body = fs.readFileSync(path.join(here, 'client.js'), 'utf8');
+  } catch (error) {
+    res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+    return res.end(`// client.js 读不到：${String((error && error.message) || error)}`);
+  }
+  res.writeHead(200, {
+    'content-type': 'text/javascript; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
 function boardUiRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const body = boardUiHtml();
@@ -7868,12 +7890,26 @@ export function apply(ctx) {
   // Two aliases per endpoint. `/api/...` is the family the browser page already
   // reaches with its own credentials (same one dsh-switchman uses); the bare path
   // is reachable from a plain local probe, which is what verifies the handler.
+  // 页面 index 里插入一次 script：插件表不收本插件时，页面直接把这半拉起来。
+  // 加了 __dshFocusBoardBooted 守卫，插件表将来收录了我们也不会注册两遍。
+  ctx.effect(() =>
+    ctx.webServer.tapIndex((html) => {
+      const tag = '<script src="/focus-board/client.js"></script>';
+      if (typeof html !== 'string' || html.includes('/focus-board/client.js')) return html;
+      const at = html.lastIndexOf('</head>');
+      return at < 0 ? `${tag}${html}` : `${html.slice(0, at)}${tag}${html.slice(at)}`;
+    }),
+  );
+
   for (const prefix of ['/api/focus-board', '/focus-board']) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
     // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ui`, handler: boardUiRoute }));
     // 诊断口：客户端插件为什么没加载（读宿主 clientModules 的 boot graph）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/clientdiag`, handler: clientDiagRoute }));
+    // 客户端半边的「自带装载通道」：插件表没收录本插件时（clientModules.graph() 里 82 条
+    // 至今没有我们），由宿主自己把这个文件按 script 送到页面里，见下方 tapIndex。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/client.js`, handler: clientBootRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/item`, handler: itemRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/loop`, handler: loopRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grants`, handler: grantRoute }));
