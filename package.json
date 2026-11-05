@@ -1,6 +1,6 @@
 {
   "name": "dsh-focus-board",
-  "version": "0.91.0",
+  "version": "0.91.1",
   "type": "module",
   "description": "Cross-session task ledger for DeepSeek Harness: one item per request, an accordion strip above the composer, unfinished items injected into every step, staleness review, choices that learn your habits, a grant ledger, blind-work backfill, and a scheduler that re-judges only when a new AI answer actually mentions an item. · 跨会话焦点账本：每条请求一条焦点、输入框上方条带、未收尾项每步注入、过期复核、选择题学习惯、授权台账、盲操作回填，以及只认「新增 AI 回答」的重新判断调度。",
   "license": "MIT",

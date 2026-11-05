@@ -8110,26 +8110,35 @@ window.__ModuleLoader__.load({
 
         // 全局入口：焦点台是跨会话 / 跨工作台的，按望月要求挪到「上下文洞察」「自动化任务」
         // 那一排（sidebar.panellist），并在 main 里占据自己的整块面板，而不是挂在某个对话的页签里。
-        ctx.slots.inject('sidebar.panellist', () =>
+        /** 单个座位挂不上不能让整条 apply 抛错 —— 一抛就是「entry 没激活 → 启动顶崩」。 */
+        const mount = (slot, factory) => {
+          try {
+            ctx.slots.inject(slot, factory);
+          } catch (error) {
+            diag({ event: 'slot-inject-error', slot, message: String((error && error.message) || error) });
+          }
+        };
+
+        mount('sidebar.panellist', () =>
           ctx.slots.register(
             { name: 'sidebar.panellist', id: 'dsh-focus-board', order: 30, label: '焦点台' },
             (props) => h(FocusIcon, props),
           ),
         );
 
-        ctx.slots.inject('main', () =>
+        mount('main', () =>
           ctx.slots.register({ name: 'main', key: 'dsh-focus-board' }, (props) => safeRender('main', props, FocusPanel)),
         );
 
         // The quick strip above the composer.
         // 焦点台公告：整框架最上方的状态带，回答「后台正在干啥」。
-        ctx.slots.inject('shell.overlay', () =>
+        mount('shell.overlay', () =>
           ctx.slots.register(
             { name: 'shell.overlay', id: 'dsh-focus-board-announce', order: 5 },
             () => safeRender('announce', {}, FocusAnnouncement),
           ),
         );
-        ctx.slots.inject('conversation.input.dock', () =>
+        mount('conversation.input.dock', () =>
           ctx.slots.register(
             { name: 'conversation.input.dock', id: 'dsh-focus-board-strip', order: 20 },
             (props) => safeRender('dock', props, FocusStrip),
