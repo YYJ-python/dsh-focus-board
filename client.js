@@ -7145,6 +7145,10 @@ if (!window.__dshFocusBoardBooted) {
             const sid = await ensureSessionId(entry);
             await sendIntoSession(props, { ...entry, sessionId: sid }, text);
             diag({ event: 'rejudge-send', id: entry.id, ok: true });
+            // 点完就缩回：卡片立刻收成一行（只剩标题 + 「⟳ 判断中」），把版面让给别的焦点。
+            // 之前只有「发送」会收，重新判断不会——人点了看不到变化，还以为没生效（望月 2026-11-05）。
+            setOpened((prev) => ({ ...prev, [entry.id]: false }));
+            setExpandedId('');
             // 回写时间戳：同一个对话变动只触发一次，不会反复发
             postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
             setBusy(sid, entry.id);
