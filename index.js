@@ -8073,7 +8073,12 @@ function directionDiscovery(board, cfg, now = Date.now()) {
   const cursor = Number(raw.discoverCursor || 0);
   const fresh = pool.filter((entry) => Number(entry.at || 0) > cursor);
   // 全量人话（含被方向接住的）：用来找「反复出现却被分散吸收」的规律。
-  const utterPool = (Array.isArray(raw.utterances) ? raw.utterances : []).filter(
+  // 老账本没有 utterances（这个字段是 2026-11-06 才加的）：用 unmatched 兜底，
+  // 别让「过去被提过、却没被接住」的历史在升级后凭空消失。
+  const utterSource = Array.isArray(raw.utterances) && raw.utterances.length
+    ? raw.utterances
+    : (Array.isArray(raw.unmatched) ? raw.unmatched.map((row) => ({ ...row, directionId: '' })) : []);
+  const utterPool = utterSource.filter(
     (entry) => entry && now - Number(entry.at || 0) < DISCOVER_WINDOW_MS && textOf(entry.text) && !isSystemishText(entry.text),
   );
   const freshUtter = utterPool.filter((entry) => Number(entry.at || 0) > cursor);
