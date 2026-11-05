@@ -86,7 +86,8 @@ const RULES = `## 焦点台（Focus Board）
 26. **机机条目（lane:'auto'）不许向人要东西**：大方向派出来的活只有三种结局 —— 继续、停下等某个条件、放弃（drop）。**不要建选择题 / 澄清题，不要写「等你授权」，不要把它转成人的待办。** 碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就换一条不需要授权的路子；换不了就停在那里写清「绕不过什么」，别来问人。人的介入只发生在写大方向和按刹车的时候。
 27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
 28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。
-29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。`;
+29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。
+30. **别架空大方向**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验，然后只回一句「已收进 f-N，归 d-X 推进」。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在机机页会置顶显示，机器推进时要优先回它，做完写 conclusion（人靠它看进度）。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -2750,6 +2751,11 @@ function panelPayload() {
         title: item.title,
         status: item.status,
         directionId: item.directionId || '',
+        // 人提的活要认得出：机机页会把它们置顶并换一种写法呈现。
+        origin: textOf(item.origin) || 'machine',
+        humanAsk: textOf(item.humanAsk).slice(0, 600),
+        intakeVia: textOf(item.intakeVia),
+        stallNote: textOf(item.stallNote).slice(0, 160),
         next: textOf(item.next).slice(0, 200),
         progress: planProgress(item.plan),
         rounds: Number(run.autoRounds || 0),
@@ -5925,6 +5931,195 @@ function directionWorkspace(dir) {
   return configText('arrayRoot') || process.cwd();
 }
 
+/* ------------------------------------------------------------------ */
+/* 人提的方向内问题（v0.78）：不许架空大方向。                            */
+/*                                                                     */
+/* 两条入口，落到同一张形状上（lane=auto + origin=human）：               */
+/*  ① 人在大方向卡片里直接填「我有个具体问题」；                          */
+/*  ② 人在对话里随口提，焦点台从会话记录里截流（只认人类填的关键词）。     */
+/* 它们在机机页单独置顶呈现 —— 人提的不能被机器自己吞掉。                 */
+/* ------------------------------------------------------------------ */
+
+const INTAKE_SCAN_MS = 5 * 60 * 1000;
+const INTAKE_HASH_MAX = 120;
+const INTAKE_SESSION_MAX = 12;
+
+/** 方向的关键词：人类自己填的 tags；空了就只认「写了 d-X」或「标题整串」。 */
+function directionTags(dir) {
+  const own = Array.isArray(dir && dir.tags) ? dir.tags : [];
+  return [...new Set(own.map((tag) => textOf(tag).toLowerCase()).filter((tag) => tag.length >= 2))].slice(0, 20);
+}
+
+/** 这句话属于哪条大方向？给了 tags 就按 tags 打分；没给就只能靠显式 id / 标题命中。 */
+function matchDirection(dirs, text) {
+  const t = textOf(text).toLowerCase();
+  if (!t) return null;
+  let best = null;
+  for (const dir of dirs) {
+    if (!dir.enabled) continue;
+    const tags = directionTags(dir);
+    const hits = tags.filter((tag) => t.includes(tag));
+    const idHit = new RegExp(`(^|[^a-z0-9])${dir.id}([^0-9]|$)`, 'i').test(t);
+    const title = textOf(dir.title).toLowerCase();
+    const titleHit = title.length >= 4 && t.includes(title);
+    const score = (idHit ? 10 : 0) + (titleHit ? 5 : 0) + hits.length;
+    if (!score) continue;
+    if (!best || score > best.score) best = { dir, score, hits, idHit, titleHit };
+  }
+  return best;
+}
+
+/** 建一条「人提的」机机条目：它归机器推进，但在机机页按人的问题来呈现。 */
+function createIntakeItem(board, dir, text, via, now, sessionId) {
+  const ask = textOf(text).trim().slice(0, 1200);
+  if (!ask) return null;
+  board.seq = Number(board.seq || 0) + 1;
+  const item = {
+    id: `f-${board.seq}`,
+    title: ask.replace(/\s+/g, ' ').slice(0, 70),
+    intent: ask,
+    status: 'open',
+    sessionId: textOf(sessionId),
+    createdAt: now,
+    updatedAt: now,
+    lane: 'auto',
+    directionId: dir.id,
+    origin: 'human',
+    intakeVia: via,
+    humanAsk: ask,
+    stall: 'machine',
+    stallNote: '人提的具体问题，等机器的一轮',
+    next: '先按这句原话把问题定位到具体页面/文件，再改、再验；做完把结论写进 conclusion（人会在机机页看这一条）',
+    plan: [
+      { title: '按人这原话定位到具体页面 / 文件', state: 'todo' },
+      { title: '改 + 只读自证（build / 单测 / 截图）', state: 'todo' },
+      { title: '把结论写回本条（done 或 blocked + 障碍点）', state: 'todo' },
+    ],
+    notes: [
+      {
+        at: now,
+        text: `人提的（${via === 'chat' ? '对话里提的，被焦点台截流' : '在大方向面板里填的'}）：${ask.slice(0, 400)}`,
+      },
+    ],
+    revives: 0,
+  };
+  board.items.push(item);
+  if (board.items.length > MAX_ITEMS) board.items = board.items.slice(-MAX_ITEMS);
+  return item;
+}
+
+function intakeState(board) {
+  const raw = board && board.sched && typeof board.sched === 'object' ? board.sched.intake : null;
+  const state = raw && typeof raw === 'object' ? raw : {};
+  return {
+    at: Number(state.at || 0),
+    // 每条会话看到第几个 seq 了 —— 只处理比它新的人话，避免每次重扫都重复收。
+    cursor: state.cursor && typeof state.cursor === 'object' ? state.cursor : {},
+    hashes: Array.isArray(state.hashes) ? state.hashes : [],
+    log: Array.isArray(state.log) ? state.log : [],
+  };
+}
+
+/** 是不是「人自己说的那句」：插件注入、运行时上下文、系统提示都不算。 */
+function isHumanPromptText(text) {
+  const t = textOf(text).trim();
+  if (t.length < 6) return false;
+  if (PLUGIN_MARKS.some((mark) => t.includes(mark))) return false;
+  if (/^【(大方向|焦点台|机机|人工)/.test(t)) return false;
+  if (/^The working directory changed/.test(t)) return false;
+  if (t.includes('## 焦点台') || t.includes('协作偏好')) return false;
+  return true;
+}
+
+/** 一条会话尾部里「人自己发的」提示词（带 seq 与时间）。 */
+function humanPromptsOf(sessionId, sinceSeq) {
+  const file = sessionFiles().get(sessionId);
+  if (!file) return [];
+  const out = [];
+  for (const line of transcriptTailLines(file, 512 * 1024)) {
+    if (!line) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (rec.type !== 'agent/inbox/spliced') continue;
+    const seq = Number(rec.seq || 0);
+    if (seq <= sinceSeq) continue;
+    const inserted = rec.data && Array.isArray(rec.data.inserted) ? rec.data.inserted : [];
+    if (!inserted.length) continue;
+    // 只看第一段：后面的是运行时上下文（带着全账本表格，关键词全在里面，一命中就误收）。
+    const head = textOf(messageSpeech(inserted[0]).text).trim();
+    if (!isHumanPromptText(head)) continue;
+    out.push({ seq, at: Number(rec.time || 0), text: head });
+  }
+  return out;
+}
+
+/**
+ * 截流一轮：把「人在对话里提的、命中某条方向关键词」的话收成机机条目。
+ * 五条防误收：只认人填的 tags / 显式 d-X / 标题整串；一句话只收一次（哈希去重）；
+ * 只扫最近两天有动静的会话；插件注入与运行时上下文一律跳过；每条方向积压满额就不再收。
+ */
+function intakeScan(board, now = Date.now()) {
+  const state = intakeState(board);
+  if (now - state.at < INTAKE_SCAN_MS) return { created: [], state };
+  const dirs = normalizeDirections(board.directions).filter((dir) => dir.enabled && dir.cwd);
+  const created = [];
+  const cursor = { ...state.cursor };
+  let hashes = state.hashes.slice();
+  if (dirs.length) {
+    const openByDirection = new Map();
+    for (const item of board.items) {
+      if (item.lane !== 'auto' || !OPEN_STATUSES.has(item.status)) continue;
+      openByDirection.set(item.directionId || '', Number(openByDirection.get(item.directionId || '') || 0) + 1);
+    }
+    const recent = [];
+    for (const [sid, file] of sessionFiles()) {
+      try {
+        const stat = fs.statSync(file);
+        if (now - stat.mtimeMs > 2 * DAY_MS) continue;
+        recent.push({ sid, file, mtime: stat.mtimeMs });
+      } catch (error) {
+        /* 读不到就跳过 */
+      }
+    }
+    recent.sort((a, b) => b.mtime - a.mtime);
+    for (const entry of recent.slice(0, INTAKE_SESSION_MAX)) {
+      const since = Number(cursor[entry.sid] || 0);
+      let prompts = [];
+      try {
+        prompts = humanPromptsOf(entry.sid, since);
+      } catch (error) {
+        continue;
+      }
+      if (!prompts.length) continue;
+      cursor[entry.sid] = Math.max(since, ...prompts.map((prompt) => prompt.seq));
+      for (const prompt of prompts) {
+        const hit = matchDirection(dirs, prompt.text);
+        if (!hit) continue;
+        if (Number(openByDirection.get(hit.dir.id) || 0) >= AUTO_ITEMS_PER_DIRECTION) continue;
+        const hash = `${hit.dir.id}:${prompt.text.replace(/\s+/g, '').slice(0, 80)}`;
+        if (hashes.includes(hash)) continue;
+        const item = createIntakeItem(board, hit.dir, prompt.text, 'chat', now, entry.sid);
+        if (!item) continue;
+        hashes = [...hashes, hash].slice(-INTAKE_HASH_MAX);
+        openByDirection.set(hit.dir.id, Number(openByDirection.get(hit.dir.id) || 0) + 1);
+        created.push({ itemId: item.id, directionId: hit.dir.id, why: hit.hits.slice(0, 3).join('、') || hit.dir.id });
+      }
+    }
+  }
+  const next = {
+    at: now,
+    cursor,
+    hashes,
+    log: [...created.map((entry) => ({ at: now, ...entry })), ...state.log].slice(0, 40),
+  };
+  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), intake: next };
+  return { created, state: next };
+}
+
 function normalizeDirections(raw) {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -5940,6 +6135,12 @@ function normalizeDirections(raw) {
       // 两者不一致就说明换过目录，旧会话不能复用（会话的 cwd 建的时候就定死了）。
       cwd: textOf(entry.cwd).slice(0, 300),
       hostSessionCwd: textOf(entry.hostSessionCwd).slice(0, 300),
+      // 关键词：焦点台靠它把「人在对话里随口提的方向内问题」截流进这条方向。
+      // 只认人写下来的词，不靠推断 —— 猜错了就是误收，比漏收更烦人。
+      tags: (Array.isArray(entry.tags) ? entry.tags : [])
+        .map((tag) => textOf(tag).slice(0, 20))
+        .filter(Boolean)
+        .slice(0, 20),
       sessionId: textOf(entry.sessionId),
       hostSessionId: textOf(entry.hostSessionId),
       createdAt: Number(entry.createdAt || 0),
@@ -6203,6 +6404,7 @@ function composeDirectionPrompt(dir, now) {
     '',
     '——',
     '本轮按这个顺序做，别跳步：',
+    '0. 先看机机页里有没有标着「人提的」条目（origin:\'human\'）：那是人自己写下的具体问题，优先于你自己新派的活。做完必须写 conclusion —— 他就靠这一条看进度。',
     '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
     '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
     `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板，也不许向人要东西** —— 不要建 kind:'choice' / 'clarify'，不要在条目里写「等你授权」。碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就绕开：换一条不需要授权的实现路径；绕不过就把这条标成停下并写清「绕不过什么」，然后去做别的。别来问我。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
@@ -6229,6 +6431,7 @@ function publicDirections(board, now = Date.now()) {
       cwd: dir.cwd,
       cwdState: dir.cwd ? workspaceCheck(dir.cwd) : { ok: false, path: '', reason: '还没有指定工作空间' },
       hostSessionCwd: dir.hostSessionCwd,
+      tags: dir.tags,
       sessionId: dir.sessionId,
       hostSessionId: dir.hostSessionId,
       createdAt: dir.createdAt,
@@ -6357,6 +6560,11 @@ async function directionRoute(req, res) {
     dir.prompt = prompt;
     dir.schedule = normalizeDirectionSchedule(body.schedule);
     dir.sessionId = textOf(body.sessionId) || dir.sessionId || '';
+    // 关键词：逗号 / 顿号 / 空格分开都认；一个都没填就等于「不截流」，只能显式写 d-X。
+    if (body.tags !== undefined) {
+      const raw = Array.isArray(body.tags) ? body.tags : String(body.tags || '').split(/[,，、;；\s]+/);
+      dir.tags = raw.map((tag) => textOf(tag).slice(0, 20)).filter(Boolean).slice(0, 20);
+    }
     // 换了目录就丢掉旧宿主会话：会话的 cwd 是 create 时定死的，复用等于继续卡住。
     if (textOf(dir.cwd) !== cwdCheck.path) {
       dir.hostSessionId = '';
@@ -6380,6 +6588,17 @@ async function directionRoute(req, res) {
 
   const dir = dirs.find((entry) => entry.id === textOf(body.id));
   if (!dir) return sendJson(res, 404, { error: 'unknown direction' });
+
+  if (action === 'intake') {
+    // 人在卡片里填「我有个具体问题」：直接收成这条方向的机机条目，不走对话。
+    const ask = textOf(body.text).trim().slice(0, 1200);
+    if (ask.length < 4) return sendJson(res, 400, { error: '写具体一点：哪个页面 / 哪个操作 / 什么现象' });
+    const item = createIntakeItem(board, dir, ask, 'panel', now, textOf(body.sessionId));
+    if (!item) return sendJson(res, 400, { error: '没建出条目' });
+    saveBoard(board);
+    logAction(board, 'human', 'direction-intake', { directionId: dir.id, itemId: item.id });
+    return reply({ itemId: item.id });
+  }
 
   if (action === 'probe') {
     // 工作空间体检：真的在这个目录里建一个会话、真的跑一条命令，再把过程摊开给人看。
@@ -6522,6 +6741,9 @@ function schedCfg(board) {
     // 新增回答检测的进度（每条焦点看到第几条回答）与上一轮扫描结果。
     seen: raw.seen && typeof raw.seen === 'object' ? raw.seen : {},
     scan: raw.scan && typeof raw.scan === 'object' ? raw.scan : null,
+    // 截流进度（每条会话看到第几个 seq + 已收过哪些话的哈希）。不放进这里就会被
+    // saveSched 的 {...cfg} 抹掉 —— 这是「账本顶层字段别只认老的几个」那个坑的同一个形状。
+    intake: raw.intake && typeof raw.intake === 'object' ? raw.intake : null,
     mode: activity.mode,
     modeLabel: activity.mode === 'collab' ? '人机协同' : '人类休息（自主推进）',
     lastSessionAt: activity.lastSessionAt,
@@ -6550,6 +6772,17 @@ function schedTick(now = Date.now()) {
     }
   }
   const open = board.items.filter((item) => isOpen(item));
+  // 截流：人这两分钟里在对话中提的、命中方向关键词的话，先收成机机条目。
+  // 放在扫描之前：这一轮就能把它们排进机器队列，人不用等到下一小时。
+  let intake = { created: [], state: null };
+  try {
+    intake = intakeScan(board, now);
+  } catch (error) {
+    intake = { created: [], state: null };
+  }
+  for (const entry of intake.created) {
+    logAction(board, 'scheduler', 'intake', entry);
+  }
   // 回答扫描比「盘点」便宜得多（warm 状态 2ms/会话），但也没必要每 60 秒全量扫一遍。
   const scanAt = Number((board.sched && board.sched.scanAt) || 0);
   const needScan = now - scanAt >= SCAN_EVERY_MS;
@@ -6680,6 +6913,8 @@ function schedTick(now = Date.now()) {
       autoDay,
       autoAt: autoReport ? now : autoAt,
       lastDirectionAt,
+      // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
+      intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
       ...extra,
     };
     saveBoard(board);

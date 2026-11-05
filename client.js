@@ -4390,6 +4390,14 @@ window.__ModuleLoader__.load({
         }
         index.get(key).items.push(item);
       }
+      // 人提的活单独置顶：机器自己派的可以排队，人自己写下来的问题不能被埋进几十条里。
+      // 排序按「该看的先看」：受阻 > 在跑 > 其它，同档按最近动静。
+      const humanItems = list
+        .filter((item) => item.origin === 'human')
+        .sort((a, b) => {
+          const rank = (item) => (item.status === 'blocked' ? 0 : item.status === 'open' || item.status === 'doing' ? 1 : 2);
+          return rank(a) - rank(b) || Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+        });
 
       const act = async (item, payload, note) => {
         setBusy(item.id);
@@ -4433,7 +4441,131 @@ window.__ModuleLoader__.load({
             { style: { marginTop: 6 } },
             '它不会来找你要授权，也不会叫你拍板。卡住时只有三种结局：自己重试、停下等某个条件、放弃这条路径（停下来的原因写在卡片上）。',
           ),
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '标着「🙋 人提的」是**你自己**写下的具体问题（在大方向卡片里填的，或你在对话里提到、被关键词识别后收进来的）。它们置顶显示、机器优先处理；做完了结论会写在卡片上。',
+          ),
         ),
+        humanItems.length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+              h(
+                'div',
+                {
+                  style: {
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: 'var(--dsw-alias-label-primary)',
+                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                    paddingBottom: 4,
+                  },
+                },
+                `🙋 你提的具体问题 · ${humanItems.length} 条（机器优先处理）`,
+              ),
+              ...humanItems.map((item) => {
+                const progress = item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total} 步` : '还没拆步';
+                const blocker = item.status === 'blocked' ? item.stallNote || (item.loop && item.loop.why) || '受阻' : '';
+                return h(
+                  'div',
+                  {
+                    key: `human-${item.id}`,
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      padding: '10px 12px',
+                      borderRadius: 10,
+                      border: `1px solid ${item.status === 'blocked' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
+                      background: 'var(--dsw-alias-bg-layer-1)',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                    h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
+                    h('span', { style: { fontSize: 12, fontWeight: 600 } }, labelOf(item.directionId)),
+                    h(
+                      'span',
+                      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                      `${item.status} · 第 ${item.rounds || 0}/${6} 轮 · ${progress}`,
+                    ),
+                    h(
+                      'span',
+                      {
+                        style: {
+                          fontSize: 11,
+                          marginLeft: 'auto',
+                          color: item.loop && item.loop.ok ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-warn-primary)',
+                        },
+                      },
+                      blocker ? `障碍点：${blocker}` : item.loop && item.loop.ok ? '机器在推你这条' : `停在：${(item.loop && item.loop.why) || '未知'}`,
+                    ),
+                  ),
+                  h(
+                    'div',
+                    {
+                      style: {
+                        fontSize: 12,
+                        lineHeight: 1.55,
+                        whiteSpace: 'pre-wrap',
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: 'var(--dsw-alias-bg-base)',
+                        border: '1px solid var(--dsw-alias-border-l1)',
+                        color: 'var(--dsw-alias-label-primary)',
+                      },
+                    },
+                    `你原话：${item.humanAsk || item.title}`,
+                  ),
+                  item.next
+                    ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, `它接下来要做：${item.next}`)
+                    : null,
+                  item.lastAnswer
+                    ? h(
+                        'div',
+                        { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } },
+                        `它最后一轮说：${item.lastAnswer}`,
+                      )
+                    : null,
+                  h(
+                    'div',
+                    { style: { display: 'flex', gap: 8 } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        onClick: () => setTraceOf(traceOf === item.id ? '' : item.id),
+                        style: { ...BUTTON_STYLE, fontWeight: 600 },
+                      },
+                      traceOf === item.id ? '收起全貌' : '看全貌',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy === item.id,
+                        onClick: () => act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
+                        style: BUTTON_STYLE,
+                      },
+                      '⏸ 叫停这条',
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy === item.id,
+                        onClick: () => act(item, { id: item.id, lane: 'human' }, `${item.id} 已收回人工车道`),
+                        style: BUTTON_STYLE,
+                      },
+                      '收回人工',
+                    ),
+                  ),
+                );
+              }),
+            )
+          : null,
         groups.length
           ? h(
               'div',
@@ -4475,6 +4607,21 @@ window.__ModuleLoader__.load({
                         { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                         h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
                         h('span', { style: { fontSize: 13, fontWeight: 600 } }, item.title),
+                        item.origin === 'human'
+                          ? h(
+                              'span',
+                              {
+                                style: {
+                                  fontSize: 10,
+                                  padding: '0 6px',
+                                  borderRadius: 999,
+                                  border: '1px solid var(--dsw-alias-brand-primary)',
+                                  color: 'var(--dsw-alias-brand-primary)',
+                                },
+                              },
+                              '🙋 人提的',
+                            )
+                          : null,
                         h(
                           'span',
                           { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
@@ -4495,6 +4642,24 @@ window.__ModuleLoader__.load({
                           item.loop && item.loop.ok ? '机器在推' : `停在：${(item.loop && item.loop.why) || '未知'}`,
                         ),
                       ),
+                      item.humanAsk
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                fontSize: 12,
+                                lineHeight: 1.55,
+                                whiteSpace: 'pre-wrap',
+                                padding: '6px 8px',
+                                borderRadius: 6,
+                                background: 'var(--dsw-alias-bg-base)',
+                                border: '1px solid var(--dsw-alias-border-l1)',
+                                color: 'var(--dsw-alias-label-primary)',
+                              },
+                            },
+                            `你原话：${item.humanAsk}`,
+                          )
+                        : null,
                       item.next
                         ? h(
                             'div',
@@ -5443,6 +5608,11 @@ window.__ModuleLoader__.load({
       const [traceOf, setTraceOf] = React.useState('');
       // 工作空间体检：真建一个会话、真跑一句命令，过程直接摊在这张卡下面。
       const [probe, setProbe] = React.useState(null);
+      // 识别关键词：人在对话里提到这些词时，那句话会被截流进这条方向。
+      const [tags, setTags] = React.useState('');
+      // 人提的具体问题：展开哪张卡的输入框 + 正在写的内容。
+      const [askOpen, setAskOpen] = React.useState('');
+      const [askText, setAskText] = React.useState('');
       const say = props.say || (() => {});
       const refresh = props.refresh || (() => {});
 
@@ -5480,6 +5650,7 @@ window.__ModuleLoader__.load({
         setPrompt('');
         // 默认就给第一个候选（阵列工作区）：它的属主是我自己，shell 起得来。
         setCwd((workspaces[0] && workspaces[0].path) || '');
+        setTags('');
         setType('daily');
         setTime('00:00');
         setWeekdays([1]);
@@ -5490,6 +5661,7 @@ window.__ModuleLoader__.load({
         setTitle(dir.title || '');
         setPrompt(dir.prompt || '');
         setCwd(dir.cwd || '');
+        setTags(Array.isArray(dir.tags) ? dir.tags.join('，') : '');
         setType((dir.schedule && dir.schedule.type) || 'daily');
         setTime((dir.schedule && dir.schedule.time) || '00:00');
         setWeekdays((dir.schedule && dir.schedule.weekdays) || [1]);
@@ -5507,6 +5679,7 @@ window.__ModuleLoader__.load({
           title: title.trim(),
           prompt: prompt.trim(),
           cwd: cwd.trim(),
+          tags: tags.trim(),
           schedule: { type, time, weekdays, intervalMin },
           sessionId: props.sessionId || '',
         });
@@ -5653,6 +5826,25 @@ window.__ModuleLoader__.load({
               ),
             )
           : null,
+        h(
+          'label',
+          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+          '识别关键词（可选，逗号分隔）：你在对话里说到这些词，那句话会被自动收进这条方向',
+        ),
+        h('input', {
+          value: tags,
+          onChange: (event) => setTags(event.target.value),
+          placeholder: '例如：ui，页面，样式，对齐，九律',
+          style: {
+            padding: '6px 8px',
+            borderRadius: 6,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-base)',
+            color: 'var(--dsw-alias-label-primary)',
+            fontFamily: 'inherit',
+            fontSize: 12,
+          },
+        }),
         h(
           'div',
           { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
@@ -5811,6 +6003,78 @@ window.__ModuleLoader__.load({
             },
             dir.prompt || '（还没有提示词）',
           ),
+          (dir.tags || []).length
+            ? h(
+                'div',
+                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                `关键词：${(dir.tags || []).join('，')} —— 你在对话里说到它们，那句话会被自动收进这条方向`,
+              )
+            : null,
+          // 人提的具体问题：直接写在这里，收成机机条目由这条方向推 —— 不走对话。
+          askOpen === dir.id
+            ? h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+                h('textarea', {
+                  value: askText,
+                  onChange: (event) => setAskText(event.target.value),
+                  rows: 3,
+                  placeholder: '具体一点：哪个页面 / 哪个操作 / 什么现象 / 你希望变成什么样',
+                  style: {
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    background: 'var(--dsw-alias-bg-base)',
+                    color: 'var(--dsw-alias-label-primary)',
+                    fontFamily: 'inherit',
+                    fontSize: 12,
+                    resize: 'vertical',
+                  },
+                }),
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 8 } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      disabled: busy,
+                      onClick: async () => {
+                        if (askText.trim().length < 4) return say('写具体一点：哪个页面 / 什么现象');
+                        setBusy(true);
+                        const data = await postDirection({
+                          action: 'intake',
+                          id: dir.id,
+                          text: askText.trim(),
+                          sessionId: props.sessionId || '',
+                        });
+                        setBusy(false);
+                        if (!data) return say('没提交成功（Host 没重载？）');
+                        if (data.error) return say(data.error);
+                        setAskText('');
+                        setAskOpen('');
+                        say(`已收进机机页 ${data.itemId}，归「${dir.title}」推进；进度看「机机」页置顶那条`);
+                        refresh();
+                      },
+                      style: { ...BUTTON_STYLE, fontWeight: 600 },
+                    },
+                    '收进机机',
+                  ),
+                  h('button', { type: 'button', onClick: () => setAskOpen(''), style: BUTTON_STYLE }, '取消'),
+                ),
+              )
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => {
+                    setAskOpen(dir.id);
+                    setAskText('');
+                  },
+                  style: { ...BUTTON_STYLE, alignSelf: 'flex-start' },
+                },
+                '🙋 我有个具体问题（收进这条方向，不用在对话里追）',
+              ),
           h(
             'div',
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
