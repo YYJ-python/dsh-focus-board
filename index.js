@@ -7849,10 +7849,12 @@ function schedTick(now = Date.now()) {
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);
     if (rounds > 0 && generation <= lastGeneration) {
-      // 上一轮还没换来新回答：等。按间隔计时，等满两轮才判空转（不再每 tick 都 +1）。
+      // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
+      // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
       if (Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
-      if (!sentAt || now - sentAt <= 25 * 60 * 1000) continue;
+      const noAnswerWaitMs = isFastAuto(item) ? Math.max(120000, gapOf(item)) : 25 * 60 * 1000;
+      if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
       if (idle >= AUTO_IDLE_STOP) {
