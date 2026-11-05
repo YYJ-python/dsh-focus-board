@@ -3123,6 +3123,7 @@ function useBoard() {
       };
 
       const creed = (data && Array.isArray(data.creed) ? data.creed : []);
+      const maxims = (data && Array.isArray(data.maxims) ? data.maxims : []);
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
@@ -3161,10 +3162,38 @@ function useBoard() {
               ),
             )
           : null,
+        maxims.length
+          ? h(
+              'div',
+              {
+                style: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                },
+              },
+              h(
+                'div',
+                { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
+                '格言（判断歪了就看这几句）',
+              ),
+              ...maxims.map((entry, index) =>
+                h(
+                  'div',
+                  { key: `maxim-${index}`, style: { lineHeight: '20px', fontSize: 13 } },
+                  h('span', { style: { fontWeight: 600 } }, `${entry.name}：`),
+                  h('span', null, entry.line),
+                ),
+              ),
+            )
+          : null,
         h(
           'div',
           { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' } },
-          '上面三条是灵魂；下面是它的落地依据（目标 / 原则 / 禁区 / 当前阶段 / 成功标准）。这份大纲是**机器级**的：服务整个 DSH，换工作区也是同一份，与各仓的 AI_GUARD 无关。',
+          '上面是灵魂与格言；下面是它的落地依据（目标 / 原则 / 禁区 / 当前阶段 / 成功标准）。这份大纲是机器级的：服务整个 DSH，换工作区也是同一份，与各仓的 AI_GUARD 无关。',
         ),
         h(
           'div',
