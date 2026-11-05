@@ -1567,7 +1567,11 @@ async function ensureNativeDirection(dirId) {
   }
   if (dir.nativeScheduleId) {
     try {
-      if (svc && typeof svc.delete === 'function') await svc.delete({ id: dir.nativeScheduleId });
+      // delete 的请求体要同时带 sessionId 与 id（只给 id 会 schedule_not_found，旧任务删不掉 →
+      // 旧节奏继续按时触发，等于留下一条幽灵任务）。2026-11-05 实测：d-8 的 daily 任务就是这样残留的。
+      if (svc && typeof svc.delete === 'function') {
+        await svc.delete({ sessionId, id: dir.nativeScheduleId });
+      }
       logAction(loadBoard(), 'machine', 'direction-native-reschedule', {
         directionId: dirId,
         oldScheduleId: dir.nativeScheduleId,
