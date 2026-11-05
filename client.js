@@ -8205,9 +8205,11 @@ window.__ModuleLoader__.load({
     diag({ event: 'module-loaded' });
 
     return {
-      // `uiWorkspace` / `sessions` must be DECLARED: reading an uninjected Cordis service throws.
-      // `sessions` 是「把提示词直接送进那条会话」的通道（不跳转、不写草稿）。
-      inject: ['slots', 'uiWorkspace', 'sessions'],
+      // 只硬依赖 slots。uiWorkspace / sessions 用 getter 容错读取（下面 services 已经 try/catch 包住）：
+      // Cordis 的 inject 缺一个服务就整个 apply 不执行 —— 表现是「面板凭空消失、没有任何报错」。
+      // 2026-11-05 重启 DSH 客户端后焦点台整块不见了（宿主路由 200、账本完好、客户端插槽里没有我们），
+      // 就是这个形状：宁可少两个能力的降级，也不要整块不注册。
+      inject: ['slots'],
       apply(ctx) {
         const services = {
           get uiWorkspace() {
@@ -8228,6 +8230,15 @@ window.__ModuleLoader__.load({
 
         const seen = new Set();
 
+        /** 挂一个座位：某个座位挂不上，也要让其余座位活着（否则一次失败=整块消失）。 */
+        const mount = (slot, factory) => {
+          try {
+            ctx.slots.inject(slot, factory);
+          } catch (error) {
+            diag({ event: 'slot-inject-error', slot, message: String((error && error.message) || error) });
+          }
+        };
+
         const safeRender = (seat, props, Component) => {
           if (!seen.has(seat)) {
             seen.add(seat);
@@ -8243,26 +8254,26 @@ window.__ModuleLoader__.load({
 
         // 全局入口：焦点台是跨会话 / 跨工作台的，按望月要求挪到「上下文洞察」「自动化任务」
         // 那一排（sidebar.panellist），并在 main 里占据自己的整块面板，而不是挂在某个对话的页签里。
-        ctx.slots.inject('sidebar.panellist', () =>
+        mount('sidebar.panellist', () =>
           ctx.slots.register(
             { name: 'sidebar.panellist', id: 'dsh-focus-board', order: 30, label: '焦点台' },
             (props) => h(FocusIcon, props),
           ),
         );
 
-        ctx.slots.inject('main', () =>
+        mount('main', () =>
           ctx.slots.register({ name: 'main', key: 'dsh-focus-board' }, (props) => safeRender('main', props, FocusPanel)),
         );
 
         // The quick strip above the composer.
         // 焦点台公告：整框架最上方的状态带，回答「后台正在干啥」。
-        ctx.slots.inject('shell.overlay', () =>
+        mount('shell.overlay', () =>
           ctx.slots.register(
             { name: 'shell.overlay', id: 'dsh-focus-board-announce', order: 5 },
             () => safeRender('announce', {}, FocusAnnouncement),
           ),
         );
-        ctx.slots.inject('conversation.input.dock', () =>
+        mount('conversation.input.dock', () =>
           ctx.slots.register(
             { name: 'conversation.input.dock', id: 'dsh-focus-board-strip', order: 20 },
             (props) => safeRender('dock', props, FocusStrip),
