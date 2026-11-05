@@ -47,6 +47,13 @@ if (!window.__dshFocusBoardBooted) {
         style.textContent = [
           '.dsh-focus-board-panel .fb-scroll{scrollbar-width:none;-ms-overflow-style:none;}',
           '.dsh-focus-board-panel .fb-scroll::-webkit-scrollbar{width:0;height:0;display:none;}',
+          /* 推进中的卡片：微动态图标。行内 style 写不了 keyframes，只能挂在这里。 */
+          '@keyframes fb-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}',
+          '@keyframes fb-breathe{0%,100%{opacity:.35}50%{opacity:.9}}',
+          '.fb-spin{display:inline-block;animation:fb-spin 1.8s linear infinite;transform-origin:50% 50%;}',
+          '.fb-breathe{display:inline-block;animation:fb-breathe 2.2s ease-in-out infinite;}',
+          '.fb-pulling{transition:opacity .25s ease,filter .25s ease;}',
+          '@media (prefers-reduced-motion: reduce){.fb-spin,.fb-breathe{animation:none;}}',
         ].join('');
         document.head.appendChild(style);
       } catch {
@@ -456,6 +463,19 @@ if (!window.__dshFocusBoardBooted) {
       const { text, editing, busy, compact, sentAt, onChange, onToggleEdit, onReset, onSend, loop, lockWhy } = props;
       const label = '发给这条会话的提示词';
       const locked = typeof lockWhy === 'string' && lockWhy !== '';
+      // 卡上另一个写操作在跑：整张卡一起锁，连「发送」也不许叠进去。
+      const cardLocked = Boolean(props.cardLocked);
+      const cardLockWhy = typeof props.cardLockWhy === 'string' ? props.cardLockWhy : '';
+      const cardLockLabel = typeof props.cardLockLabel === 'string' ? props.cardLockLabel : '';
+      // 「停止连发」永远可点（它是刹车），其余情况三选一都真正禁用按钮。
+      const blocked = loop && loop.on ? false : busy || cardLocked || locked;
+      const blockWhy = busy
+        ? '正在发送，等这次返回再点'
+        : cardLocked
+          ? cardLockWhy || `正在执行「${cardLockLabel || '别的写入'}」，等它返回`
+          : locked
+            ? lockWhy
+            : '';
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 6, marginTop: 2 } },
@@ -470,6 +490,9 @@ if (!window.__dshFocusBoardBooted) {
           ? h('textarea', {
               value: text,
               rows: compact ? 3 : 5,
+              disabled: Boolean(blocked),
+              readOnly: Boolean(blocked),
+              title: blocked ? `${blockWhy}（这张卡已锁，先别改草稿）` : '改完点「发到这条会话」',
               onChange: (event) => onChange(event.target.value),
               style: {
                 width: '100%',
@@ -483,13 +506,17 @@ if (!window.__dshFocusBoardBooted) {
                 fontFamily: 'inherit',
                 fontSize: 12,
                 lineHeight: '18px',
+                opacity: blocked ? 0.55 : 1,
               },
             })
           : h(
               'div',
               {
-                onClick: onToggleEdit,
-                title: '点这里改提示词',
+                onClick: () => {
+                  if (blocked) return;
+                  onToggleEdit();
+                },
+                title: blocked ? `${blockWhy}（这张卡已锁，先别改草稿）` : '点这里改提示词',
                 style: {
                   display: compact ? '-webkit-box' : 'block',
                   WebkitLineClamp: compact ? 1 : 8,
@@ -499,7 +526,8 @@ if (!window.__dshFocusBoardBooted) {
                   whiteSpace: 'pre-wrap',
                   lineHeight: '18px',
                   color: 'var(--dsw-alias-label-secondary)',
-                  cursor: 'pointer',
+                  cursor: blocked ? 'not-allowed' : 'pointer',
+                  opacity: blocked ? 0.55 : 1,
                   padding: compact ? 0 : '6px 8px',
                   border: compact ? 'none' : '1px dashed var(--dsw-alias-border-l1)',
                   borderRadius: 8,
@@ -515,11 +543,9 @@ if (!window.__dshFocusBoardBooted) {
             'button',
             {
               type: 'button',
+              disabled: Boolean(blocked),
               onClick: () => {
-                if (locked) {
-                  onSend();
-                  return;
-                }
+                if (blocked) return;
                 if (!loop) {
                   onSend();
                   return;
@@ -532,8 +558,8 @@ if (!window.__dshFocusBoardBooted) {
                 if (loop.ok) loop.start();
                 else onSend();
               },
-              title: locked
-                ? `${lockWhy}（点一下只会提示，不会发）`
+              title: blocked
+                ? `${blockWhy}（按钮已禁用，点不动）`
                 : loop && loop.on
                   ? '停止这一条的自动推进'
                   : loop && loop.ok
@@ -544,28 +570,66 @@ if (!window.__dshFocusBoardBooted) {
                 border: `1px solid ${loop && loop.on ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
                 color: loop && loop.on ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)',
                 fontWeight: 600,
-                opacity: locked ? 0.45 : busy ? 0.6 : 1,
-                cursor: locked ? 'not-allowed' : busy ? 'default' : 'pointer',
+                opacity: blocked ? 0.45 : 1,
+                cursor: blocked ? 'not-allowed' : 'pointer',
               },
             },
             loop && loop.on
               ? `■ 停止自动推进（第 ${loop.round} 轮）`
               : busy
                 ? '发送中…'
-                : locked
-                  ? '▶ 发到这条会话（同对话在跑）'
-                  : loop && loop.ok
-                    ? '▶ 发到这条会话（之后自动接着推进）'
-                    : '▶ 发到这条会话',
+                : cardLocked
+                  ? `等待「${cardLockLabel || '当前动作'}」…`
+                  : locked
+                    ? '▶ 发到这条会话（同对话在跑）'
+                    : loop && loop.ok
+                      ? '▶ 发到这条会话（之后自动接着推进）'
+                      : '▶ 发到这条会话',
           ),
-          h('button', { type: 'button', onClick: onToggleEdit, style: BUTTON_STYLE }, editing ? '收起' : '✎ 改提示词'),
-          editing ? h('button', { type: 'button', onClick: onReset, style: BUTTON_STYLE }, '还原默认') : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              disabled: Boolean(blocked),
+              onClick: () => {
+                if (blocked) return;
+                onToggleEdit();
+              },
+              title: blocked ? `${blockWhy}（这张卡已锁，先别改草稿）` : editing ? '收起提示词' : '展开成可改的提示词',
+              style: {
+                ...BUTTON_STYLE,
+                opacity: blocked ? 0.45 : 1,
+                cursor: blocked ? 'not-allowed' : 'pointer',
+              },
+            },
+            editing ? '收起' : '✎ 改提示词',
+          ),
+          editing
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: Boolean(blocked),
+                  onClick: () => {
+                    if (blocked) return;
+                    onReset();
+                  },
+                  title: blocked ? `${blockWhy}（这张卡已锁，先别改草稿）` : '还原成账本给她算的默认提示词',
+                  style: {
+                    ...BUTTON_STYLE,
+                    opacity: blocked ? 0.45 : 1,
+                    cursor: blocked ? 'not-allowed' : 'pointer',
+                  },
+                },
+                '还原默认',
+              )
+            : null,
           sentAt
             ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `上次发出 ${agoText(sentAt)}`)
             : null,
         ),
-        locked
-          ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `🔒 ${lockWhy}`)
+        blocked && blockWhy
+          ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `🔒 ${blockWhy}`)
           : null,
       );
     }
@@ -614,7 +678,8 @@ if (!window.__dshFocusBoardBooted) {
         const body = cleanPromptBody(item, raw);
         const next = String(item.next || '').trim();
         const filler = body || (next ? `下一步：${next}` : '按账本上的下一步继续。');
-        return `【焦点 ${item.id}】${item.title}\n\n${filler}`;
+        const meta = [item.status || 'open', item.directionId || '无方向', item.kind || 'task'].join(' · ');
+        return `【焦点 ${item.id}】${item.title}\n（${meta}）\n\n${filler}`;
       };
 
       const textFor = (item) => {
@@ -631,7 +696,20 @@ if (!window.__dshFocusBoardBooted) {
         });
 
       const sendWith = async (item, rawText) => {
-        const text = String(rawText || '').trim();
+        const raw = String(rawText || '').trim();
+        // 两个小框（我做完了 / 我另有想法）发的是人的原话，之前裸发 —— 到对面只有
+        // 「我另有想法，按这个来：…」，没有 id/标题，AI 得猜是哪一条（2026-11-05 望月指出）。
+        // 这里统一补一段机器认得的抬头；已经带抬头的（大框走 composePrompt、或重发）不再重复加。
+        const text = raw.startsWith('【焦点 ')
+          ? raw
+          : [
+              `【焦点 ${item.id}】${item.title}`,
+              '',
+              '（这是人的新说法，**以这一段为准**：先把这一条的 next / plan 改写成它，再动手；不要照旧往下做）',
+              raw,
+              '',
+              `—— 只改 ${item.id} 这一条，不要顺手改别的条目。`,
+            ].join('\n');
         if (text === '') {
           say('提示词是空的，先写两句再发');
           return;
@@ -698,6 +776,10 @@ if (!window.__dshFocusBoardBooted) {
     function HumanReply(props) {
       const item = props.item || {};
       const prompts = item.humanPrompts;
+      // 卡上已有别的写入在跑 / 本身正在发送：两个「按这个发回」一起禁用。
+      const locked = Boolean(props.locked);
+      const lockWhy = String(props.lockWhy || '');
+      const blocked = Boolean(props.busy) || locked;
       const [done, setDone] = React.useState('');
       const [idea, setIdea] = React.useState('');
       React.useEffect(() => {
@@ -730,11 +812,24 @@ if (!window.__dshFocusBoardBooted) {
               'button',
               {
                 type: 'button',
-                disabled: props.busy,
-                onClick: () => props.onSend && props.onSend(value),
-                style: { ...BUTTON_STYLE, fontWeight: 600 },
+                disabled: blocked,
+                onClick: () => {
+                  if (blocked) return;
+                  if (props.onSend) props.onSend(value);
+                },
+                title: blocked
+                  ? props.busy
+                    ? '正在发送，等这次返回'
+                    : lockWhy || '这张卡有别的写入在跑，等它返回'
+                  : '把这段按提示词发回它的会话',
+                style: {
+                  ...BUTTON_STYLE,
+                  fontWeight: 600,
+                  opacity: blocked ? 0.45 : 1,
+                  cursor: blocked ? 'not-allowed' : 'pointer',
+                },
               },
-              props.busy ? '发送中…' : '按这个发回',
+              props.busy ? '发送中…' : locked ? '等上一个动作…' : '按这个发回',
             ),
             h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, hint),
           ),
@@ -764,6 +859,13 @@ if (!window.__dshFocusBoardBooted) {
         ),
         section('done', '① 我已经做完了（结果）', done, setDone, '做了什么、结果如何，补在框里'),
         section('idea', '② 我另有想法（不按原计划）', idea, setIdea, '写清改成什么，机器会先改写下一步'),
+        locked
+          ? h(
+              'div',
+              { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } },
+              `⏳ ${lockWhy || '这张卡有别的写入在跑'} —— 等它返回再发（避免两次写入互相覆盖）。`,
+            )
+          : null,
       );
     }
 
@@ -895,6 +997,77 @@ if (!window.__dshFocusBoardBooted) {
       return '';
     }
 
+    /* ---------------------------------------------------------------- */
+    /* 卡内互斥：一张焦点卡同一时刻只放一个写操作                          */
+    /* ---------------------------------------------------------------- */
+
+    /**
+     * 为什么要有：决策 / 回填 / 收尾 / 待定 / 复核 / 发送 / 重新判断 都是写账本的动作。
+     * 以前它们各自只管自己（有的连自己都不管）：点了「✓ 收尾」，在服务端返回之前
+     * 还能再点「⏸ 待定」或另一个选项 —— 两个互相矛盾的写入先后落账，人却被蒙在鼓里。
+     *
+     * 现在的规则：
+     *   1. 同一张卡同时只许一个写操作在跑，其余写入按钮立刻变灰并写明在等什么；
+     *   2. 判定用 Map 同步做 —— setState 要等下一帧，双击的第二下会抢在它前面；
+     *   3. Map 是模块级的：面板切走再回来、卡片重挂载，正在跑的写入仍然锁着。
+     */
+    const CARD_OP = new Map();
+
+    function cardOpOf(itemId) {
+      return (itemId && CARD_OP.get(itemId)) || null;
+    }
+
+    function beginCardOp(itemId, label) {
+      if (!itemId) return null;
+      const current = CARD_OP.get(itemId);
+      if (current) return current;
+      const op = { label, at: Date.now() };
+      CARD_OP.set(itemId, op);
+      LOOP.emit();
+      return op;
+    }
+
+    function endCardOp(itemId, label) {
+      const current = CARD_OP.get(itemId);
+      if (!current) return;
+      // 只让发起者解锁：万一期间被别的动作接手，不要误清别人的锁。
+      if (label && current.label !== label) return;
+      CARD_OP.delete(itemId);
+      LOOP.emit();
+    }
+
+    /**
+     * 「这条此刻正被推着走」——推进中的卡要变灰、自动折叠、不许展开，
+     * 把人的注意力让给真正等他动手的条目（望月 2026-11-05）。
+     *
+     * 只认四类能同时被两个座位拿到的证据，不猜：
+     *   1) 本页有写操作在途（CARD_OP，含发送 / 回填 / 决策 / 收尾 / 切待定 / 复核 / 连发）；
+     *   2) 本页「自动推进（连发）」正钉在这条上（LOOP.pin）；
+     *   3) 这条正在被重新判断（JUDGING，发出去到会话跑完之间）；
+     *   4) 宿主说它的会话 5 分钟内有动静（item.live）且不是「等你」的条目
+     *      —— 「等你」的条目哪怕刚有动静也必须可读可展开，否则人没法接着动手。
+     * 返回原因数组：空数组 = 没在推进。
+     */
+    function pullingReasons(item, loop) {
+      if (!item || !item.id) return [];
+      const reasons = [];
+      const op = cardOpOf(item.id);
+      if (op) reasons.push(`正在执行「${op.label}」`);
+      if (judgingOf(item.id)) reasons.push('正在重新判断');
+      const pinned = loop && loop.on && loop.pin === item.id;
+      if (pinned) reasons.push(`正在自动推进（第 ${Number(loop.round || 0) + 1} 轮）`);
+      const holder = busyOf(sessionOf(item));
+      if (holder && holder.itemId === item.id && !op && !pinned) reasons.push('这个对话正在推进它');
+      if (item.live && (item.tone || '') !== 'attention') reasons.push('它的会话 5 分钟内刚有动静');
+      return reasons;
+    }
+
+    /** 推进中卡片上统一的一句话：为什么点不动、在等什么。 */
+    function pullingHint(reasons) {
+      const why = (reasons || []).slice(0, 2).join('、');
+      return `${why || '它正在被推进'}：这张卡已锁住并折叠（防止两个动作叠在一起），等这一轮跑完自动放开`;
+    }
+
     async function pollUntil(pred, timeoutMs, stepMs) {
       const start = Date.now();
       for (;;) {
@@ -929,6 +1102,9 @@ if (!window.__dshFocusBoardBooted) {
     /** 连发的四种/五种终点：做完、卡在人、到上限、空转、出错。 */
     /** 连续零变化几轮才认定「它其实没在推进」。这不是轮数上限，是防空转。 */
     const SPIN_LIMIT = 5;
+
+    /** 卡内写操作的超时哨兵：网络卡住时用它把人从「永远在转圈」里放出来。 */
+    const SLOW_OP = Symbol('focus-board-slow-op');
 
     const STOP_KIND = {
       all_done: '全部做完',
@@ -1177,14 +1353,31 @@ if (!window.__dshFocusBoardBooted) {
           { style: { color: 'var(--dsw-alias-state-warn-primary)' } },
           '这一步的结果机器看不到，请逐项确认后再回填（别凭印象点「成功」）：',
         ),
+        props.locked
+          ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `🔒 ${props.lockWhy || '这张卡有别的动作在跑'}；勾选和输入先锁住，等它返回` )
+          : null,
         ...checklist.map((entry, index) =>
           h(
             'label',
-            { key: `check-${index}`, style: { display: 'flex', gap: 6, alignItems: 'baseline', cursor: 'pointer' } },
+            {
+              key: `check-${index}`,
+              title: props.locked ? props.lockWhy || '这张卡有别的动作在跑，等它返回' : '',
+              style: {
+                display: 'flex',
+                gap: 6,
+                alignItems: 'baseline',
+                cursor: props.locked ? 'not-allowed' : 'pointer',
+                opacity: props.locked ? 0.55 : 1,
+              },
+            },
             h('input', {
               type: 'checkbox',
               checked: passed.includes(entry),
-              onChange: () => toggle(entry),
+              disabled: Boolean(props.locked),
+              onChange: () => {
+                if (props.locked) return;
+                toggle(entry);
+              },
             }),
             h('span', null, entry),
           ),
@@ -1198,13 +1391,19 @@ if (!window.__dshFocusBoardBooted) {
               {
                 key: value,
                 type: 'button',
-                onClick: () => setStatus(value),
+                disabled: Boolean(props.locked),
+                onClick: () => {
+                  if (props.locked) return;
+                  setStatus(value);
+                },
+                title: props.locked ? props.lockWhy || '这张卡有别的动作在跑，等它返回' : '选这次回填的结果',
                 style: {
                   padding: '2px 10px',
                   borderRadius: 999,
-                  cursor: 'pointer',
+                  cursor: props.locked ? 'not-allowed' : 'pointer',
                   fontFamily: 'inherit',
                   fontSize: 12,
+                  opacity: props.locked ? 0.5 : 1,
                   border: `1px solid ${
                     status === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'
                   }`,
@@ -1219,8 +1418,13 @@ if (!window.__dshFocusBoardBooted) {
         h('input', {
           type: 'text',
           value: evidence,
+          disabled: Boolean(props.locked),
           placeholder: '证据：commit / 返回信息 / 一句话说明',
-          onChange: (event) => setEvidence(event.target.value),
+          title: props.locked ? props.lockWhy || '这张卡有别的动作在跑，等它返回' : '',
+          onChange: (event) => {
+            if (props.locked) return;
+            setEvidence(event.target.value);
+          },
           style: {
             padding: '4px 8px',
             borderRadius: 6,
@@ -1229,13 +1433,21 @@ if (!window.__dshFocusBoardBooted) {
             color: 'var(--dsw-alias-label-primary)',
             fontFamily: 'inherit',
             fontSize: 12,
+            opacity: props.locked ? 0.55 : 1,
           },
         }),
         h(
           'button',
           {
             type: 'button',
-            onClick: () => props.onSubmit({ result: status, passed, evidence }),
+            disabled: Boolean(props.locked),
+            onClick: () => {
+              if (props.locked) return;
+              props.onSubmit({ result: status, passed, evidence });
+            },
+            title: props.locked
+              ? props.lockWhy || '这张卡有别的写入在跑，等它返回再回填'
+              : '把这次人工执行的结果写进账本',
             style: {
               alignSelf: 'flex-start',
               padding: '3px 12px',
@@ -1245,10 +1457,11 @@ if (!window.__dshFocusBoardBooted) {
               color: 'var(--dsw-alias-label-primary)',
               fontFamily: 'inherit',
               fontSize: 12,
-              cursor: 'pointer',
+              opacity: props.locked ? 0.45 : 1,
+              cursor: props.locked ? 'not-allowed' : 'pointer',
             },
           },
-          '回填结果',
+          props.locked && props.busyLabel === '回填' ? '回填中…' : '回填结果',
         ),
       );
     }
@@ -1476,15 +1689,35 @@ if (!window.__dshFocusBoardBooted) {
       );
       const loop = useLoop();
 
+      /**
+       * 条带这边同样「一张卡一次只许一个动作」：点 ✓ 之后到账本返回之前，
+       * 这张卡的 ✓ / 展开 / 发送都点不动（以前 ✓ 没有任何在途状态，连点两下会写两次）。
+       * guard 用 ref 同步判定：双击的第二下抢在 setState 之前。
+       */
+      const stripGuardRef = React.useRef(new Set());
+      const [stripBusyId, setStripBusyId] = React.useState('');
       const finish = async (event, item) => {
         if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-        const next = await postItem({ id: item.id, status: 'done' });
-        diag({ event: 'finish', id: item.id, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          flash(`已把「${item.id}」标记收尾`);
-        } else {
-          flash(`收尾失败：「${item.id}」未能写入账本`);
+        if (stripGuardRef.current.has(item.id)) {
+          flash(`「${item.id}」正在收尾，等它返回（这张卡已锁）`);
+          return;
+        }
+        stripGuardRef.current.add(item.id);
+        setStripBusyId(item.id);
+        try {
+          const next = await postItem({ id: item.id, status: 'done' });
+          diag({ event: 'finish', id: item.id, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            flash(`已把「${item.id}」标记收尾`);
+          } else {
+            flash(`收尾失败：「${item.id}」未能写入账本`);
+          }
+        } catch (error) {
+          flash(`收尾失败：${String((error && error.message) || error)}`);
+        } finally {
+          stripGuardRef.current.delete(item.id);
+          setStripBusyId('');
         }
       };
 
@@ -1594,22 +1827,38 @@ if (!window.__dshFocusBoardBooted) {
           const progress =
             item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total}` : '';
           const badge = ownerBadge(item);
-          const expanded = expandedId === item.id;
+          // 推进中：整条变灰、不许展开、右上角换成微动态图标（望月 2026-11-05）。
+          const pulling = pullingReasons(item, loop);
+          if (stripBusyId === item.id) pulling.push('正在收尾');
+          const locked = pulling.length > 0;
+          const lockHint = pullingHint(pulling);
+          const expanded = !locked && expandedId === item.id;
           return h(
             'div',
             {
               key: item.id,
-              onClick: () => setExpandedId((prev) => (prev === item.id ? '' : item.id)),
-              title: expanded ? '点标题收起' : '点标题展开这一条（一次只展开一条）',
+              onClick: () => {
+                if (locked) {
+                  flash(lockHint);
+                  return;
+                }
+                setExpandedId((prev) => (prev === item.id ? '' : item.id));
+              },
+              title: locked ? lockHint : expanded ? '点标题收起' : '点标题展开这一条（一次只展开一条）',
+              className: locked ? 'fb-pulling' : '',
               style: {
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 4,
                 padding: expanded ? '8px 10px' : '3px 10px',
-                border: `1px solid ${expanded ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-border-l1)'}`,
+                border: `1px ${locked ? 'dashed' : 'solid'} ${
+                  expanded ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-border-l1)'
+                }`,
                 borderRadius: 8,
                 background: expanded ? 'var(--dsw-alias-bg-base)' : 'transparent',
-                cursor: 'pointer',
+                cursor: locked ? 'not-allowed' : 'pointer',
+                opacity: locked ? 0.6 : 1,
+                filter: locked ? 'saturate(0.45)' : 'none',
               },
             },
             h(
@@ -1634,17 +1883,30 @@ if (!window.__dshFocusBoardBooted) {
                 h('span', null, badge.text),
                 progress !== '' ? h('span', null, progress) : null,
                 item.review && item.review !== 'fresh' ? h('span', { title: '需要重新审视' }, '⚠') : null,
-                h(
-                  'span',
-                  {
-                    role: 'button',
-                    tabIndex: 0,
-                    onClick: (event) => finish(event, item),
-                    style: { opacity: 0.6, padding: '0 2px' },
-                    title: '标记收尾',
-                  },
-                  '✓',
-                ),
+                locked
+                  ? h(
+                      'span',
+                      { title: lockHint, className: 'fb-spin', style: { opacity: 0.8 } },
+                      '◌',
+                    )
+                  : h(
+                      'span',
+                      {
+                        role: 'button',
+                        tabIndex: 0,
+                        onClick: (event) => {
+                          if (locked) {
+                            if (event && event.stopPropagation) event.stopPropagation();
+                            flash(lockHint);
+                            return;
+                          }
+                          finish(event, item);
+                        },
+                        style: { opacity: 0.7, padding: '0 2px', cursor: 'pointer' },
+                        title: stripBusyId === item.id ? '正在收尾，等它返回' : '标记收尾',
+                      },
+                      stripBusyId === item.id ? '…' : '✓',
+                    ),
                 h('span', { style: { opacity: 0.7 } }, expanded ? '▴' : '▾'),
               ),
             ),
@@ -1703,6 +1965,8 @@ if (!window.__dshFocusBoardBooted) {
               editing: isEditing(item),
               busy: sending === item.id,
               lockWhy: lockReasonFor(item, '', liveRunningSession(props)),
+              cardLocked: locked,
+              cardLockWhy: lockHint,
               sentAt: item.sent && item.sent.at ? item.sent.at : 0,
               onChange: (value) => changeDraft(item, value),
               onToggleEdit: () => toggleEdit(item),
@@ -1749,12 +2013,16 @@ if (!window.__dshFocusBoardBooted) {
     function InlineGrant(props) {
       const grant = props.grant || null;
       const category = String(props.category || (grant && grant.category) || '');
+      // 卡上已有别的写操作在跑：授权四档也一起锁（它们同样会写账本）。
+      const locked = Boolean(props.locked);
+      const lockWhy = String(props.lockWhy || '这张卡有别的写入在跑，等它返回再改授权');
       const [days, setDays] = React.useState(() => Number((grant && grant.days) || 1));
       const [note, setNote] = React.useState(() => String((grant && grant.note) || ''));
       const [busy, setBusy] = React.useState('');
       const [flash, setFlash] = React.useState('');
       // 注意：hooks 全部在 return 之前，别把 useState 放到条件分支后面（RULE 23）。
       const save = async (mode) => {
+        if (busy || locked) return;
         setBusy(mode);
         setFlash('');
         try {
@@ -1827,18 +2095,21 @@ if (!window.__dshFocusBoardBooted) {
               {
                 key: value,
                 type: 'button',
-                disabled: Boolean(busy),
+                disabled: Boolean(busy) || locked,
                 onClick: () => save(value),
-                title: `把 ${grant ? grant.id : category} 的机制改成「${GRANT_MODE_LABEL[value]}」`,
+                title: locked
+                  ? lockWhy
+                  : `把 ${grant ? grant.id : category} 的机制改成「${GRANT_MODE_LABEL[value]}」`,
                 style: {
                   ...BUTTON_STYLE,
                   border: `1px solid ${mode === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
                   color: mode === value ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-primary)',
                   fontWeight: mode === value ? 600 : 400,
-                  opacity: busy && busy !== value ? 0.5 : 1,
+                  opacity: locked ? 0.45 : busy && busy !== value ? 0.5 : 1,
+                  cursor: locked || busy ? 'not-allowed' : 'pointer',
                 },
               },
-              GRANT_MODE_LABEL[value],
+              busy === value ? '保存中…' : GRANT_MODE_LABEL[value],
             ),
           ),
           h(
@@ -1871,6 +2142,9 @@ if (!window.__dshFocusBoardBooted) {
             fontSize: 12,
           },
         }),
+        locked
+          ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-state-warn-primary)' } }, `⏳ ${lockWhy}`)
+          : null,
         flash
           ? h('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, flash)
           : null,
@@ -2396,6 +2670,9 @@ if (!window.__dshFocusBoardBooted) {
       const [ticked, setTicked] = React.useState({});
       const [evidence, setEvidence] = React.useState({});
       const [notice, setNotice] = React.useState('');
+      const [busyId, setBusyId] = React.useState('');
+      // 同步判定用：state 要等下一帧，双击的第二下会抢在前面。
+      const guardRef = React.useRef(new Set());
       const timerRef = React.useRef(null);
 
       const say = (text) => {
@@ -2425,47 +2702,75 @@ if (!window.__dshFocusBoardBooted) {
         };
       }, []);
 
-      const fill = async (item, result) => {
-        const verify = item.verify || {};
-        const list = Array.isArray(verify.checklist) ? verify.checklist : [];
-        const picked = ticked[item.id] || {};
-        const passed = list.filter((_entry, index) => picked[index]);
-        const next = await postItem({
-          id: item.id,
-          status: 'fill',
-          result,
-          passed: passed.length ? passed : list,
-          evidence: evidence[item.id] || '',
-        });
-        diag({ event: 'human-fill', id: item.id, result, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(result === 'ok' ? `「${item.id}」已回填成功，卡点解除` : `「${item.id}」已记下 ${result}，等你确认下一步`);
-        } else {
-          say('回填失败：账本没响应');
+      /**
+       * 人工子看板也是「一张卡一个写操作」：回填（成功/部分/失败）与决策共用同一把锁，
+       * 点了一个之后其余按钮立刻禁用并说明在等什么。
+       */
+      const runHumanOp = async (item, label, fn) => {
+        if (guardRef.current.has(item.id)) {
+          say(`「${item.id}」正在处理「${label}」，等它返回再点（这张卡其余按钮已锁）`);
+          return;
+        }
+        guardRef.current.add(item.id);
+        setBusyId(item.id);
+        try {
+          await fn();
+        } catch (error) {
+          say(`「${label}」失败：${String((error && error.message) || error)}`);
+        } finally {
+          guardRef.current.delete(item.id);
+          setBusyId('');
         }
       };
 
-      const decide = async (item, optionId) => {
-        const next = await postItem({ id: item.id, status: 'decide', optionId });
-        diag({ event: 'human-decide', id: item.id, optionId, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`「${item.id}」已按你选的方案记录下来`);
-        } else {
-          say('记录选择失败');
-        }
-      };
+      const fill = (item, result) =>
+        runHumanOp(item, '回填', async () => {
+          const verify = item.verify || {};
+          const list = Array.isArray(verify.checklist) ? verify.checklist : [];
+          const picked = ticked[item.id] || {};
+          const passed = list.filter((_entry, index) => picked[index]);
+          const next = await postItem({
+            id: item.id,
+            status: 'fill',
+            result,
+            passed: passed.length ? passed : list,
+            evidence: evidence[item.id] || '',
+          });
+          diag({ event: 'human-fill', id: item.id, result, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(result === 'ok' ? `「${item.id}」已回填成功，卡点解除` : `「${item.id}」已记下 ${result}，等你确认下一步`);
+          } else {
+            say('回填失败：账本没响应');
+          }
+        });
+
+      const decide = (item, optionId) =>
+        runHumanOp(item, '决策', async () => {
+          const next = await postItem({ id: item.id, status: 'decide', optionId });
+          diag({ event: 'human-decide', id: item.id, optionId, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`「${item.id}」已按你选的方案记录下来`);
+          } else {
+            say('记录选择失败');
+          }
+        });
 
       const items = board && Array.isArray(board.open) ? board.open : [];
       const waiting = items.filter(needsHuman);
 
-      const button = (label, onClick, primary) =>
+      const button = (label, onClick, primary, disabled, title) =>
         h(
           'button',
           {
             type: 'button',
-            onClick,
+            disabled: Boolean(disabled),
+            onClick: () => {
+              if (disabled) return;
+              onClick();
+            },
+            title: title || label,
             style: {
               padding: '3px 10px',
               borderRadius: 6,
@@ -2474,7 +2779,8 @@ if (!window.__dshFocusBoardBooted) {
               color: primary ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
               fontFamily: 'inherit',
               fontSize: 12,
-              cursor: 'pointer',
+              opacity: disabled ? 0.45 : 1,
+              cursor: disabled ? 'not-allowed' : 'pointer',
             },
           },
           label,
@@ -2485,6 +2791,9 @@ if (!window.__dshFocusBoardBooted) {
         const checklist = Array.isArray(verify.checklist) ? verify.checklist : [];
         const picked = ticked[item.id] || {};
         const options = Array.isArray(item.options) ? item.options : [];
+        // 这张卡正在写账本：本卡其余按钮一起禁用，并写明为什么。
+        const busy = busyId === item.id;
+        const busyWhy = '这张卡的上一个动作还在跑，等它返回再点（避免两次写入互相覆盖）';
         return h(
           'div',
           {
@@ -2521,6 +2830,13 @@ if (!window.__dshFocusBoardBooted) {
             ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `在等：${item.stall.note}`)
             : null,
           item.next ? h('div', { style: { fontSize: 12, lineHeight: '18px' } }, `下一步：${item.next}`) : null,
+          busy
+            ? h(
+                'div',
+                { style: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-state-warn-primary)' } },
+                '⏳ 正在处理这张卡的上一个动作… 回填 / 决策按钮已一起锁住，等它返回再点。',
+              )
+            : null,
           options.length
             ? h(
                 'div',
@@ -2533,6 +2849,8 @@ if (!window.__dshFocusBoardBooted) {
                       `${option.recommended ? '★ ' : ''}${option.id}. ${option.label}`,
                       () => decide(item, option.id),
                       Boolean(option.recommended),
+                      busy,
+                      busy ? busyWhy : '',
                     ),
                     option.note ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 11 } }, option.note) : null,
                   ),
@@ -2546,16 +2864,30 @@ if (!window.__dshFocusBoardBooted) {
                 ...checklist.map((entry, index) =>
                   h(
                     'label',
-                    { key: `${item.id}-${index}`, style: { display: 'flex', gap: 6, alignItems: 'flex-start', fontSize: 12, cursor: 'pointer' } },
+                    {
+                      key: `${item.id}-${index}`,
+                      title: busy ? busyWhy : '',
+                      style: {
+                        display: 'flex',
+                        gap: 6,
+                        alignItems: 'flex-start',
+                        fontSize: 12,
+                        cursor: busy ? 'not-allowed' : 'pointer',
+                        opacity: busy ? 0.55 : 1,
+                      },
+                    },
                     h('input', {
                       type: 'checkbox',
                       checked: Boolean(picked[index]),
-                      onChange: () =>
+                      disabled: busy,
+                      onChange: () => {
+                        if (busy) return;
                         setTicked((prev) => {
                           const mine = { ...(prev[item.id] || {}) };
                           mine[index] = !mine[index];
                           return { ...prev, [item.id]: mine };
-                        }),
+                        });
+                      },
                     }),
                     h('span', null, entry),
                   ),
@@ -2563,7 +2895,12 @@ if (!window.__dshFocusBoardBooted) {
                 h('input', {
                   placeholder: '证据（提交号 / 返回码 / 界面截图说明）',
                   value: evidence[item.id] || '',
-                  onChange: (event) => setEvidence((prev) => ({ ...prev, [item.id]: event.target.value })),
+                  disabled: busy,
+                  title: busy ? busyWhy : '',
+                  onChange: (event) => {
+                    if (busy) return;
+                    setEvidence((prev) => ({ ...prev, [item.id]: event.target.value }));
+                  },
                   style: {
                     marginTop: 4,
                     padding: '4px 8px',
@@ -2573,14 +2910,15 @@ if (!window.__dshFocusBoardBooted) {
                     color: 'var(--dsw-alias-label-primary)',
                     fontFamily: 'inherit',
                     fontSize: 12,
+                    opacity: busy ? 0.55 : 1,
                   },
                 }),
                 h(
                   'div',
                   { style: { display: 'flex', gap: 6, marginTop: 4 } },
-                  button('✓ 全部做完了（回填成功）', () => fill(item, 'ok'), true),
-                  button('部分完成', () => fill(item, 'partial')),
-                  button('没做成', () => fill(item, 'fail')),
+                  button('✓ 全部做完了（回填成功）', () => fill(item, 'ok'), true, busy, busy ? busyWhy : ''),
+                  button('部分完成', () => fill(item, 'partial'), false, busy, busy ? busyWhy : ''),
+                  button('没做成', () => fill(item, 'fail'), false, busy, busy ? busyWhy : ''),
                 ),
               )
             : null,
@@ -4224,6 +4562,8 @@ if (!window.__dshFocusBoardBooted) {
     function PendingPanel(props) {
       const [board, setBoard] = React.useState(props && props.board ? props.board : null);
       const [notice, setNotice] = React.useState('');
+      const [busyId, setBusyId] = React.useState('');
+      const guardRef = React.useRef(new Set());
       const timerRef = React.useRef(null);
 
       const say = (text) => {
@@ -4254,15 +4594,30 @@ if (!window.__dshFocusBoardBooted) {
       }, []);
 
       const move = async (item, status, reason) => {
-        const payload = status === 'open'
-          ? { id: item.id, status: 'open' }
-          : { id: item.id, status: 'drop', conclusion: reason || '从待定放弃' };
-        const next = await postItem(payload);
-        if (next) {
-          setBoard(next);
-          say(status === 'open' ? `「${item.id}」已回到焦点` : `「${item.id}」已放进已收尾`);
-        } else {
-          say('操作失败：账本没响应');
+        // 恢复 / 放弃互为反义：一个在跑时另一个立刻锁住，避免「刚恢复又被放弃」。
+        const label = status === 'open' ? '恢复' : '放弃';
+        if (guardRef.current.has(item.id)) {
+          say(`「${item.id}」正在执行「${status === 'open' ? '放弃' : '恢复'}」，等它返回再点`);
+          return;
+        }
+        guardRef.current.add(item.id);
+        setBusyId(item.id);
+        try {
+          const payload = status === 'open'
+            ? { id: item.id, status: 'open' }
+            : { id: item.id, status: 'drop', conclusion: reason || '从待定放弃' };
+          const next = await postItem(payload);
+          if (next) {
+            setBoard(next);
+            say(status === 'open' ? `「${item.id}」已回到焦点` : `「${item.id}」已放进已收尾`);
+          } else {
+            say('操作失败：账本没响应');
+          }
+        } catch (error) {
+          say(`「${label}」失败：${String((error && error.message) || error)}`);
+        } finally {
+          guardRef.current.delete(item.id);
+          setBusyId('');
         }
       };
 
@@ -4291,8 +4646,9 @@ if (!window.__dshFocusBoardBooted) {
           : h(
               'div',
               { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-              ...list.map((item) =>
-                h(
+              ...list.map((item) => {
+                const busy = busyId === item.id;
+                return h(
                   'div',
                   {
                     key: item.id,
@@ -4320,22 +4676,33 @@ if (!window.__dshFocusBoardBooted) {
                   item.intent ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '初衷：' + item.intent) : null,
                   item.parkReason ? h('div', { style: { fontSize: 12 } }, '为什么放一放：' + item.parkReason) : null,
                   item.next ? h('div', { style: { fontSize: 12 } }, '以后从这儿接着做：' + item.next) : null,
+                  busy
+                    ? h(
+                        'div',
+                        { style: { fontSize: 12, color: 'var(--dsw-alias-state-warn-primary)' } },
+                        '⏳ 正在处理这张卡的上一个动作… 两个按钮已一起锁住，等它返回。',
+                      )
+                    : null,
                   h(
                     'div',
                     { style: { display: 'flex', gap: 8, marginTop: 2 } },
                     h('button', {
                       type: 'button',
+                      disabled: busy,
                       onClick: () => move(item, 'open'),
-                      style: { padding: '3px 12px', borderRadius: 6, border: '1px solid var(--dsw-alias-brand-primary)', background: 'transparent', color: 'var(--dsw-alias-brand-primary)', fontFamily: 'inherit', fontSize: 12, fontWeight: 600, cursor: 'pointer' },
-                    }, '恢复为焦点'),
+                      title: busy ? '这张卡的上一个动作还在跑，等它返回' : '把它放回未收尾清单，继续推进',
+                      style: { padding: '3px 12px', borderRadius: 6, border: '1px solid var(--dsw-alias-brand-primary)', background: 'transparent', color: 'var(--dsw-alias-brand-primary)', fontFamily: 'inherit', fontSize: 12, fontWeight: 600, opacity: busy ? 0.45 : 1, cursor: busy ? 'not-allowed' : 'pointer' },
+                    }, busy ? '恢复中…' : '恢复为焦点'),
                     h('button', {
                       type: 'button',
+                      disabled: busy,
                       onClick: () => move(item, 'drop', '从待定里确认放弃（人工点选）'),
-                      style: { padding: '3px 12px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontFamily: 'inherit', fontSize: 12, cursor: 'pointer' },
-                    }, '确认放弃'),
+                      title: busy ? '这张卡的上一个动作还在跑，等它返回' : '确认不再做这件事（会进「已收尾」）',
+                      style: { padding: '3px 12px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1)', background: 'transparent', color: 'var(--dsw-alias-label-secondary)', fontFamily: 'inherit', fontSize: 12, opacity: busy ? 0.45 : 1, cursor: busy ? 'not-allowed' : 'pointer' },
+                    }, busy ? '处理中…' : '确认放弃'),
                   ),
-                ),
-              ),
+                );
+              }),
             ),
       );
     }
@@ -6380,6 +6747,8 @@ if (!window.__dshFocusBoardBooted) {
       const [view, setView] = React.useState('items');
       // 折叠式列表：默认全收，同时只展开一条。
       const [expandedId, setExpandedId] = React.useState('');
+      // 已决策的卡片默认锁住选项；点「重新选」才对这张卡放行（避免手滑静默改掉决定）。
+      const [redecideIds, setRedecideIds] = React.useState({});
       // 未收尾 / 已收尾 两个视图；收尾的条目仍然翻得到。
       const [listMode, setListMode] = React.useState('open');
       const [closedId, setClosedId] = React.useState('');
@@ -6492,6 +6861,40 @@ if (!window.__dshFocusBoardBooted) {
         timerRef.current = setTimeout(() => setNotice(''), 6000);
       };
 
+      /**
+       * 卡内写操作串行化。所有会改账本的动作都必须从这里过：
+       * 已经在跑就直接挡下并说清在等谁，不会排队、不会静默覆盖。
+       * 20 秒没返回就解锁（服务端可能只是慢；解锁后人可以刷新看账本落地了没有）。
+       */
+      const runOp = async (item, label, fn) => {
+        const current = cardOpOf(item.id);
+        if (current) {
+          say(`「${item.id}」正在执行「${current.label}」，等它返回再点（这张卡其余写入按钮已锁）`);
+          return undefined;
+        }
+        beginCardOp(item.id, label);
+        let timer = null;
+        try {
+          const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(SLOW_OP), 20000);
+          });
+          const result = await Promise.race([fn(), timeout]);
+          if (result === SLOW_OP) {
+            diag({ event: 'card-op-timeout', id: item.id, label });
+            say(`「${item.id}」的「${label}」20 秒没返回：先解锁，等会儿刷新看账本有没有落`);
+          }
+          return result;
+        } catch (error) {
+          const reason = String((error && error.message) || error);
+          diag({ event: 'card-op-error', id: item.id, label, reason });
+          say(`「${label}」失败：${reason}`);
+          return undefined;
+        } finally {
+          if (timer) clearTimeout(timer);
+          endCardOp(item.id, label);
+        }
+      };
+
       React.useEffect(
         () => () => {
           if (timerRef.current) clearTimeout(timerRef.current);
@@ -6556,61 +6959,66 @@ if (!window.__dshFocusBoardBooted) {
       const pending = latest.filter((item) => item.kind === 'choice' && !item.decision && (item.options || []).length > 0)
         .length;
 
-      const fill = async (item, payload) => {
-        const next = await postItem({ id: item.id, status: 'fill', ...payload });
-        diag({ event: 'panel-fill', id: item.id, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`已记录「${item.id}」的执行结果`);
-        } else {
-          say(`回填失败：「${item.id}」未能写入账本`);
-        }
-      };
+      const fill = (item, payload) =>
+        runOp(item, '回填', async () => {
+          const next = await postItem({ id: item.id, status: 'fill', ...payload });
+          diag({ event: 'panel-fill', id: item.id, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`已记录「${item.id}」的执行结果`);
+          } else {
+            say(`回填失败：「${item.id}」未能写入账本`);
+          }
+        });
 
-      const decide = async (item, optionId) => {
-        const next = await postItem({ id: item.id, status: 'decide', optionId });
-        diag({ event: 'panel-decide', id: item.id, optionId, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`已决策「${item.id}」：选 ${optionId}，下一步已改写`);
-        } else {
-          say(`决策失败：「${item.id}」未能写入账本`);
-        }
-      };
+      const decide = (item, optionId) =>
+        runOp(item, '决策', async () => {
+          const next = await postItem({ id: item.id, status: 'decide', optionId });
+          diag({ event: 'panel-decide', id: item.id, optionId, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`已决策「${item.id}」：选 ${optionId}，下一步已改写`);
+          } else {
+            say(`决策失败：「${item.id}」未能写入账本`);
+          }
+        });
 
-      const audit = async (item) => {
-        const next = await postItem({ id: item.id, status: 'review' });
-        diag({ event: 'panel-review', id: item.id, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`已复核「${item.id}」：产物基线重建，过期计时重置`);
-        } else {
-          say(`复核失败：「${item.id}」未能写入账本`);
-        }
-      };
+      const audit = (item) =>
+        runOp(item, '复核', async () => {
+          const next = await postItem({ id: item.id, status: 'review' });
+          diag({ event: 'panel-review', id: item.id, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`已复核「${item.id}」：产物基线重建，过期计时重置`);
+          } else {
+            say(`复核失败：「${item.id}」未能写入账本`);
+          }
+        });
 
-      const finish = async (item) => {
-        const next = await postItem({ id: item.id, status: 'done' });
-        diag({ event: 'panel-finish', id: item.id, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`已把「${item.id}」标记收尾（仍能在「已收尾」里翻到）`);
-        } else {
-          say(`收尾失败：「${item.id}」未能写入账本`);
-        }
-      };
+      const finish = (item) =>
+        runOp(item, '收尾', async () => {
+          const next = await postItem({ id: item.id, status: 'done' });
+          diag({ event: 'panel-finish', id: item.id, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`已把「${item.id}」标记收尾（仍能在「已收尾」里翻到）`);
+          } else {
+            say(`收尾失败：「${item.id}」未能写入账本`);
+          }
+        });
 
       /** 一键待定：搁置但没放弃，不进已收尾、不参与自动调度（望月 2026-11-04 要求）。 */
-      const park = async (item) => {
-        const next = await postItem({ id: item.id, status: 'pending', reason: '人工在卡片上点「待定」' });
-        diag({ event: 'panel-park', id: item.id, ok: Boolean(next) });
-        if (next) {
-          setBoard(next);
-          say(`「${item.id}」已放进待定（没放弃，随时可恢复）`);
-        } else {
-          say(`置为待定失败：「${item.id}」未能写入账本`);
-        }
-      };
+      const park = (item) =>
+        runOp(item, '待定', async () => {
+          const next = await postItem({ id: item.id, status: 'pending', reason: '人工在卡片上点「待定」' });
+          diag({ event: 'panel-park', id: item.id, ok: Boolean(next) });
+          if (next) {
+            setBoard(next);
+            say(`「${item.id}」已放进待定（没放弃，随时可恢复）`);
+          } else {
+            say(`置为待定失败：「${item.id}」未能写入账本`);
+          }
+        });
 
       /** 就地改授权：卡在授权的条目不用跳去「授权」页。 */
       const setGrantMode = async (grant, mode) => {
@@ -6718,59 +7126,60 @@ if (!window.__dshFocusBoardBooted) {
         return () => clearInterval(timer);
       }, [items, props.sessionId]);
 
-      const rejudge = async (entry) => {
-        if (!sessionOf(entry)) {
-          say(`「${entry.id}」没有会话归属，发不出去`);
-          return;
-        }
-        const lockedBy = lockReasonFor(entry, '', liveRunningSession(props));
-        if (lockedBy) {
-          say(lockedBy);
-          return;
-        }
-        const text =
-          entry.rejudgePrompt ||
-          `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
-        setJudging(entry.id, true);
-        try {
-          const sid = await ensureSessionId(entry);
-          await sendIntoSession(props, { ...entry, sessionId: sid }, text);
-          diag({ event: 'rejudge-send', id: entry.id, ok: true });
-          // 回写时间戳：同一个对话变动只触发一次，不会反复发
-          postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
-          setBusy(sid, entry.id);
-          waitSessionIdle(props, sid, 30 * 60 * 1000)
-            .catch(() => {})
-            .then(async () => {
-              // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
-              if (!cascadeRef.current) return;
-              try {
-                const response = await fetch(`${API}board`);
-                if (!response.ok) return;
-                const fresh = await response.json();
-                const item = (fresh.open || []).find((row) => row.id === entry.id);
-                if (!item || !(item.loop && item.loop.ok)) return;
-                const target = sessionOf(item);
-                if (!target || target === props.sessionId) return;
-                diag({ event: 'rejudge-cascade', id: item.id });
-                say(`「${item.id}」判断完又能推进了，已顺手发出去`);
-                startLoopFor(props, item, say);
-              } catch {
-                /* 级联失败不影响主流程 */
-              }
-            })
-            .finally(() => {
-              clearBusy(sid, entry.id);
-              setJudging(entry.id, false);
-            });
-          say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
-        } catch (error) {
-          const reason = String((error && error.message) || error);
-          diag({ event: 'rejudge-send', id: entry.id, ok: false, reason });
-          setJudging(entry.id, false);
-          say(`重新判断没能发出去：${reason}`);
-        }
-      };
+      const rejudge = (entry) =>
+        runOp(entry, '重新判断', async () => {
+          if (!sessionOf(entry)) {
+            say(`「${entry.id}」没有会话归属，发不出去`);
+            return;
+          }
+          const lockedBy = lockReasonFor(entry, '', liveRunningSession(props));
+          if (lockedBy) {
+            say(lockedBy);
+            return;
+          }
+          const text =
+            entry.rejudgePrompt ||
+            `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
+          setJudging(entry.id, true);
+          try {
+            const sid = await ensureSessionId(entry);
+            await sendIntoSession(props, { ...entry, sessionId: sid }, text);
+            diag({ event: 'rejudge-send', id: entry.id, ok: true });
+            // 回写时间戳：同一个对话变动只触发一次，不会反复发
+            postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
+            setBusy(sid, entry.id);
+            waitSessionIdle(props, sid, 30 * 60 * 1000)
+              .catch(() => {})
+              .then(async () => {
+                // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
+                if (!cascadeRef.current) return;
+                try {
+                  const response = await fetch(`${API}board`);
+                  if (!response.ok) return;
+                  const fresh = await response.json();
+                  const item = (fresh.open || []).find((row) => row.id === entry.id);
+                  if (!item || !(item.loop && item.loop.ok)) return;
+                  const target = sessionOf(item);
+                  if (!target || target === props.sessionId) return;
+                  diag({ event: 'rejudge-cascade', id: item.id });
+                  say(`「${item.id}」判断完又能推进了，已顺手发出去`);
+                  startLoopFor(props, item, say);
+                } catch {
+                  /* 级联失败不影响主流程 */
+                }
+              })
+              .finally(() => {
+                clearBusy(sid, entry.id);
+                setJudging(entry.id, false);
+              });
+            say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
+          } catch (error) {
+            const reason = String((error && error.message) || error);
+            diag({ event: 'rejudge-send', id: entry.id, ok: false, reason });
+            setJudging(entry.id, false);
+            say(`重新判断没能发出去：${reason}`);
+          }
+        });
 
       const open = (item) => {
         // 跳转只作为显式选项保留：默认发送完就留在这儿，不打断正在处理的别的焦点。
@@ -6879,30 +7288,68 @@ if (!window.__dshFocusBoardBooted) {
 
       const card = (item) => {
         const owner = ownerBadge(item);
-        const expanded = expandedId === item.id;
+        // 这张卡此刻被哪个写动作占着：占着的时候，卡上所有写账本的按钮一起锁。
+        const op = cardOpOf(item.id);
+        const cardBusy = Boolean(op);
+        const busyLabel = op ? op.label : '';
+        // 推进中的卡：整张变灰、自动折叠、不许展开（望月 2026-11-05 明确要求）。
+        const pulling = pullingReasons(item, loop);
+        const pullingLock = pulling.length > 0;
+        const pullHint = pullingLock ? pullingHint(pulling) : '';
+        const locked = cardBusy || pullingLock;
+        const lockWhy = cardBusy ? `「${busyLabel}」正在执行，等账本返回；这张卡其余交互一起锁住（避免两次动作叠在一起）` : pullHint;
+        // 展开与锁互斥：锁着的时候哪怕之前是展开的也不渲染，解锁后自动回到原状态。
+        const expanded = !locked && expandedId === item.id;
+        const cardLockWhy = lockWhy;
+        // 「重新判断」是发消息，不是写账本：除了卡内锁，还要避开连发和正在跑的会话。
+        const judgeState = judgingOf(item.id);
+        const sessionHolder = busyOf(sessionOf(item));
+        const judgeBlock = locked
+          ? lockWhy
+          : loop.on
+            ? `连发进行中（${loop.itemId || '某条'}）：先按掉顶上的「■ 停止连发」，再单独重新判断`
+            : judgeState
+              ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁（结果会写回账本）'
+              : sessionHolder
+                ? `这个对话正在跑「${sessionHolder.itemId}」，等它这一轮跑完再判断（避免两条提示叠在一起）`
+                : '';
         return h(
           'div',
           {
             key: item.id,
             id: `focus-card-${item.id}`,
+            className: locked ? 'fb-pulling' : '',
             style: {
               display: 'flex',
               flexDirection: 'column',
               gap: 6,
               padding: '10px 12px',
-              border: '1px solid var(--dsw-alias-border-l1)',
+              border: `1px ${locked ? 'dashed' : 'solid'} var(--dsw-alias-border-l1)`,
               borderRadius: 10,
               background: 'var(--dsw-alias-bg-layer-1)',
+              // 变得不显眼：降饱和 + 半透明，但文字仍读得清（0.55 以下就看不清标题了）。
+              opacity: locked ? 0.58 : 1,
+              filter: locked ? 'saturate(0.45)' : 'none',
             },
           },
           h(
             'div',
             {
               role: 'button',
-              tabIndex: 0,
-              onClick: () => setExpandedId(expanded ? '' : item.id),
-              title: expanded ? '收起这条' : '展开这条（同一时间只展开一条）',
-              style: { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' },
+              tabIndex: locked ? -1 : 0,
+              onClick: () => {
+                if (locked) {
+                  say(cardLockWhy || '这张卡正在被推进，等它跑完再展开');
+                  return;
+                }
+                setExpandedId(expanded ? '' : item.id);
+              },
+              title: locked
+                ? `${cardLockWhy}（这张卡已折叠且不可展开）`
+                : expanded
+                  ? '收起这条'
+                  : '展开这条（同一时间只展开一条）',
+              style: { display: 'flex', alignItems: 'center', gap: 8, cursor: locked ? 'not-allowed' : 'pointer' },
             },
             dot(item.status),
             h(
@@ -6938,12 +7385,62 @@ if (!window.__dshFocusBoardBooted) {
                   : ''
               } · ${agoText(item.updatedAt)}`,
             ),
-            h(
-              'span',
-              { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } },
-              expanded ? '▾' : '▸',
-            ),
+            locked
+              ? h(
+                  'span',
+                  {
+                    title: cardLockWhy,
+                    style: {
+                      flex: '0 0 auto',
+                      padding: '0 7px',
+                      borderRadius: 999,
+                      border: '1px solid var(--dsw-alias-state-warn-primary)',
+                      color: 'var(--dsw-alias-state-warn-primary)',
+                      fontSize: 11,
+                    },
+                  },
+                  cardBusy
+                    ? `⏳ ${busyLabel}中`
+                    : loop && loop.on && loop.pin === item.id
+                      ? '▶ 自动推进中'
+                      : judgingOf(item.id)
+                        ? '⟳ 判断中'
+                        : '◌ 刚有动静',
+                )
+              : null,
+            // 推进中的微动态图标：这卡自己在动，不是卡住了；同时把展开箭头换掉。
+            locked
+              ? h('span', {
+                  className: 'fb-spin',
+                  title: cardLockWhy,
+                  style: { flex: '0 0 auto', color: 'var(--dsw-alias-brand-primary)' },
+                }, '◌')
+              : h(
+                  'span',
+                  { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } },
+                  expanded ? '▾' : '▸',
+                ),
           ),
+          // 锁住的时候：整张卡一起说明「在等什么、为什么点不动」，而不是让人对着灰按钮猜。
+          locked
+            ? h(
+                'div',
+                {
+                  style: {
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--dsw-alias-state-warn-primary)',
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                    color: 'var(--dsw-alias-state-warn-primary)',
+                    fontSize: 12,
+                    lineHeight: '18px',
+                  },
+                },
+                cardBusy
+                  ? `⏳ 正在执行「${busyLabel}」… 这张卡的所有交互（展开 / 决策 / 回填 / 收尾 / 待定 / 复核 / 发送 / 重新判断）已一起锁住，等它返回再点。`
+                  : `▶ ${cardLockWhy}。为了让你专心看别的，它已被折叠、变灰、展开也点不动；跑完自动恢复。`,
+              )
+            : null,
           // 默认折叠；同一时间只展开一条 —— 展开新的，旧的自然收起。
           expanded
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
@@ -7052,7 +7549,13 @@ if (!window.__dshFocusBoardBooted) {
             : null,
           planFlow(item),
           item.verify && item.verify.mode && item.verify.mode !== 'machine'
-            ? h(FillForm, { item, onSubmit: (payload) => fill(item, payload) })
+            ? h(FillForm, {
+                item,
+                locked: locked,
+                busyLabel,
+                lockWhy: cardLockWhy,
+                onSubmit: (payload) => fill(item, payload),
+              })
             : null,
           Array.isArray(item.options) && item.options.length > 0
             ? h(
@@ -7071,6 +7574,15 @@ if (!window.__dshFocusBoardBooted) {
                 ),
                 ...item.options.map((option) => {
                   const chosen = Boolean(item.decision && item.decision.optionId === option.id);
+                  const decided = Boolean(item.decision && item.decision.optionId);
+                  const redecide = Boolean(redecideIds[item.id]);
+                  // 已决策的卡片默认把选项锁住：再点一下会静默改掉决定，那是最误导人的交互。
+                  const optionLocked = locked || (decided && !redecide);
+                  const optionLockWhy = locked
+                    ? cardLockWhy
+                    : decided && !redecide
+                      ? `已决定选「${item.decision.optionId}」；要改选先点下面的「重新选」（避免手滑改掉已经写进账本的决定）`
+                      : '';
                   const pref =
                     item.preference && item.preference.option && item.preference.option.id === option.id
                       ? item.preference
@@ -7080,7 +7592,15 @@ if (!window.__dshFocusBoardBooted) {
                     {
                       key: option.id,
                       type: 'button',
-                      onClick: () => decide(item, option.id),
+                      disabled: optionLocked,
+                      onClick: () => {
+                        if (optionLocked) {
+                          say(optionLockWhy);
+                          return;
+                        }
+                        decide(item, option.id);
+                      },
+                      title: optionLockWhy || `选 ${option.id}：${option.label}`,
                       style: {
                         display: 'flex',
                         alignItems: 'baseline',
@@ -7095,7 +7615,8 @@ if (!window.__dshFocusBoardBooted) {
                         color: 'var(--dsw-alias-label-primary)',
                         fontFamily: 'inherit',
                         fontSize: 12,
-                        cursor: 'pointer',
+                        cursor: optionLocked ? 'not-allowed' : 'pointer',
+                        opacity: optionLocked && !chosen ? 0.5 : 1,
                       },
                     },
                     h(
@@ -7137,6 +7658,53 @@ if (!window.__dshFocusBoardBooted) {
                       : null,
                   );
                 }),
+                item.decision && item.decision.optionId
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          fontSize: 12,
+                          color: 'var(--dsw-alias-label-secondary)',
+                        },
+                      },
+                      redecideIds[item.id]
+                        ? h('span', null, '改选中：选一个就会覆盖上一次决定（账本里会留下新的一次）。')
+                        : h('span', null, '选项已锁定，防止手滑改掉已经写进账本的决定。'),
+                      redecideIds[item.id]
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => setRedecideIds((prev) => ({ ...prev, [item.id]: false })),
+                              style: { ...BUTTON_STYLE, fontSize: 11 },
+                            },
+                            '取消改选',
+                          )
+                        : h(
+                            'button',
+                            {
+                              type: 'button',
+                              disabled: locked,
+                              title: locked ? cardLockWhy : '允许这张卡重新选一次（会覆盖上一次决定）',
+                              onClick: () => {
+                                if (locked) return;
+                                setRedecideIds((prev) => ({ ...prev, [item.id]: true }));
+                              },
+                              style: {
+                                ...BUTTON_STYLE,
+                                fontSize: 11,
+                                opacity: locked ? 0.45 : 1,
+                                cursor: locked ? 'not-allowed' : 'pointer',
+                              },
+                            },
+                            '重新选',
+                          ),
+                    )
+                  : null,
               )
             : null,
           Array.isArray(item.links) && item.links.length > 0
@@ -7213,6 +7781,8 @@ if (!window.__dshFocusBoardBooted) {
                 h(InlineGrant, {
                   key: `inline-grant-${category}`,
                   category,
+                  locked: locked,
+                  lockWhy: cardLockWhy,
                   grant: list.find((entry) => entry.category === category) || null,
                   onSaved: (payload) => {
                     if (payload && Array.isArray(payload.grants)) setGrants(payload);
@@ -7225,7 +7795,9 @@ if (!window.__dshFocusBoardBooted) {
           h(HumanReply, {
             item,
             busy: sending === item.id,
-            onSend: (text) => sendWith(item, text),
+            locked: locked,
+            lockWhy: cardLockWhy,
+            onSend: (text) => runOp(item, '发送', () => sendWith(item, text)),
           }),
           h(PromptSend, {
             text: textFor(item),
@@ -7233,17 +7805,20 @@ if (!window.__dshFocusBoardBooted) {
             busy: sending === item.id,
             compact: false,
             lockWhy: lockReasonFor(item, '', liveRunningSession(props)),
+            cardLocked: locked,
+            cardLockLabel: busyLabel,
+            cardLockWhy,
             sentAt: item.sent && item.sent.at ? item.sent.at : 0,
             onChange: (value) => changeDraft(item, value),
             onToggleEdit: () => toggleEdit(item),
             onReset: () => resetDraft(item),
-            onSend: () => send(item),
+            onSend: () => runOp(item, '发送', () => send(item)),
             loop: {
               on: loop.on && loop.pin === item.id,
               round: loop.round,
               ok: Boolean(item.loop && item.loop.ok),
               why: (item.loop && item.loop.why) || '',
-              start: () => startLoopFor(props, item, say),
+              start: () => runOp(item, '连发', () => startLoopFor(props, item, say)),
               stop: () => LOOP.stop('你点了停止'),
             },
           }),
@@ -7269,8 +7844,17 @@ if (!window.__dshFocusBoardBooted) {
                   'button',
                   {
                     type: 'button',
-                    onClick: () => rejudge(item),
-                    title: '最近一条 AI 回答的正文提到了这条（关键词命中），结论可能因此需要重判',
+                    disabled: Boolean(judgeBlock),
+                    onClick: () => {
+                      if (judgeBlock) {
+                        say(judgeBlock);
+                        return;
+                      }
+                      rejudge(item);
+                    },
+                    title: judgeBlock
+                      ? judgeBlock
+                      : '最近一条 AI 回答的正文提到了这条（关键词命中），结论可能因此需要重判',
                     style: {
                       ...BUTTON_STYLE,
                       padding: '1px 7px',
@@ -7278,6 +7862,8 @@ if (!window.__dshFocusBoardBooted) {
                       fontSize: 11,
                       border: '1px solid var(--dsw-alias-state-warn-primary)',
                       color: 'var(--dsw-alias-state-warn-primary)',
+                      opacity: judgeBlock ? 0.5 : 1,
+                      cursor: judgeBlock ? 'not-allowed' : 'pointer',
                     },
                   },
                   '回答命中 · 重新判断',
@@ -7322,7 +7908,15 @@ if (!window.__dshFocusBoardBooted) {
                   'button',
                   {
                     type: 'button',
-                    onClick: () => audit(item),
+                    disabled: locked,
+                    onClick: () => {
+                      if (locked) {
+                        say(cardLockWhy);
+                        return;
+                      }
+                      audit(item);
+                    },
+                    title: locked ? cardLockWhy : '已核对过产物：重建基线、把过期计时清零',
                     style: {
                       padding: '3px 10px',
                       borderRadius: 6,
@@ -7331,10 +7925,11 @@ if (!window.__dshFocusBoardBooted) {
                       color: 'var(--dsw-alias-label-primary)',
                       fontFamily: 'inherit',
                       fontSize: 12,
-                      cursor: 'pointer',
+                      opacity: locked ? 0.45 : 1,
+                      cursor: locked ? 'not-allowed' : 'pointer',
                     },
                   },
-                  '已核对，复核',
+                  locked && busyLabel === '复核' ? '复核中…' : '已核对，复核',
                 )
               : null,
             h(
@@ -7358,32 +7953,43 @@ if (!window.__dshFocusBoardBooted) {
               '过去看',
             ),
             (() => {
-              const judging = judgingOf(item.id) || Boolean(busyOf(sessionOf(item)));
               return h(
                 'button',
                 {
                   type: 'button',
-                  disabled: judging,
+                  disabled: Boolean(judgeBlock),
                   onClick: () => {
-                    if (!judging) rejudge(item);
+                    if (judgeBlock) {
+                      say(judgeBlock);
+                      return;
+                    }
+                    rejudge(item);
                   },
-                  title: judging
-                    ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁（结果会写回账本）'
+                  title: judgeBlock
+                    ? judgeBlock
                     : '拿它的初衷/过程/结论，对当下的代码与文档重新判一次；可能判出「按原样推进」或「该收尾了」',
                   style: {
                     ...BUTTON_STYLE,
-                    opacity: judging ? 0.55 : 1,
-                    cursor: judging ? 'default' : 'pointer',
+                    opacity: judgeBlock ? 0.55 : 1,
+                    cursor: judgeBlock ? 'not-allowed' : 'pointer',
                   },
                 },
-                judging ? '判断中…' : '重新判断',
+                judgeState ? '判断中…' : sessionHolder ? '等对话跑完…' : '重新判断',
               );
             })(),
             h(
               'button',
               {
                 type: 'button',
-                onClick: () => finish(item),
+                disabled: locked,
+                onClick: () => {
+                  if (locked) {
+                    say(cardLockWhy);
+                    return;
+                  }
+                  finish(item);
+                },
+                title: locked ? cardLockWhy : '这条已经做完：写结论、记产物，然后从「未收尾」里移走（仍能在已收尾翻到）',
                 style: {
                   padding: '3px 10px',
                   borderRadius: 6,
@@ -7392,17 +7998,27 @@ if (!window.__dshFocusBoardBooted) {
                   color: 'var(--dsw-alias-label-primary)',
                   fontFamily: 'inherit',
                   fontSize: 12,
-                  cursor: 'pointer',
+                  opacity: locked ? 0.45 : 1,
+                  cursor: locked ? 'not-allowed' : 'pointer',
                 },
               },
-              '✓ 收尾',
+              locked && busyLabel === '收尾' ? '收尾中…' : '✓ 收尾',
             ),
             h(
               'button',
               {
                 type: 'button',
-                onClick: () => park(item),
-                title: '不着急做、但还没放弃：放进「待定」子看板，随时能恢复',
+                disabled: locked,
+                onClick: () => {
+                  if (locked) {
+                    say(cardLockWhy);
+                    return;
+                  }
+                  park(item);
+                },
+                title: locked
+                  ? cardLockWhy
+                  : '不着急做、但还没放弃：放进「待定」子看板，随时能恢复',
                 style: {
                   padding: '3px 10px',
                   borderRadius: 6,
@@ -7411,10 +8027,11 @@ if (!window.__dshFocusBoardBooted) {
                   color: 'var(--dsw-alias-label-secondary)',
                   fontFamily: 'inherit',
                   fontSize: 12,
-                  cursor: 'pointer',
+                  opacity: locked ? 0.45 : 1,
+                  cursor: locked ? 'not-allowed' : 'pointer',
                 },
               },
-              '⏸ 待定',
+              locked && busyLabel === '待定' ? '待定中…' : '⏸ 待定',
             ),
           ),
               )
@@ -8027,16 +8644,41 @@ if (!window.__dshFocusBoardBooted) {
                             { style: { display: 'flex', alignItems: 'center', gap: 8, color: 'var(--dsw-alias-label-secondary)' } },
                             h('span', null, entry.artifacts ? `${entry.artifacts} 个产出` : '无产出登记'),
                             h('span', null, `· ${entry.kind === 'clarify' ? '待澄清' : '执行'}`),
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                onClick: () => rejudge(entry),
-                                title: '拿着它的初衷/过程/结论，对当下的代码与文档重新判断；可能判出没有新焦点',
-                                style: { ...BUTTON_STYLE, marginLeft: 'auto' },
-                              },
-                              '重新判断',
-                            ),
+                            (() => {
+                              const closedOp = cardOpOf(entry.id);
+                              const closedJudge = judgingOf(entry.id) || Boolean(busyOf(sessionOf(entry)));
+                              const closedBlock = closedOp
+                                ? `「${closedOp.label}」正在执行，等它返回`
+                                : closedJudge
+                                  ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁'
+                                  : loop.on
+                                    ? '连发进行中：先按掉顶上的「■ 停止连发」，再单独重新判断'
+                                    : '';
+                              return h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  disabled: Boolean(closedBlock),
+                                  onClick: () => {
+                                    if (closedBlock) {
+                                      say(closedBlock);
+                                      return;
+                                    }
+                                    rejudge(entry);
+                                  },
+                                  title: closedBlock
+                                    ? closedBlock
+                                    : '拿着它的初衷/过程/结论，对当下的代码与文档重新判断；可能判出没有新焦点',
+                                  style: {
+                                    ...BUTTON_STYLE,
+                                    marginLeft: 'auto',
+                                    opacity: closedBlock ? 0.45 : 1,
+                                    cursor: closedBlock ? 'not-allowed' : 'pointer',
+                                  },
+                                },
+                                closedJudge ? '判断中…' : '重新判断',
+                              );
+                            })(),
                           ),
                         )
                       : null,
