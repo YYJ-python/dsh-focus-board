@@ -8760,6 +8760,10 @@ function schedTick(now = Date.now()) {
     jobs: enqueued.map((job) => `${job.id}:${job.kind}:${job.itemId}`),
   });
   saveSched({ lastTick: now });
+  // 排完就派：机器转机器不许等到下一次 tick、更不许等人点「派发」（2026-11-05 望月）。
+  // 用 setImmediate 避免和本次 tick 的写盘互相踩；hostDispatch 自己有 hostBusy 锁。
+  setImmediate(() => { hostDispatch().catch(() => {}); });
+
   // 顺手刷新晨报：望月早上打开就能看到夜里发生了什么（主机侧，不依赖浏览器）。
   try {
     writeMorningBrief(board, now);
