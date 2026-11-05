@@ -7812,6 +7812,9 @@ function schedTick(now = Date.now()) {
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
   const gapOf = (item) => (isFastAuto(item) ? 3 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
+  // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
+  // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
+  let machineDirty = false;
   // 机机车道：多条大方向派出来的活轮着来 —— 上一次推进得最早的先排，别让一条霸占预算。
   // 「被需要」就该跑：别的未收尾条目用 links kind=blocks 指着它，说明下游在等它。
   // 这类条目自动 fast=true（3 分钟一轮），不用人点，也不用等它自己撞上节奏。
@@ -7857,6 +7860,7 @@ function schedTick(now = Date.now()) {
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
+      machineDirty = true;
       if (idle >= AUTO_IDLE_STOP) {
         item.status = 'blocked';
         item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答）。可能是它认为做完了但没 focus close —— 去「看全貌」核一下再决定收尾还是继续。`;
@@ -7911,6 +7915,7 @@ function schedTick(now = Date.now()) {
       autoStuck: '',
       lastKind: 'auto',
     };
+    machineDirty = true;
   }
   if (autoQueued) {
     autoDay.count += autoQueued;
@@ -7957,7 +7962,7 @@ function schedTick(now = Date.now()) {
     const lastMode = textOf((board.sched && board.sched.lastMode) || '');
     const modeChanged = Boolean(lastMode) && lastMode !== cfg.mode;
     if (modeChanged) logAction(board, 'scheduler', 'mode-change', { from: lastMode, to: cfg.mode });
-    if (modeChanged || !lastMode || enqueued.length || dir.jobs.length || needScan || autoReport) {
+    if (modeChanged || !lastMode || enqueued.length || dir.jobs.length || needScan || autoReport || machineDirty) {
       saveSched({ lastTick: cfg.lastTick, lastMode: cfg.mode });
     }
     return {
