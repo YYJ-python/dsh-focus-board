@@ -2650,6 +2650,45 @@ function loopSummary(open, now) {
   return buckets;
 }
 
+/**
+ * 节奏（v0.85）：每条焦点先归一个「调」，面板按它配色、排序、决定要不要先按住。
+ * 这不是审美问题 —— 焦点台的价值是「现在看哪一条」，一次摊开一片就等于没有焦点。
+ */
+const LIVE_WINDOW_MS = 5 * 60 * 1000;
+const BIZ_HINT_RE = /品牌|台账|货盘|预算|达播|达短|销量|投放|小红书|聚光|千帆|计划|占比|活动|渠道|数据/;
+const OPS_HINT_RE = /部署|重启|服务|日志|调度|权限|令牌|网关|数据库|迁移|备份|白名单|systemd|nginx|端口/;
+
+const TONE_LABEL = {
+  attention: '等你',
+  active: '正在跑',
+  machine: '机器在推',
+  biz: '业务',
+  ops: '运维',
+  idle: '非活跃',
+};
+
+function itemTone(item, now, liveAt) {
+  const owner = textOf(item.stall && item.stall.owner);
+  const verifyMode = textOf(item.verify && item.verify.mode);
+  const kind = item.kind || 'task';
+  const waiting =
+    item.status === 'blocked' ||
+    owner === 'human' ||
+    owner === 'authorization' ||
+    owner === 'policy' ||
+    (verifyMode && verifyMode !== 'machine') ||
+    kind === 'clarify' ||
+    (kind === 'choice' && !item.decision);
+  if (waiting) return 'attention';
+  if (liveAt && now - liveAt < LIVE_WINDOW_MS) return 'active';
+  if (item.lane === 'auto') return 'machine';
+  if (now - Number(item.updatedAt || 0) > 3 * DAY_MS) return 'idle';
+  const text = `${textOf(item.title)} ${textOf(item.next)} ${textOf(item.intent)}`;
+  if (OPS_HINT_RE.test(text)) return 'ops';
+  if (BIZ_HINT_RE.test(text)) return 'biz';
+  return 'idle';
+}
+
 function panelPayload() {
   const board = loadBoard();
   const open = humanOpen(board);
@@ -2667,6 +2706,19 @@ function panelPayload() {
     }
   }
   const now = Date.now();
+  const sessions = sessionIndex();
+  // 一条属于哪个调 + 它的会话是不是正在动（最近的会话文件 mtime 就是「在动」的证据）。
+  const toneOf = (item) => {
+    const sid = textOf(item.sessionId);
+    const liveAt = Number(sessions.get(sid) || 0);
+    const tone = itemTone(item, now, liveAt);
+    return {
+      tone,
+      toneLabel: TONE_LABEL[tone] || TONE_LABEL.idle,
+      liveAt,
+      live: Boolean(liveAt && now - liveAt < LIVE_WINDOW_MS),
+    };
+  };
   const graph = linkGraph(open);
   // 收尾过的条目不能从面板上凭空消失：留一份可翻的归档（最近的在前）。
   const closedItems = board.items
@@ -2680,6 +2732,12 @@ function panelPayload() {
       closed: closedItems.length,
       machine: machine.length,
       total: board.items.length,
+      // 按调计数：面板顶上那一排色块就是它（先看哪一类，由人自己定节奏）。
+      tone: open.reduce((acc, item) => {
+        const tone = toneOf(item).tone;
+        acc[tone] = Number(acc[tone] || 0) + 1;
+        return acc;
+      }, {}),
     },
     closed: closedItems.slice(0, 30).map((item) => ({
       id: item.id,
@@ -2716,6 +2774,8 @@ function panelPayload() {
       return {
         id: item.id,
         title: item.title,
+        // 调（tone）：等你 / 正在跑 / 机器在推 / 业务 / 运维 / 非活跃 —— 面板按它配色与排序。
+        ...toneOf(item),
         status: item.status,
         next: textOf(item.next),
         conclusion: textOf(item.conclusion),

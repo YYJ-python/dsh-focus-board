@@ -817,6 +817,35 @@ window.__ModuleLoader__.load({
      */
     const SESSION_BUSY = new Map();
 
+    /**
+     * 节奏（v0.85）：一张卡片先告诉你「这条属于哪一类、现在该不该动它」。
+     * 颜色不是装饰，是治理口径：红=等你、蓝=正在跑、紫=机器在推、绿=业务、橙=运维、灰=非活跃。
+     */
+    const TONE = {
+      attention: { label: '等你', color: 'var(--dsw-alias-state-warn-primary)', hint: '在等你：不处理它就走不下去' },
+      active: { label: '正在跑', color: 'var(--dsw-alias-brand-primary)', hint: '这个对话正在跑一轮：先别动，等它跑完' },
+      machine: { label: '机器在推', color: '#8b7cf6', hint: '机器车道自己在推，不需要你介入' },
+      biz: { label: '业务', color: '#3f9c6a', hint: '业务口径：台账 / 货盘 / 预算 / 品牌花费那类' },
+      ops: { label: '运维', color: '#c98a1a', hint: '运维：部署 / 服务 / 日志 / 调度 / 权限' },
+      idle: { label: '非活跃', color: 'var(--dsw-alias-label-secondary)', hint: '最近没动静：想起来再看' },
+    };
+    const TONE_ORDER = ['attention', 'active', 'machine', 'biz', 'ops', 'idle'];
+
+    /** 「正在跑」的呼吸灯：只定义一次，避免每个组件各插一遍 <style>。 */
+    function ensureRhythmStyle(doc) {
+      try {
+        if (!doc || doc.getElementById('fb-rhythm-style')) return;
+        const style = doc.createElement('style');
+        style.id = 'fb-rhythm-style';
+        style.textContent =
+          '@keyframes fbPulse{0%,100%{box-shadow:0 0 0 0 rgba(80,140,255,0)}50%{box-shadow:0 0 0 3px rgba(80,140,255,.18)}}' +
+          '@media (prefers-reduced-motion: reduce){.fb-live{animation:none !important}}';
+        doc.head.appendChild(style);
+      } catch {
+        /* 没有 document 就算了，样式只是锦上添花 */
+      }
+    }
+
     function busyOf(sessionId) {
       if (!sessionId) return null;
       return SESSION_BUSY.get(sessionId) || null;
@@ -6355,6 +6384,12 @@ window.__ModuleLoader__.load({
       const [board, setBoard, refresh] = useBoard();
       const [notice, setNotice] = React.useState('');
       const [filterKind, setFilterKind] = React.useState('all');
+      // 节奏开关：只看「等你」和「正在跑」的（其余先收起来，一件件来）。
+      const [onlyLive, setOnlyLive] = React.useState(false);
+      // 呼吸灯 keyframes 只插一次（没有 document 的环境就算了）。
+      React.useEffect(() => {
+        ensureRhythmStyle(typeof document !== 'undefined' ? document : null);
+      }, []);
       const [view, setView] = React.useState('items');
       // 折叠式列表：默认全收，同时只展开一条。
       const [expandedId, setExpandedId] = React.useState('');
@@ -6483,12 +6518,23 @@ window.__ModuleLoader__.load({
         // 待澄清的东西堵着所有后续动作，排最前。
         if ((item.kind || 'task') === 'clarify') return 0;
         if (item.kind === 'choice' && !item.decision) return 1;
-        return item.review && item.review !== 'fresh' ? 2 : 3;
+        // 等你动手的（受阻 / 缺授权 / 待回填）排第二：理完原则上的事再谈别的。
+        if (item.tone === 'attention') return 2;
+        return item.review && item.review !== 'fresh' ? 3 : item.tone === 'active' ? 5 : 4;
       };
       const kinds = ['all', 'clarify', 'choice', 'task', 'blocked', 'waiting'];
       const kindCount = (kind) =>
         kind === 'all' ? latest.length : latest.filter((item) => (item.kind || 'task') === kind).length;
-      const visible = latest.filter((item) => filterKind === 'all' || (item.kind || 'task') === filterKind);
+      const visible = latest.filter(
+        (item) =>
+          (filterKind === 'all' || (item.kind || 'task') === filterKind) &&
+          (!onlyLive || item.tone === 'attention' || item.tone === 'active'),
+      );
+      const toneCount = latest.reduce((acc, item) => {
+        const tone = item.tone || 'idle';
+        acc[tone] = Number(acc[tone] || 0) + 1;
+        return acc;
+      }, {});
       /**
        * 层级排序：主焦点在前，它的子焦点紧跟其后并缩进；孙焦点再进一层。
        * 人只要看「主焦点那一行 + 它下面缩进的孩子」，就能判断该在哪一层切入决策。
@@ -6862,9 +6908,14 @@ window.__ModuleLoader__.load({
               flexDirection: 'column',
               gap: 6,
               padding: '10px 12px',
-              border: '1px solid var(--dsw-alias-border-l1)',
+              // 左侧色条 = 这一条的「调」；边框也跟着变淡，让人一眼归类，不用读字。
+              border: `1px solid ${TONE[item.tone] ? TONE[item.tone].color : 'var(--dsw-alias-border-l1)'}`,
+              borderLeft: `3px solid ${TONE[item.tone] ? TONE[item.tone].color : 'var(--dsw-alias-border-l2)'}`,
               borderRadius: 10,
               background: 'var(--dsw-alias-bg-layer-1)',
+              // 正在跑的那条轻轻呼吸：不是催你去点，是告诉你「它自己在动，先别动它」。
+              animation: item.tone === 'active' ? 'fbPulse 1.8s ease-in-out infinite' : 'none',
+              opacity: item.tone === 'idle' ? 0.72 : 1,
             },
           },
           h(
@@ -6882,6 +6933,24 @@ window.__ModuleLoader__.load({
               { style: { color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } },
               item.id,
             ),
+            // 调（等你 / 正在跑 / 机器在推 / 业务 / 运维）—— 颜色就是治理口径，不用读字也知道该不该动。
+            item.tone
+              ? h(
+                  'span',
+                  {
+                    title: (TONE[item.tone] || TONE.idle).hint,
+                    style: {
+                      fontSize: 10,
+                      padding: '0 6px',
+                      borderRadius: 999,
+                      whiteSpace: 'nowrap',
+                      border: `1px solid ${(TONE[item.tone] || TONE.idle).color}`,
+                      color: (TONE[item.tone] || TONE.idle).color,
+                    },
+                  },
+                  (TONE[item.tone] || TONE.idle).label,
+                )
+              : null,
             h(
               'span',
               { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } },
@@ -7535,6 +7604,48 @@ window.__ModuleLoader__.load({
             'span',
             { style: { color: 'var(--dsw-alias-label-secondary)' } },
             `${counts.open || items.length} 项未收尾 · 进行中 ${counts.doing || 0} · 受阻 ${counts.blocked || 0} · 待决策 ${pending} · 待复核 ${due} · 本会话 ${mine}`,
+          ),
+          // 节奏条：每类几个，一眼看出「该先处理哪一类」。点一下就只留正在跑与等你的。
+          h(
+            'span',
+            { style: { display: 'flex', gap: 5, alignItems: 'center' } },
+            ...TONE_ORDER.filter((key) => toneCount[key]).map((key) =>
+              h(
+                'span',
+                {
+                  key,
+                  title: TONE[key].hint,
+                  style: {
+                    fontSize: 11,
+                    padding: '0 7px',
+                    borderRadius: 999,
+                    border: `1px solid ${TONE[key].color}`,
+                    color: TONE[key].color,
+                    whiteSpace: 'nowrap',
+                  },
+                },
+                `${TONE[key].label} ${toneCount[key]}`,
+              ),
+            ),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              onClick: () => setOnlyLive((prev) => !prev),
+              title: '只留「等你」和「正在跑」的，其余先收起来',
+              style: {
+                padding: '2px 10px',
+                borderRadius: 999,
+                border: `1px solid ${onlyLive ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                background: 'transparent',
+                color: onlyLive ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                fontFamily: 'inherit',
+                fontSize: 11,
+                cursor: 'pointer',
+              },
+            },
+            onlyLive ? '只看当下 ✓' : '只看当下',
           ),
           (() => {
             const eligible = latest.filter((item) => item.loop && item.loop.ok).length;
