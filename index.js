@@ -3332,6 +3332,20 @@ function mirrorRoute(req, res) {
     expiresAt: Number(grant.expiresAt || 0),
     scope: Array.isArray(grant.scope) ? grant.scope.slice(0, 4).map((row) => textOf(row)) : [],
   }));
+  // 授权台账在独立文件 grants.json 里（不跟 board.json 混），这里回落到那里读。
+  if (!grants.length) {
+    const store = loadGrants();
+    for (const grant of Array.isArray(store.grants) ? store.grants : []) {
+      grants.push({
+        id: textOf(grant.id),
+        name: textOf(grant.name),
+        category: textOf(grant.category),
+        mode: textOf(grant.mode) || 'ask',
+        expiresAt: Number(grant.expiresAt || 0),
+        scope: Array.isArray(grant.scope) ? grant.scope.slice(0, 4).map((row) => textOf(row)) : [],
+      });
+    }
+  }
   return sendJson(res, 200, { at: Date.now(), lessons, tools, grants });
 }
 
