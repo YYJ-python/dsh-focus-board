@@ -8328,8 +8328,8 @@ function schedCfg(board) {
   const activity = activityState(board);
   const eff =
     activity.mode === 'collab'
-      ? { tickSec: 120, minGapMin: 2, maxPerHour: 20, maxPerTick: 3 }
-      : { tickSec: 600, minGapMin: 10, maxPerHour: 10, maxPerTick: 3 };
+      ? { tickSec: 30, minGapMin: 1, maxPerHour: 60, maxPerTick: 4 }
+      : { tickSec: 60, minGapMin: 2, maxPerHour: 30, maxPerTick: 4 };
   return {
     enabled: raw.enabled !== false,
     cascade: raw.cascade !== false,
@@ -8527,7 +8527,7 @@ function schedTick(now = Date.now()) {
   // 其余机机活保持 8 分钟，避免 token 全面变大。
   // 快节奏判定：人提的截流条目（origin=human）与 agent 按人要求当场建的机机条目（fast=true）。
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
-  const gapOf = (item) => (isFastAuto(item) ? 1.5 : AUTO_GAP_MIN) * 60 * 1000;
+  const gapOf = (item) => (isFastAuto(item) ? 0.5 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
   // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
@@ -8578,7 +8578,7 @@ function schedTick(now = Date.now()) {
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
       if (Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
-      const noAnswerWaitMs = isFastAuto(item) ? Math.max(90000, gapOf(item)) : 25 * 60 * 1000;
+      const noAnswerWaitMs = isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
