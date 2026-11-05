@@ -3228,7 +3228,7 @@ function boardUiHtml() {
     '  });',
     '  if(!open.length)list.appendChild(el("div","muted","没有未收尾项"));',
     '}',
-    "document.getElementById('refresh').onclick=load;load();",
+    "document.getElementById('refresh').onclick=load;load();setInterval(load,15000);",
     '</script></body></html>',
   ].join('\n');
 }
