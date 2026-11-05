@@ -29,12 +29,13 @@ export {
   normalizeDirections as __norm,
   nativeTimingOf as __timing,
   isSystemishText as __systemish,
+  isHumanPromptText as __human,
   isSentResult as __sent,
 };
 `,
   'utf8',
 );
-const { __direction, __discover, __norm, __timing, __systemish, __sent } = await import(copyPath.href);
+const { __direction, __discover, __norm, __timing, __systemish, __human, __sent } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -177,6 +178,49 @@ ok(found5.jobs.length === 1 && !/scheduled message|reminder_prompt_json/.test(fo
 // 13) 走原生「自动化任务」投递也算发出去（scheduled 不能当失败，否则 5 轮后整批误判 blocked）
 ok(__sent('done') && __sent('scheduled'), 'done / scheduled 都算发出');
 ok(!__sent('failed') && !__sent('') && !__sent('stale'), 'failed / 空 / stale 不算发出');
+
+// 14) 2026-11-06 实测：DSH 实际投递的提醒外面还有一层 [SCHEDULE REMINDER]。
+//     以前只拦「以 This is a scheduled… 开头」，这层没剥 —— 发现轮自己的【大方向发现】提示
+//     被 intake 当成人话收走，生成了垃圾焦点 f-127（board.json 里 f-127.humanAsk 就是这段原文）。
+const reminderText = [
+  '[SCHEDULE REMINDER]',
+  'This is a scheduled message from the user',
+  'schedule_id_json: "schedule-7e55a7cf-d5d3-474a-b561-b5568a0eb305"',
+  'reminder_prompt_json: "【大方向发现】这一轮不是干活，是归纳。"',
+].join('\n');
+ok(!__human(reminderText), '[SCHEDULE REMINDER] 包着的提醒不算人话');
+ok(__systemish(reminderText), '[SCHEDULE REMINDER] 包着的提醒进不了素材池');
+ok(!__human('[自动推进] 【大方向发现】这一轮不是干活'), '[自动推进] 包着的提示不算人话');
+ok(__human('授人以鱼不如授人以渔，这句话写到总纲中吧'), '正常人话放行');
+ok(__human('[BUG] 上传两行同键直接整份失败'), '人以 [BUG] 开头的诉求不误伤');
+ok(__systemish('[SCHEDULE REMINDER]'), '只有包装没有内容也算系统文本');
+
+// 15) 机器自己写给方向的那段 prompt 不算人的原话：发现轮拿自己的派活提示去归纳 = 归纳自己。
+//     2026-11-06 实测：d-6 的提示词被 intake 拆成片段收进 unmatched。
+const board6 = emptyBoard();
+board6.directions = [
+  {
+    id: 'd-6',
+    title: '持续找 bug',
+    prompt: '持续找：跑起来、看日志、拿新老阵列对同一批数、查报错与静默失败；每轮找到就记成机机条目并修。',
+    enabled: true,
+    status: 'active',
+    cwd,
+    hostSessionId: 'session-target',
+    tags: [],
+    runs: [],
+  },
+];
+board6.sched = {
+  unmatched: [
+    { at: now - 4000, text: '持续找：跑起来、看日志、拿新老阵列对同一批数、查报错与静默失败', sessionId: 's' },
+    { at: now - 3000, text: '希望把周报也自动汇总', sessionId: 's' },
+    { at: now - 2000, text: '周报能不能按门店拆', sessionId: 's' },
+    { at: now - 1000, text: '周报图表太旧了', sessionId: 's' },
+  ],
+};
+const found6 = __discover(board6, { jobs: [], seq: 0 }, now);
+ok(found6.jobs.length === 1 && !/持续找：跑起来/.test(found6.jobs[0].prompt), '机器自己写的方向提示不进发现素材');
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

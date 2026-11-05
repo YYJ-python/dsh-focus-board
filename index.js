@@ -7542,9 +7542,29 @@ function intakeState(board) {
   };
 }
 
+/**
+ * 剥掉 DSH / 插件套在人话外面的那层壳（2026-11-06 实测）：
+ * 原生「自动化任务」投递过来的提醒是
+ *   [SCHEDULE REMINDER]\nThis is a scheduled message from the user\nschedule_id_json: ...
+ * 而插件自己的「自动推进」也可能是 [自动推进] 开头。以前只拦「以 This is a scheduled… 开头」，
+ * 于是带方括号前缀的那一层没拦住 —— 发现轮自己的【大方向发现】提示被 intake 当成人话，生成了垃圾焦点 f-127。
+ * 只剥认识的壳，不剥任意 [xxx]：人以 [BUG] 开头的正常诉求不能被误伤。
+ */
+const SYSTEM_ENVELOPE_RE = /^\[(SCHEDULE REMINDER|自动推进|机机|焦点台|系统|DSH)[^\]\n]*\]\s*/i;
+
+function stripSystemEnvelope(text) {
+  let t = textOf(text).trim();
+  for (let i = 0; i < 3; i += 1) {
+    const next = t.replace(SYSTEM_ENVELOPE_RE, '').trim();
+    if (next === t) break;
+    t = next;
+  }
+  return t;
+}
+
 /** 是不是「人自己说的那句」：插件注入、运行时上下文、系统提示都不算。 */
 function isHumanPromptText(text) {
-  const t = textOf(text).trim();
+  const t = stripSystemEnvelope(text);
   if (t.length < 6) return false;
   if (PLUGIN_MARKS.some((mark) => t.includes(mark))) return false;
   if (/^【(大方向|焦点台|机机|人工)/.test(t)) return false;
@@ -7553,19 +7573,21 @@ function isHumanPromptText(text) {
   // DSH 原生「自动化任务」投递过来的提醒，长这样（f-113 实测被当成人的原话收进 unmatched，
   // 结果是 AI 拿自己发出的提醒当素材去归纳，越归纳越像自己）：
   //   This is a scheduled message from the user\nschedule_id_json: ...\noccurrence_at: ...\nreminder_prompt_json: "..."
-  if (/^This is a scheduled message from the user\b/i.test(t)) return false;
+  // 只查开头一段：万一人在讨论这段包装文本本身，也不至于把整段话丢掉。
+  if (/This is a scheduled message from the user\b/i.test(t.slice(0, 400))) return false;
   if (/^(schedule_id_json|occurrence_at|reminder_prompt_json|prompt_json)\s*:/i.test(t)) return false;
   return true;
 }
 
 /** 片段级的同一道闸：unmatched 是拆句后的片段，收料与取料两边都要再拦一次。 */
 function isSystemishText(text) {
-  const t = textOf(text);
+  const t = stripSystemEnvelope(text);
   if (!t) return true;
   return (
-    /^This is a scheduled message from the user\b/i.test(t) ||
+    /This is a scheduled message from the user\b/i.test(t.slice(0, 400)) ||
     /^(schedule_id_json|occurrence_at|reminder_prompt_json|prompt_json)\s*:/i.test(t) ||
     /^【(大方向|焦点台|机机|人工)/.test(t) ||
+    /^\[(SCHEDULE REMINDER|自动推进)[^\]\n]*\]/i.test(t) ||
     /^The working directory changed/.test(t)
   );
 }
@@ -7654,6 +7676,9 @@ function intakeScan(board, now = Date.now()) {
         const utterRows = [];
         for (const segment of segments) {
           if (taken >= 3) break;
+          // 片段级再拦一次：外层包装被剥掉后，里面可能还剩 schedule_id_json 这类行，
+          // 它们既不参与归属判断，也不该进「该归纳成新方向」的素材池。
+          if (isSystemishText(segment)) continue;
           const hit = matchDirection(dirs, segment);
           if (!hit) {
             // 存长一点：方向 discovery 要让 AI 看懂诉求，60 字常把条件截掉。
@@ -8116,14 +8141,25 @@ function composeDiscoverPrompt(fragments, now, utterances = []) {
  */
 function directionDiscovery(board, cfg, now = Date.now()) {
   const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
-  const pool = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(
-    (entry) =>
-      entry &&
-      now - Number(entry.at || 0) < DISCOVER_WINDOW_MS &&
-      textOf(entry.text) &&
-      // 历史里已经混进来的系统包装文本（DSH 提醒 / 插件自己发的）不再当素材。
-      !isSystemishText(entry.text),
-  );
+  // 机器自己写给方向的那段提示词不算「人的原话」：人只看到标题，派活时喂给会话的却是整段 prompt。
+  // 不拦的话，发现轮会拿自己写过的派活提示去归纳，越归纳越像自己（2026-11-06 实测 d-6 的提示词
+  // 就被 intake 拆成片段收进了 unmatched）。
+  const ownPrompts = normalizeDirections(board.directions)
+    .map((dir) => textOf(dir.prompt).replace(/\s+/g, ''))
+    .filter((text) => text.length >= 20);
+  const isOwnPrompt = (text) => {
+    const norm = textOf(text).replace(/\s+/g, '');
+    if (norm.length < 12) return false;
+    return ownPrompts.some((prompt) => prompt.includes(norm) || norm.includes(prompt));
+  };
+  const usable = (entry) =>
+    entry &&
+    now - Number(entry.at || 0) < DISCOVER_WINDOW_MS &&
+    textOf(entry.text) &&
+    // 历史里已经混进来的系统包装文本（DSH 提醒 / 插件自己发的）不再当素材。
+    !isSystemishText(entry.text) &&
+    !isOwnPrompt(entry.text);
+  const pool = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(usable);
   const empty = { jobs: [], pool };
   if ((cfg && Array.isArray(cfg.jobs) ? cfg.jobs : []).some((job) => job && job.kind === 'discover')) return empty;
   const lastAt = Number(raw.lastDiscoverAt || 0);
@@ -8136,9 +8172,7 @@ function directionDiscovery(board, cfg, now = Date.now()) {
   const utterSource = Array.isArray(raw.utterances) && raw.utterances.length
     ? raw.utterances
     : (Array.isArray(raw.unmatched) ? raw.unmatched.map((row) => ({ ...row, directionId: '' })) : []);
-  const utterPool = utterSource.filter(
-    (entry) => entry && now - Number(entry.at || 0) < DISCOVER_WINDOW_MS && textOf(entry.text) && !isSystemishText(entry.text),
-  );
+  const utterPool = utterSource.filter(usable);
   const freshUtter = utterPool.filter((entry) => Number(entry.at || 0) > cursor);
   // 触发条件：没被接住的 ≥3 条；或全量人话里出现了 ≥5 条新样本（够归纳一次规律）。
   const enough = fresh.length >= DISCOVER_MIN_FRAGMENTS || freshUtter.length >= 5;
