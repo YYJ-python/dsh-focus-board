@@ -24,8 +24,10 @@
  * far the browser actually got.
  */
 
-window.__ModuleLoader__.load({
-  id: '@local/dsh-focus-board',
+if (!window.__dshFocusBoardBooted) {
+  window.__dshFocusBoardBooted = true;
+  window.__ModuleLoader__.load({
+  id: 'dsh-focus-board',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
@@ -8071,7 +8073,7 @@ window.__ModuleLoader__.load({
     return {
       // name 与 load({id}) 一致：能正常加载的插件（dsh-context 等）都带这个字段。
       // 缺它时加载器可能认不出「这条客户端半边属于哪个包」，于是既不注册、也不报错。
-      name: '@local/dsh-focus-board',
+      name: 'dsh-focus-board',
       // 只硬依赖 slots：uiWorkspace / sessions 由下面 services 的 getter 容错读取。
       // Cordis 少一个注入服务就整个 apply 不执行 —— 表现就是面板凭空消失、零报错。
       inject: ['slots'],
@@ -8147,4 +8149,5 @@ window.__ModuleLoader__.load({
       },
     };
   },
-});
+  });
+}
