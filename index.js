@@ -1720,7 +1720,10 @@ async function hostDispatch() {
         schedReport(job.id, 'skipped', '没有会话归属');
         return { ok: true, ran: false };
       }
-      const text = safeRejudgePrompt(item, board);
+      // followUp：上一次重判它回了话，但账本一个字没动 —— 这次只追问「落账」。
+      const text = job.followUp
+        ? `【重新判断】${item.id}「${item.title}」：你上一次已经回过一次判断，但账本上这一条没有任何变化（updatedAt 没动）。请二选一，别只在聊天里说：\n  ① 用 focus update 改 next/plan/note（或 focus close 收尾）；\n  ② 明确回一句「无需改动」并说明理由。\n现在账本上的下一步：${String(item.next || '（空）').slice(0, 400)}`
+        : safeRejudgePrompt(item, board);
       const viaSchedule = await fireViaSchedule(
         sessionId,
         `焦点 ${item.id}：重新判断`,
@@ -8743,8 +8746,27 @@ function schedTick(now = Date.now()) {
         hits: Array.isArray(mark.hits) ? mark.hits.slice(0, 6) : [],
         score: Number(mark.score || 0),
       });
-      runs[item.id] = { ...run, nextAt: coolUntil };
+      runs[item.id] = { ...run, nextAt: coolUntil, lastSentAt: now, lastSentGeneration: generation };
+
       continue;
+    }
+    // 1.5) 问过了、它也回了，但账本一个字没动 —— 补一次受限追问（同日最多 2 次）。
+    //      没有这段时：序号一前进，「无回答分支」就不再跑，条目会静默停在原地（f-6 就停了一小时）。
+    {
+      const askedAt = Number(run.lastSentAt || (Array.isArray(run.at) && run.at.length ? run.at[run.at.length - 1] : 0) || 0);
+      const answered = Number((mark && mark.seq) || 0) > Number(run.lastSentGeneration || 0);
+      const boardMoved = askedAt > 0 && Number(item.updatedAt || 0) > askedAt;
+      if (run.lastKind === 'rejudge' && askedAt > 0 && answered && !boardMoved) {
+        const day = new Date(now).toISOString().slice(0, 10);
+        const fu = run.followUps && run.followUps.day === day ? run.followUps : { day, count: 0 };
+        if (fu.count < 2 && !pending.has(`${item.id}:rejudge`)) {
+          cfg.seq += 1;
+          enqueued.push({ id: `j-${cfg.seq}`, itemId: item.id, kind: 'rejudge', at: now, generation: Number(mark.seq || 0), title: item.title, followUp: true });
+          runs[item.id] = { ...run, nextAt: coolUntil, lastSentAt: now, lastSentGeneration: Number(mark.seq || 0), followUps: { day, count: fu.count + 1 } };
+          logAction(board, 'scheduler', 'followup-queued', { itemId: item.id, count: fu.count + 1 });
+          continue;
+        }
+      }
     }
     // 2) 重新判断过、账本说这条能推进 → 该发送（同一条回答只一次）
     if (cfg.cascade && judgedAt && run.lastKind === 'rejudge' && run.lastGeneration === generation) {
