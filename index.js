@@ -7366,9 +7366,12 @@ function schedTick(now = Date.now()) {
     }
     if (dropped.length) {
       cfg.jobs = kept;
+      // 立刻落盘：这一轮很可能因为「没到盘点节奏」提前 return，不能指望后面的 saveSched。
+      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), jobs: kept };
       for (const job of dropped) {
         logAction(board, 'scheduler', 'job-dropped', { id: job.id, itemId: job.itemId, kind: job.kind, reason: '条目已收尾或不存在' });
       }
+      saveBoard(board);
     }
   }
   // 自动维护四个台账（工具 / 经验 / 授权 / 凭证）：一小时一次，只从「已经发生的事实」登记。
