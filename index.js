@@ -1559,7 +1559,34 @@ async function ensureNativeDirection(dirId) {
   const dir = normalizeDirections(initial.directions).find((entry) => entry.id === dirId);
   if (!dir) return { ok: false, reason: 'unknown-direction' };
   if (dir.status !== 'active' || !dir.enabled) return { ok: false, reason: 'direction-not-active' };
-  if (dir.nativeScheduleId) return { ok: true, skipped: 'already', id: dir.nativeScheduleId };
+  // 时间表变了就得让原生任务跟着变：以前只要 nativeScheduleId 在就直接 return，
+  // 于是「每天 00:30」被改成「每 90 分钟」后，面板上还是每天一次（2026-11-05 d-8 实测踩到）。
+  const timingKey = JSON.stringify(nativeTimingOf(dir.schedule));
+  if (dir.nativeScheduleId && textOf(dir.nativeTiming) === timingKey) {
+    return { ok: true, skipped: 'already', id: dir.nativeScheduleId };
+  }
+  if (dir.nativeScheduleId) {
+    try {
+      if (svc && typeof svc.delete === 'function') await svc.delete({ id: dir.nativeScheduleId });
+      logAction(loadBoard(), 'machine', 'direction-native-reschedule', {
+        directionId: dirId,
+        oldScheduleId: dir.nativeScheduleId,
+        reason: '时间表变了',
+      });
+    } catch {
+      /* 删不掉就继续建新的，最多留一条多余的，后面对账会清 */
+    }
+    const board0 = loadBoard();
+    const dirs0 = normalizeDirections(board0.directions);
+    const t0 = dirs0.find((entry) => entry.id === dirId);
+    if (t0) {
+      t0.nativeScheduleId = '';
+      t0.nativeTiming = '';
+      board0.directions = dirs0;
+      saveBoard(board0);
+    }
+    dir.nativeScheduleId = '';
+  }
   const check = workspaceCheck(dir.cwd);
   if (!check.ok) return { ok: false, reason: `cwd:${check.reason}` };
   let sessionId = textOf(dir.hostSessionId);
@@ -1582,6 +1609,7 @@ async function ensureNativeDirection(dirId) {
     target.hostSessionId = sessionId;
     target.hostSessionCwd = check.path;
     target.nativeScheduleId = textOf(record && record.id);
+    target.nativeTiming = timingKey;
     target.updatedAt = Date.now();
     board.directions = fresh;
     saveBoard(board);
