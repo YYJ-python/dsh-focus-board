@@ -1474,12 +1474,26 @@ function hostExecEnabled() {
 }
 
 /** 给一条大方向要一个属于它自己的会话（第一次用时创建，之后一直复用）。 */
-async function ensureDirectionSession(controller, board, dir) {
+async function ensureDirectionSession(controller, board, dir, probe = sessionSandboxMode) {
   const wanted = directionWorkspace(dir);
   const existing = textOf(dir.hostSessionId);
+  const mode = existing ? textOf(probe(existing)) : '';
+  const bad = Boolean(existing) && isBadSandboxMode(mode);
   // 换了工作空间就不能复用旧会话：会话的 cwd 在 create 时就定死了，
   // 复用它等于继续在起不了 shell 的目录里干活（2026-11-05 就是这么卡了 4 条）。
-  if (existing && textOf(dir.hostSessionCwd) === wanted) return existing;
+  // 会话挂着坏沙箱预设（workspace-write）同理：复用它等于每轮都派进一个起不了 shell 的会话
+  // —— f-129/f-130 就是这么被旧 d-2 会话钉住的。新会话会拿到 profile 的 defaultPreset。
+  if (existing && textOf(dir.hostSessionCwd) === wanted && !bad) return existing;
+  if (bad) {
+    const recent =
+      Number(dir.sessionRebuiltAt || 0) > Date.now() - 24 * 60 * 60 * 1000 ? Number(dir.sessionRebuilds || 0) : 0;
+    // 同一天内重建两次还是坏沙箱：不是会话旧了，是默认预设没改，再建也没用 —— 停下并写清。
+    if (recent >= 2) {
+      throw new Error(
+        `${dir.id} 的宿主会话仍是 ${mode} 沙箱（重建 ${recent} 次没用）：profile 的 defaultPreset 没落到 danger-full-access，机器会话起不了 shell`,
+      );
+    }
+  }
   const created = await controller.create({
     cwd: wanted,
   });
@@ -1490,9 +1504,24 @@ async function ensureDirectionSession(controller, board, dir) {
   if (target) {
     target.hostSessionId = sessionId;
     target.hostSessionCwd = wanted;
-    board.directions = fresh;
-    saveBoard(board);
   }
+  if (bad) {
+    const stamp = Date.now();
+    if (target) {
+      const recent =
+        Number(target.sessionRebuiltAt || 0) > stamp - 24 * 60 * 60 * 1000 ? Number(target.sessionRebuilds || 0) : 0;
+      target.sessionRebuilds = recent + 1;
+      target.sessionRebuiltAt = stamp;
+    }
+    logAction(board, 'machine', 'direction-session-rebuild', {
+      directionId: dir.id,
+      from: existing,
+      mode,
+      to: sessionId,
+    });
+  }
+  if (target) board.directions = fresh;
+  saveBoard(board);
   return sessionId;
 }
 
@@ -1821,13 +1850,16 @@ async function hostDispatch() {
         return { ok: true, ran: false };
       }
       const sessionId0 = textOf(item.sessionId);
-      let sessionId = sessionId0;
+      // 条目自己钉着的会话也可能挂着旧预设（上一轮从坏会话派过活）：先判一下，
+      // 坏了就当没有会话归属，重新落到大方向当前健康的宿主会话上（f-129/f-130 的根因）。
+      const staleSession = Boolean(sessionId0) && isBadSandboxMode(sessionSandboxMode(sessionId0));
+      let sessionId = staleSession ? '' : sessionId0;
       if (!sessionId) {
         // 没有会话归属：优先落到「这条大方向自己的会话」——那是机器车道，不是人的对话。
         const dirs0 = normalizeDirections(board.directions);
         const dir0 = dirs0.find((entry) => entry.id === textOf(item.directionId));
         if (!dir0) {
-          schedReport(job.id, 'skipped', '没有会话归属，也没有归属的大方向');
+          schedReport(job.id, 'skipped', staleSession ? '会话沙箱是 workspace-write，且没有归属的大方向可换' : '没有会话归属，也没有归属的大方向');
           return { ok: true, ran: false };
         }
         try {
@@ -1835,6 +1867,9 @@ async function hostDispatch() {
         } catch (error) {
           schedReport(job.id, 'failed', `建会话失败：${String((error && error.message) || error)}`);
           return { ok: false, reason: 'create-failed' };
+        }
+        if (staleSession) {
+          logAction(board, 'machine', 'item-session-rehome', { itemId: item.id, from: sessionId0, to: sessionId });
         }
         item.sessionId = sessionId;
         item.updatedAt = Date.now();
@@ -6720,6 +6755,113 @@ function transcriptTailLines(file, maxBytes) {
       }
     }
   }
+}
+
+/** 会话文件开头几帧（权限预设写在会话开头，只读尾部会漏掉）。 */
+function transcriptHeadLines(file, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    if (len <= 0) return [];
+    const buf = Buffer.allocUnsafe(len);
+    fs.readSync(fd, buf, 0, len, 0);
+    const offsets = [];
+    let at = buf.indexOf(ZSTD_MAGIC, 0);
+    while (at !== -1) {
+      offsets.push(at);
+      at = buf.indexOf(ZSTD_MAGIC, at + 4);
+    }
+    const parts = [];
+    for (let i = 0; i < offsets.length; i += 1) {
+      const slice = buf.subarray(offsets[i], i + 1 < offsets.length ? offsets[i + 1] : buf.length);
+      try {
+        parts.push(zlib.zstdDecompressSync(slice));
+      } catch {
+        /* 末尾半帧（读窗口截断）跳过 */
+      }
+    }
+    return Buffer.concat(parts).toString('utf8').split('\\n').filter(Boolean);
+  } catch {
+    return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/** 从 `from` 前面最近的 `{` 起，取出把花括号配平的那个 JSON 对象。 */
+function jsonObjectAt(text, from) {
+  const open = text.lastIndexOf('{', from);
+  if (open < 0) return '';
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = open; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = true;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return text.slice(open, i + 1);
+    }
+  }
+  return '';
+}
+
+/**
+ * 会话的沙箱模式：DSH 的 permissions.currentValue 由三条 whole-value 事件折叠
+ * （permission/preset、sandbox/mode、approval/policy），这里只关心 sandbox/mode 的最后一次值。
+ * 为什么需要它：workspace-write 在这台机器上起 bash 必崩 0xC0000142（l-69/l-79），
+ * 而旧会话会一直挂着旧预设——机器每轮派活都落回它，永远等不到人点「批准」。
+ * 为什么不用逐行 JSON.parse：会话文件是多帧 zstd 追加，帧边界会把几条记录粘在同一「行」里
+ * （实测：session 头 + permission/preset + sandbox/mode 三连），逐行解析会把权限事件漏掉。
+ */
+function pickSandboxMode(lines) {
+  const text = (Array.isArray(lines) ? lines : []).join('\n');
+  if (!text || text.indexOf('sandbox/mode') === -1) return '';
+  const re = /"type"\s*:\s*"sandbox\/mode"/g;
+  let match = null;
+  let hit = re.exec(text);
+  while (hit) {
+    match = hit;
+    hit = re.exec(text);
+  }
+  if (!match) return '';
+  try {
+    const rec = JSON.parse(jsonObjectAt(text, match.index));
+    return rec && rec.type === 'sandbox/mode' ? textOf(rec.data && rec.data.mode) : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 只认「已知会崩」的沙箱形态；未知（新会话还没写事件）一律放行，别把好会话误杀。 */
+function isBadSandboxMode(mode) {
+  return textOf(mode) === 'workspace-write';
+}
+
+function sessionSandboxMode(sessionId) {
+  const sid = textOf(sessionId);
+  if (!sid) return '';
+  const file = sessionFiles().get(sid);
+  if (!file) return '';
+  return pickSandboxMode([...transcriptHeadLines(file, 128 * 1024), ...transcriptTailLines(file, 256 * 1024)]);
 }
 
 /** 一条 message 里抽出文字 + 是否含工具调用（含 tool-call 的是过程步，不是成稿回答）。 */
