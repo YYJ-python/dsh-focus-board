@@ -8069,9 +8069,12 @@ window.__ModuleLoader__.load({
     diag({ event: 'module-loaded' });
 
     return {
-      // `uiWorkspace` / `sessions` must be DECLARED: reading an uninjected Cordis service throws.
-      // `sessions` 是「把提示词直接送进那条会话」的通道（不跳转、不写草稿）。
-      inject: ['slots', 'uiWorkspace', 'sessions'],
+      // name 与 load({id}) 一致：能正常加载的插件（dsh-context 等）都带这个字段。
+      // 缺它时加载器可能认不出「这条客户端半边属于哪个包」，于是既不注册、也不报错。
+      name: '@local/dsh-focus-board',
+      // 只硬依赖 slots：uiWorkspace / sessions 由下面 services 的 getter 容错读取。
+      // Cordis 少一个注入服务就整个 apply 不执行 —— 表现就是面板凭空消失、零报错。
+      inject: ['slots'],
       apply(ctx) {
         const services = {
           get uiWorkspace() {
