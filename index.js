@@ -681,7 +681,10 @@ function lessonListText(board, args) {
   const tag = textOf(args && args.tag).toLowerCase();
   const includeRetired = Boolean(args && args.all);
   const limit = Math.max(1, Math.min(50, Number((args && args.limit) || 12)));
-  let rows = normalizeLessons(board.lessons);
+  // 全量留一份：下面的 rows 只用于「显示哪些」，落盘必须写回全量（含退役的）。
+  // 写回 rows 会把退役经验一次 list 顺手删掉，写回未定义的 `lessons` 则直接抛错（f-51）。
+  const all = normalizeLessons(board.lessons);
+  let rows = all;
   // 默认给「在用 + 草稿」：草稿是自动从收尾焦点里收来的，采纳后才算数。
   if (!includeRetired) rows = rows.filter((lesson) => lesson.status !== 'retired');
   if (tag) rows = rows.filter((lesson) => lesson.tags.some((entry) => entry.toLowerCase() === tag));
@@ -694,7 +697,7 @@ function lessonListText(board, args) {
   if (!shown.length) return '经验库里没有匹配的条目。';
   // 被查过 = 被用过：命中次数累加，攒够自动升级成 skill（见 autoMaintain）。
   for (const lesson of shown) lesson.hits = Number(lesson.hits || 0) + 1;
-  board.lessons = lessons;
+  board.lessons = all;
   const lines = shown.map((lesson) => `${lessonLine(lesson)}：${lesson.body.replace(/\s+/g, ' ').slice(0, 100)}`);
   return `经验 ${rows.length} 条（显示 ${shown.length} 条，最近的在前）：\n${lines.join('\n')}`;
 }
@@ -5801,6 +5804,63 @@ const AUTO_PER_DAY = 24;
 const AUTO_ITEMS_PER_DIRECTION = 6;
 const AUTO_GAP_MIN = 8;
 const SCAN_EVERY_MS = 5 * 60 * 1000;
+// 机机复活（f-61）：条目因 idle 停住后，方向新一轮把它重新武装，最多 2 次。
+const AUTO_REVIVE_MAX = 2;
+
+/**
+ * 机机复活：把「因 idle 停住」的机器条目重新武装一轮。
+ *
+ * 为什么需要：schedTick 对 blocked 直接 continue，而 idle 闸门用 generation 判断
+ * 「上一轮有没有新回答」—— 会话读不到新回答时代次永远不前进，条目只能一路 idle+1
+ * 到 AUTO_IDLE_STOP 被 blocked，人工改回 doing 也会 25 分钟后再次判死（f-51/52/53 到 142/145）。
+ *
+ * 重新武装要同时清四个值，缺一个都发不出去：
+ *   - autoIdle = 0       → 下次不再是「又空转一轮」
+ *   - autoGeneration = 0 → 放开 `generation <= lastGeneration` 这道闸
+ *   - autoRounds = 0     → rounds>0 才走 idle 分支；不清就会在 generation 也是 0 时立刻再判 idle
+ *   - autoNextAt = 0     → 别让上一轮的 8 分钟间隔继续压着
+ * `revives` 单独计数并封顶 AUTO_REVIVE_MAX，避免「复活 → 空转 → 再停」的死循环。
+ * 只复活 idle 停住的（autoIdle >= AUTO_IDLE_STOP）；因授权/复核/无会话停住的别动 —— 那不是空转。
+ */
+function reviveIdleStoppedItems(board, directionId, now = Date.now()) {
+  const wanted = textOf(directionId);
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const runs = sched.runs && typeof sched.runs === 'object' ? { ...sched.runs } : {};
+  const items = Array.isArray(board.items) ? board.items : [];
+  const revived = [];
+  for (const item of items) {
+    if (item.lane !== 'auto') continue;
+    if (textOf(item.directionId) !== wanted) continue;
+    if (item.status !== 'blocked') continue;
+    const run = runs[item.id] && typeof runs[item.id] === 'object' ? runs[item.id] : {};
+    if (Number(run.autoIdle || 0) < AUTO_IDLE_STOP) continue;
+    if (Number(item.revives || 0) >= AUTO_REVIVE_MAX) continue;
+    const before = textOf(item.next);
+    item.status = 'open';
+    item.revives = Number(item.revives || 0) + 1;
+    item.revivedAt = now;
+    item.updatedAt = now;
+    const note =
+      `方向 ${wanted || '—'} 又起了一轮，上一轮停在 idle：先按现状重新评估（该做 / 已做完 / 绕不过什么），再决定继续或收尾。` +
+      `${before ? `原下一步：${before}` : ''}`;
+    item.next = note.slice(0, 400);
+    runs[item.id] = {
+      ...run,
+      autoIdle: 0,
+      autoGeneration: 0,
+      autoRounds: 0,
+      autoNextAt: 0,
+      autoStuck: '',
+      revivedAt: now,
+      revivedFrom: textOf(run.lastResult) || '',
+    };
+    revived.push(item.id);
+  }
+  if (!revived.length) return revived;
+  board.sched = { ...sched, runs };
+  logAction(board, 'scheduler', 'auto-revived', { directionId: wanted, items: revived, max: AUTO_REVIVE_MAX });
+  return revived;
+}
 
 function pad2(value) {
   return String(value).padStart(2, '0');
@@ -6906,6 +6966,56 @@ function schedCfg(board) {
   };
 }
 
+/**
+ * 落盘前与磁盘合并「只增不减」的调度计数（f-60）。
+ * 长耗时写者（hostDispatch / giteeAutoTick / 面板 POST /sched）手里那份板可能是几十秒前的，
+ * 整份覆盖会把别人刚写进去的代次盖回旧值 —— 2026-11-05 就因此让 seen 回到基线、
+ * 机机闸门（rounds > 0 && generation <= lastGeneration）永远成立，条目一路空转到判死；
+ * lastDirectionAt 也被写回 0，几条大方向撞车。
+ * 只合并这三个只增不减的量：runs / jobs / items 是真队列与真状态，合并要另立一步。
+ */
+function mergeSchedFromDisk(local) {
+  const out = {
+    seen: { ...(local.seen && typeof local.seen === 'object' ? local.seen : {}) },
+    autoDay: local.autoDay || null,
+    lastDirectionAt: Number(local.lastDirectionAt || 0),
+  };
+  let disk = null;
+  try {
+    disk = JSON.parse(fs.readFileSync(boardPath(), 'utf8'));
+  } catch {
+    return out; // 读不到盘就按本轮的写（第一次落盘 / 文件坏了）
+  }
+  const sched = disk && disk.sched && typeof disk.sched === 'object' ? disk.sched : null;
+  if (!sched) return out;
+
+  // seen：代次只许前进。磁盘 seq 更大就采磁盘那条；一样大时取 at 更晚的（命中词/分数一起带走）。
+  const diskSeen = sched.seen && typeof sched.seen === 'object' ? sched.seen : {};
+  for (const [itemId, mark] of Object.entries(diskSeen)) {
+    if (!mark || typeof mark !== 'object') continue;
+    const mine = out.seen[itemId];
+    const diskSeq = Number(mark.seq || 0);
+    const mineSeq = Number((mine && mine.seq) || 0);
+    if (!mine || diskSeq > mineSeq || (diskSeq === mineSeq && Number(mark.at || 0) > Number(mine.at || 0))) {
+      out.seen[itemId] = mark;
+    }
+  }
+
+  // autoDay：同一天取较大的 count；跨天不合并（别把昨天的预算带进今天，否则一天能跑两倍）。
+  const diskDay = sched.autoDay && typeof sched.autoDay === 'object' ? sched.autoDay : null;
+  const mineDay = out.autoDay && typeof out.autoDay === 'object' ? out.autoDay : null;
+  if (diskDay && mineDay && diskDay.day === mineDay.day) {
+    out.autoDay = {
+      day: mineDay.day,
+      count: Math.max(Number(diskDay.count || 0), Number(mineDay.count || 0)),
+    };
+  }
+
+  // lastDirectionAt：单调递增，谁大用谁（防把大方向之间的 10 分钟间隔写回 0 而让几条方向撞车）。
+  out.lastDirectionAt = Math.max(Number(sched.lastDirectionAt || 0), out.lastDirectionAt);
+  return out;
+}
+
 /** 一条 item 这一小时跑了几次（用 runs[itemId].at 数组算）。 */
 function runsWithinHour(run, now) {
   const at = Array.isArray(run && run.at) ? run.at : [];
@@ -7072,16 +7182,18 @@ function schedTick(now = Date.now()) {
       board.dirBrief = directionReport(board, now);
       board.dirBriefDay = localDayKey(now);
     }
+    // f-60：整份覆盖前先跟磁盘对一次「只增不减」的计数，别把别人刚写的代次/预算盖回旧值。
+    const merged = mergeSchedFromDisk({ seen, autoDay, lastDirectionAt });
     board.sched = {
       ...cfg,
-      seen,
+      seen: merged.seen,
       scan: scan.scan,
       runs,
       jobs: [...cfg.jobs, ...enqueued],
       scanAt: needScan ? now : scanAt,
-      autoDay,
+      autoDay: merged.autoDay,
       autoAt: autoReport ? now : autoAt,
-      lastDirectionAt,
+      lastDirectionAt: merged.lastDirectionAt,
       // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
       intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
       ...extra,
@@ -7225,8 +7337,12 @@ function schedReport(jobId, result, note) {
       directionId: job.directionId,
       note: textOf(note).slice(0, 120),
     });
+    // 方向新一轮真的发出去了 → 把上一轮停在 idle 的机器活重新武装一次（f-61）。
+    // 必须在上面那行 board.sched = {...} 之后：那一行会把 runs 覆盖回 cfg.runs。
+    const revived =
+      textOf(result) === 'done' ? reviveIdleStoppedItems(board, job.directionId || (dir && dir.id) || '', now) : [];
     saveBoard(board);
-    return { ok: true, direction: dir || null, tagged, mode: cfg.mode };
+    return { ok: true, direction: dir || null, tagged, revived, mode: cfg.mode };
   }
   // 机机：一轮发完只记「发了第几轮」，不动 autoRounds / autoNextAt（那些是调度器排的）。
   if (job.kind === 'auto') {
