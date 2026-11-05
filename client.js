@@ -235,7 +235,36 @@ if (!window.__dshFocusBoardBooted) {
       return `继续推进焦点台条目 ${item.id}「${item.title}」。下一步：${next}。先 focus list 看账本现状，再动手。`;
     }
 
-    function useBoard() {
+    /**
+ * 所有从焦点台发出去的提示词都必须过这里：抬头 = 条目 id + 标题 +（状态 · 方向 · kind）。
+ * 已经带「【焦点 」的不重复加（幂等）；正文自带【重新判断】【自动推进】等标签的保留，只补抬头。
+ * 为什么反复出问题：面板大框走过 composePrompt，但「连发 / 条带 / 级联 / 重新判断」是各自拼的，
+ * 各漏一处就丢一次标题（2026-11-05 望月第三次指出）。
+ */
+/** 活跃卡片的呼吸灯：keyframes 只插一次，重复调用无副作用。 */
+function ensureFocusPulseStyle() {
+  try {
+    if (typeof document === 'undefined' || document.getElementById('fb-pulse-style')) return;
+    const style = document.createElement('style');
+    style.id = 'fb-pulse-style';
+    style.textContent =
+      '@keyframes fbPulse{0%,100%{box-shadow:0 0 0 0 rgba(80,140,255,0)}50%{box-shadow:0 0 0 3px rgba(80,140,255,.20)}}' +
+      '@media (prefers-reduced-motion: reduce){.fb-live{animation:none !important}}';
+    document.head.appendChild(style);
+  } catch {
+    /* 没有 document 就算了，纯装饰 */
+  }
+}
+
+function framePrompt(item, body) {
+  const text = String(body == null ? '' : body).trim();
+  if (text.startsWith('【焦点 ')) return text;
+  const meta = [item && item.status ? item.status : 'open', (item && item.directionId) || '无方向', (item && item.kind) || 'task'].join(' · ');
+  const head = `【焦点 ${(item && item.id) || '?'}】${(item && item.title) || ''}\n（${meta}）`;
+  return text ? `${head}\n\n${text}` : head;
+}
+
+function useBoard() {
       const [board, setBoard] = React.useState(null);
       const [tick, setTick] = React.useState(0);
       React.useEffect(() => {
@@ -1188,7 +1217,7 @@ if (!window.__dshFocusBoardBooted) {
       const before = itemDigest(item);
       // 提示词每轮都重新取：Host 每次按账本现状生成，上一轮的 next 已经写进去了。
       // 上一轮零变化的话，把这件事附在后面一起发过去。
-      const text = LOOP.nudge ? `${item.resumePrompt}\n\n${LOOP.nudge}` : item.resumePrompt;
+      const text = framePrompt(item, LOOP.nudge ? `${item.resumePrompt}\n\n${LOOP.nudge}` : item.resumePrompt);
       try {
         await sendIntoSession(props, item, text);
       } catch (error) {
@@ -1592,7 +1621,7 @@ if (!window.__dshFocusBoardBooted) {
               const target = ((full && full.machine) || []).find((row) => row.id === job.itemId);
               if (!target) return report('dropped', '账本里没有这条了');
               if (!target.sessionId) return report('skipped', '没有会话归属');
-              const text = String(target.resumePrompt || '') || continuePrompt(target);
+              const text = framePrompt(target, String(target.resumePrompt || '') || continuePrompt(target));
               diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round });
               await sendIntoSession(props, { sendSessionId: target.sessionId }, text);
               await report('done', 'auto');
@@ -1727,6 +1756,7 @@ if (!window.__dshFocusBoardBooted) {
       // 横向对齐：直接沿用 DSH 自己的输入框宽度变量，与输入框同一级、同一条 max-width，
       // 这样连"手动拖拽对话宽度"都会自动跟随（--dsh-composer-card-max-width 由 DSH 维护）。
       const [expandedId, setExpandedId] = React.useState('');
+      // （活跃自动收缩在 FocusPanel 里做：条带没有 latest，放在这儿会 ReferenceError）
       // 常驻执行器：对话页开着就能消费调度队列（不依赖「调度」子页是否被打开）
       useJobRunner(props, items, setBoard, flash);
       const mine = items.filter((item) => sessionOf(item) && sessionOf(item) === props.sessionId);
@@ -6903,6 +6933,14 @@ if (!window.__dshFocusBoardBooted) {
       );
 
       const latest = board && Array.isArray(board.open) ? board.open : [];
+      // 活跃自动收缩：展开着的那条一旦「正在跑」，立刻收回去，版面让给还能动的事。
+      // 只收展开的那一条，不动别的；跑完仍可手动展开（不代表锁死）。
+      React.useEffect(() => {
+        ensureFocusPulseStyle();
+        if (!expandedId) return;
+        const target = (latest || []).find((row) => row.id === expandedId);
+        if (target && target.tone === 'active') setExpandedId('');
+      }, [expandedId, latest]);
       // 排序优先级：待拍板的选择题 → 待复核 → 其余。决策优先，这是「快速决策」的入口。
       const rank = (item) => {
         // 待澄清的东西堵着所有后续动作，排最前。
@@ -7137,9 +7175,11 @@ if (!window.__dshFocusBoardBooted) {
             say(lockedBy);
             return;
           }
-          const text =
+          const text = framePrompt(
+            entry,
             entry.rejudgePrompt ||
-            `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
+              `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`,
+          );
           setJudging(entry.id, true);
           try {
             const sid = await ensureSessionId(entry);
@@ -7329,6 +7369,14 @@ if (!window.__dshFocusBoardBooted) {
               gap: 6,
               padding: '10px 12px',
               border: `1px ${locked ? 'dashed' : 'solid'} var(--dsw-alias-border-l1)`,
+              // 左侧色条 + 呼吸灯 = 「这条正在跑」：样式即状态，不用读字（望月 2026-11-05 第三次提）。
+              borderLeft:
+                item.tone === 'active'
+                  ? '3px solid var(--dsw-alias-brand-primary)'
+                  : item.tone === 'attention'
+                    ? '3px solid var(--dsw-alias-state-warn-primary)'
+                    : '3px solid var(--dsw-alias-border-l2)',
+              animation: item.tone === 'active' ? 'fbPulse 2s ease-in-out infinite' : 'none',
               borderRadius: 10,
               background: 'var(--dsw-alias-bg-layer-1)',
               // 变得不显眼：降饱和 + 半透明，但文字仍读得清（0.55 以下就看不清标题了）。
