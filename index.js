@@ -1705,8 +1705,8 @@ async function hostDispatch() {
     // rejudge 也归宿主：以前只有客户端执行器认它，浏览器不在线时它会一直躺在队列里（f-6 的 j-126 就是这样）。
     const job =
       cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host') ||
-      cfg.jobs.find((entry) => entry.kind === 'auto' && entry.executor === 'host') ||
-      cfg.jobs.find((entry) => entry.kind === 'rejudge' && entry.executor === 'host') ||
+      cfg.jobs.find((entry) => entry.kind === 'auto' && (!entry.executor || entry.executor === 'host')) ||
+      cfg.jobs.find((entry) => entry.kind === 'rejudge' && (!entry.executor || entry.executor === 'host')) ||
       cfg.jobs.find((entry) => entry.kind === 'discover' && entry.executor === 'host');
     if (!job) return { ok: true, ran: false };
     if (job.kind === 'rejudge') {
@@ -8333,7 +8333,7 @@ function schedCfg(board) {
   return {
     enabled: raw.enabled !== false,
     cascade: raw.cascade !== false,
-    tickSec: Math.max(60, Math.min(7200, Number(ov.tickSec) || eff.tickSec)),
+    tickSec: Math.max(15, Math.min(7200, Number(ov.tickSec) || eff.tickSec)),
     maxPerTick: Math.max(1, Math.min(20, Number(ov.maxPerTick) || eff.maxPerTick)),
     minGapMin: Math.max(1, Math.min(240, Number(ov.minGapMin) || eff.minGapMin)),
     maxPerHour: Math.max(1, Math.min(50, Number(ov.maxPerHour) || eff.maxPerHour)),
