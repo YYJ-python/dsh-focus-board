@@ -833,6 +833,20 @@ if (!window.__dshFocusBoardBooted) {
      */
     const SESSION_BUSY = new Map();
 
+    /** 正在「重新判断」里的条目 id（点击到发送成功之间的窗口，也包含在内）。 */
+    const JUDGING = new Set();
+
+    function judgingOf(itemId) {
+      return JUDGING.has(itemId);
+    }
+
+    function setJudging(itemId, on) {
+      if (!itemId) return;
+      if (on) JUDGING.add(itemId);
+      else JUDGING.delete(itemId);
+      LOOP.emit();
+    }
+
     function busyOf(sessionId) {
       if (!sessionId) return null;
       return SESSION_BUSY.get(sessionId) || null;
@@ -6725,6 +6739,7 @@ if (!window.__dshFocusBoardBooted) {
         const text =
           entry.rejudgePrompt ||
           `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
+        setJudging(entry.id, true);
         try {
           const sid = await ensureSessionId(entry);
           await sendIntoSession(props, { ...entry, sessionId: sid }, text);
@@ -6752,11 +6767,15 @@ if (!window.__dshFocusBoardBooted) {
                 /* 级联失败不影响主流程 */
               }
             })
-            .finally(() => clearBusy(sid, entry.id));
+            .finally(() => {
+              clearBusy(sid, entry.id);
+              setJudging(entry.id, false);
+            });
           say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
         } catch (error) {
           const reason = String((error && error.message) || error);
           diag({ event: 'rejudge-send', id: entry.id, ok: false, reason });
+          setJudging(entry.id, false);
           say(`重新判断没能发出去：${reason}`);
         }
       };
@@ -7346,16 +7365,28 @@ if (!window.__dshFocusBoardBooted) {
               },
               '过去看',
             ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => rejudge(item),
-                title: '拿它的初衷/过程/结论，对当下的代码与文档重新判一次；可能判出「按原样推进」或「该收尾了」',
-                style: { ...BUTTON_STYLE },
-              },
-              '重新判断',
-            ),
+            (() => {
+              const judging = judgingOf(item.id) || Boolean(busyOf(sessionOf(item)));
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: judging,
+                  onClick: () => {
+                    if (!judging) rejudge(item);
+                  },
+                  title: judging
+                    ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁（结果会写回账本）'
+                    : '拿它的初衷/过程/结论，对当下的代码与文档重新判一次；可能判出「按原样推进」或「该收尾了」',
+                  style: {
+                    ...BUTTON_STYLE,
+                    opacity: judging ? 0.55 : 1,
+                    cursor: judging ? 'default' : 'pointer',
+                  },
+                },
+                judging ? '判断中…' : '重新判断',
+              );
+            })(),
             h(
               'button',
               {

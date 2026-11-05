@@ -7350,6 +7350,27 @@ function runsWithinHour(run, now) {
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
+  // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
+  if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
+    const known = new Set(board.items.map((item) => item.id));
+    const alive = new Set(board.items.filter((item) => isOpen(item)).map((item) => item.id));
+    const kept = [];
+    const dropped = [];
+    for (const job of cfg.jobs) {
+      const needsItem = job && job.itemId && (job.kind === 'rejudge' || job.kind === 'send');
+      if (needsItem && (!known.has(job.itemId) || !alive.has(job.itemId))) {
+        dropped.push(job);
+        continue;
+      }
+      kept.push(job);
+    }
+    if (dropped.length) {
+      cfg.jobs = kept;
+      for (const job of dropped) {
+        logAction(board, 'scheduler', 'job-dropped', { id: job.id, itemId: job.itemId, kind: job.kind, reason: '条目已收尾或不存在' });
+      }
+    }
+  }
   // 自动维护四个台账（工具 / 经验 / 授权 / 凭证）：一小时一次，只从「已经发生的事实」登记。
   const autoAt = Number((board.sched && board.sched.autoAt) || 0);
   let autoReport = null;
