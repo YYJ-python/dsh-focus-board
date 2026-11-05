@@ -4208,6 +4208,147 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 看全貌：把某条会话最近发生的事摊开 —— 发了什么提示词、调了哪些工具、回了什么。
+     * 只读；按需拉一次，不轮询。
+     */
+    function TraceBlock(props) {
+      const [data, setData] = React.useState(null);
+      const [busy, setBusy] = React.useState(true);
+      const [failed, setFailed] = React.useState('');
+      React.useEffect(() => {
+        let alive = true;
+        const load = async () => {
+          try {
+            const response = await fetch(
+              `${API}trace?session=${encodeURIComponent(props.sessionId || '')}&limit=${props.limit || 60}${props.item ? `&item=${encodeURIComponent(props.item)}` : ''}`,
+            );
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const json = await response.json();
+            if (alive) setData(json);
+          } catch (error) {
+            if (alive) setFailed(String((error && error.message) || error));
+          } finally {
+            if (alive) setBusy(false);
+          }
+        };
+        if (props.sessionId) load();
+        else setBusy(false);
+        return () => {
+          alive = false;
+        };
+      }, [props.sessionId, props.limit, props.item]);
+
+      const styleBox = {
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+        padding: '8px 10px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-base)',
+        maxHeight: 360,
+        overflowY: 'auto',
+      };
+
+      if (!props.sessionId) {
+        return h('div', { style: { ...styleBox, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '这条没有会话记录（还没跑过，或会话已被删）。');
+      }
+      if (busy) {
+        return h('div', { style: { ...styleBox, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '正在读会话记录…');
+      }
+      if (failed) {
+        return h('div', { style: { ...styleBox, fontSize: 12, color: 'var(--dsw-alias-state-warn-primary)' } }, `读不出来：${failed}`);
+      }
+      const events = (data && data.events) || [];
+      if (!events.length) {
+        return h('div', { style: { ...styleBox, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, props.item ? '这条轮次里没有可读记录（可能还没轮到它）。' : '这条会话里没有可读的记录。');
+      }
+      const stamp = (at) => (at ? new Date(Number(at)).toLocaleString('zh-CN', { hour12: false }) : '—');
+      const GLYPH = { prompt: '📥 提示词', call: '🔧 调工具', result: '📤 工具输出', answer: '💬 回答', end: '⏹ 轮次结束' };
+      const mono = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' };
+      return h(
+        'div',
+        { style: styleBox },
+        h(
+          'div',
+          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+          `${props.item ? `只看 ${props.item} 那一轮 · ` : ''}会话 ${String(props.sessionId).slice(0, 20)}… · ${events.length} 条${data && data.total ? `（共 ${data.total} 条，显示尾部）` : ''}`,
+        ),
+        ...events.map((event, index) =>
+          h(
+            'div',
+            {
+              key: `${event.at}-${index}`,
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 3,
+                paddingTop: index ? 6 : 0,
+                borderTop: index ? '1px dashed var(--dsw-alias-border-l1)' : 'none',
+              },
+            },
+            h(
+              'div',
+              { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+              `${stamp(event.at)} · ${GLYPH[event.kind] || event.kind}`,
+            ),
+            event.kind === 'call'
+              ? h(
+                  'div',
+                  { style: { ...mono, fontSize: 11, color: 'var(--dsw-alias-label-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-all' } },
+                  `${event.name} ${event.text || ''}`.trim(),
+                )
+              : event.kind === 'result'
+                ? h(
+                    'details',
+                    { style: { fontSize: 11 } },
+                    h(
+                      'summary',
+                      { style: { cursor: 'pointer', color: 'var(--dsw-alias-label-secondary)' } },
+                      `${String(event.text || '').slice(0, 90).replace(/\n/g, ' ')}${String(event.text || '').length > 90 ? ' …' : ''}`,
+                    ),
+                    h(
+                      'pre',
+                      {
+                        style: {
+                          ...mono,
+                          margin: '4px 0 0',
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: 'var(--dsw-alias-bg-layer-2)',
+                          border: '1px solid var(--dsw-alias-border-l1)',
+                          whiteSpace: 'pre-wrap',
+                          wordBreak: 'break-all',
+                          maxHeight: 240,
+                          overflow: 'auto',
+                          fontSize: 11,
+                          color: 'var(--dsw-alias-label-secondary)',
+                        },
+                      },
+                      event.text || '',
+                    ),
+                  )
+                : h(
+                    'div',
+                    {
+                      style: {
+                        fontSize: 12,
+                        lineHeight: 1.55,
+                        whiteSpace: 'pre-wrap',
+                        color:
+                          event.kind === 'end'
+                            ? 'var(--dsw-alias-label-secondary)'
+                            : 'var(--dsw-alias-label-primary)',
+                      },
+                    },
+                    event.kind === 'end' ? `这一轮结束：${event.text || '未知'}` : event.text || '',
+                  ),
+          ),
+        ),
+      );
+    }
+
+    /**
      * 机机：大方向派出来的活，机器自己一轮轮推进。
      * 这里只「看」，不需要人点任何东西；留两个刹车：叫停、收回人工。
      */
@@ -4218,6 +4359,7 @@ window.__ModuleLoader__.load({
       const say = props.say || (() => {});
       const refresh = props.refresh || (() => {});
       const [busy, setBusy] = React.useState('');
+      const [traceOf, setTraceOf] = React.useState('');
       const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
 
       const labelOf = (id) => {
@@ -4354,9 +4496,38 @@ window.__ModuleLoader__.load({
                             `最近进展：${item.lastNote}`,
                           )
                         : null,
+                      item.lastAnswer
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                fontSize: 12,
+                                lineHeight: 1.55,
+                                whiteSpace: 'pre-wrap',
+                                padding: '6px 8px',
+                                borderRadius: 6,
+                                background: 'var(--dsw-alias-bg-base)',
+                                border: '1px solid var(--dsw-alias-border-l1)',
+                                color: 'var(--dsw-alias-label-primary)',
+                                maxHeight: 120,
+                                overflowY: 'auto',
+                              },
+                            },
+                            `它最后一轮说：${item.lastAnswer}`,
+                          )
+                        : null,
                       h(
                         'div',
                         { style: { display: 'flex', gap: 8 } },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            onClick: () => setTraceOf(traceOf === item.id ? '' : item.id),
+                            style: { ...BUTTON_STYLE, fontWeight: 600 },
+                          },
+                          traceOf === item.id ? '收起全貌' : '看全貌',
+                        ),
                         h(
                           'button',
                           {
@@ -4378,6 +4549,35 @@ window.__ModuleLoader__.load({
                           '收回人工',
                         ),
                       ),
+                      traceOf === item.id
+                        ? h(
+                            'div',
+                            { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
+                            h(
+                              'div',
+                              {
+                                style: {
+                                  fontSize: 11,
+                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                                  color: 'var(--dsw-alias-label-secondary)',
+                                  display: 'flex',
+                                  flexDirection: 'column',
+                                  gap: 2,
+                                },
+                              },
+                              ...(item.runLog || []).length
+                                ? (item.runLog || []).map((entry, runIndex) =>
+                                    h(
+                                      'div',
+                                      { key: runIndex },
+                                      `${new Date(Number(entry.at)).toLocaleString('zh-CN', { hour12: false })} · 第 ${entry.round} 轮 · ${entry.result}${entry.note ? ` · ${entry.note}` : ''}`,
+                                    ),
+                                  )
+                                : [h('div', { key: 'none' }, '还没有轮次记录')],
+                            ),
+                            h(TraceBlock, { sessionId: item.sessionId, item: item.id, limit: 120 }),
+                          )
+                        : null,
                     ),
                   ),
                 ),
@@ -5106,6 +5306,7 @@ window.__ModuleLoader__.load({
       const [intervalMin, setIntervalMin] = React.useState(180);
       const [busy, setBusy] = React.useState(false);
       const [runsOf, setRunsOf] = React.useState('');
+      const [traceOf, setTraceOf] = React.useState('');
       const say = props.say || (() => {});
       const refresh = props.refresh || (() => {});
 
@@ -5435,6 +5636,17 @@ window.__ModuleLoader__.load({
               'button',
               {
                 type: 'button',
+                disabled: !dir.hostSessionId,
+                onClick: () => setTraceOf(traceOf === dir.id ? '' : dir.id),
+                style: BUTTON_STYLE,
+                title: dir.hostSessionId ? `会话 ${dir.hostSessionId}` : '还没跑过，没有会话',
+              },
+              traceOf === dir.id ? '收起全貌' : '看它跑过什么',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
                 onClick: () => {
                   if (!window.confirm(`删除大方向「${dir.title}」？留档的提示词也会一起删掉。`)) return;
                   act({ action: 'delete', id: dir.id }, '已删除');
@@ -5465,6 +5677,9 @@ window.__ModuleLoader__.load({
                   ),
                 ),
               )
+            : null,
+          traceOf === dir.id
+            ? h(TraceBlock, { sessionId: dir.hostSessionId, limit: 80 })
             : null,
         );
       });

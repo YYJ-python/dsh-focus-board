@@ -2722,10 +2722,18 @@ function panelPayload() {
           : null,
       };
     }),
-    // 机机：大方向派出来的活，单独一页；只给最小可读形状（不塞提示词，省 token）。
+    // 机机：大方向派出来的活，单独一页；只给最小可读形状 + 「这台机器干了什么」的全过程线索。
     machine: machine.map((item) => {
       const notes = Array.isArray(item.notes) ? item.notes : [];
       const run = (board.sched && board.sched.runs && board.sched.runs[item.id]) || {};
+      // 最后一轮的回答：从这条会话的成稿回答里取（有缓存，不会每条都重解）。
+      let lastAnswer = '';
+      try {
+        const answers = transcriptAnswers(item.sessionId);
+        if (answers.length) lastAnswer = textOf(answers[answers.length - 1].text).slice(0, 400);
+      } catch {
+        lastAnswer = '';
+      }
       return {
         id: item.id,
         title: item.title,
@@ -2737,7 +2745,9 @@ function panelPayload() {
         loop: loopState(item, now),
         updatedAt: Number(item.updatedAt || 0),
         sessionId: item.sessionId || '',
-        // 下一轮要发的话（客户端执行 auto 任务时直接用，不必自己拼）。
+        // 每一轮的时间/结果/附注 —— 卡片里能直接展开看。
+        runLog: (Array.isArray(run.log) ? run.log : []).slice(-12),
+        lastAnswer,
         resumePrompt: resumePromptOf(item),
         lastNote: textOf(notes.length ? notes[notes.length - 1].text : '').slice(0, 160),
       };
@@ -5341,6 +5351,128 @@ function transcriptAnswers(sessionId) {
   return found;
 }
 
+/**
+ * 一条会话最近发生的事：发了什么提示词、调了哪些工具（参数 + 输出）、回了什么话、这一轮怎么结束的。
+ * 「看全貌」用它 —— 只看条目上那几行字，根本没法验证机器昨晚到底干了什么。
+ *
+ * item 给了就只留「这一条那一轮」：以提示词为界，提示词里提到这条 id 的那一段才算它的。
+ */
+function transcriptTrace(sessionId, limit = 60, itemId = '') {
+  const sid = textOf(sessionId);
+  const wantItem = textOf(itemId);
+  if (!sid) return { sessionId: '', events: [], file: '', item: wantItem };
+  const file = sessionFiles().get(sid);
+  if (!file) return { sessionId: sid, events: [], file: '', item: wantItem };
+  const events = [];
+  // 归属不能看「提示词到没到」：机机会一次往同一条会话里塞好几条（mode=queue），
+  // 而 agent 是一轮一轮按顺序消费的 —— 日志顺序里那几条提示词紧挨着，工具调用却属于
+  // 先入队的那一轮（2026-11-05 实测把 f-48 的活全算到 f-50 头上）。
+  // 所以按「轮」归属：turn/start 时从队列里取一条最先进队的提示词，那一轮就归它。
+  const queue = [];
+  let current = '';
+  let index = 0;
+  const push = (event) => {
+    if (wantItem && current !== wantItem) return;
+    events.push(event);
+  };
+  for (const line of transcriptTailLines(file, 2 * 1024 * 1024)) {
+    if (!line) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const at = Number(rec.time || 0);
+    if (rec.type === 'agent/inbox/spliced') {
+      const inserted = rec.data && Array.isArray(rec.data.inserted) ? rec.data.inserted : [];
+      const text = inserted
+        .map((message) => messageSpeech(message).text)
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      if (!text) continue;
+      // 归属只看「第一段」——后面那些是运行时上下文（里面带着全账本表格，什么 id 都有）。
+      const head = inserted.length ? messageSpeech(inserted[0]).text : '';
+      const matched = head.match(/【(?:焦点|大方向)\s*(f-\d+|d-\d+)】/) || head.match(/(f-\d+|d-\d+)/);
+      const owner = matched ? matched[1] : '';
+      if (owner) queue.push(owner);
+      if (!wantItem || owner === wantItem) {
+        events.push({ at, kind: 'prompt', text: text.slice(0, 1500), item: owner, seq: index++ });
+      }
+      continue;
+    }
+    if (rec.type === 'turn/start') {
+      current = queue.shift() || current;
+      continue;
+    }
+    if (rec.type === 'tool/call') {
+      const data = rec.data || {};
+      let args = '';
+      try {
+        args = typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments || {});
+      } catch {
+        args = '';
+      }
+      push({ at, kind: 'call', name: textOf(data.name) || 'tool', text: args.slice(0, 600), seq: index++ });
+      continue;
+    }
+    if (rec.type === 'tool/result') {
+      const message = (rec.data && rec.data.message) || {};
+      const content = Array.isArray(message.content) ? message.content : [];
+      const text = content
+        .map((block) => (block && block.type === 'text' ? block.text : ''))
+        .filter(Boolean)
+        .join('\n')
+        .trim();
+      if (!text) continue;
+      push({ at, kind: 'result', text: text.slice(0, 900), seq: index++ });
+      continue;
+    }
+    if (rec.type === 'turn/end') {
+      const reason = (rec.data && rec.data.reason && (rec.data.reason.kind || '')) || '';
+      push({ at, kind: 'end', text: reason, seq: index++ });
+      continue;
+    }
+    if (rec.type !== 'assistant/message') continue;
+    const content =
+      rec.data && rec.data.message && Array.isArray(rec.data.message.content) ? rec.data.message.content : [];
+    const texts = content
+      .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+      .map((block) => block.text)
+      .join('\n')
+      .trim();
+    if (texts) push({ at, kind: 'answer', text: texts.slice(0, 1500), seq: index++ });
+  }
+  return {
+    sessionId: sid,
+    item: wantItem,
+    events: events.slice(-limit),
+    total: events.length,
+    file: path.basename(path.dirname(file)),
+  };
+}
+
+/** GET /focus-board/trace?session=ID&item=f-48&limit=60 —— 只读，给面板「看全貌」用。 */
+function traceRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+  let sessionId = '';
+  let item = '';
+  let limit = 60;
+  try {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    sessionId = textOf(url.searchParams.get('session'));
+    item = textOf(url.searchParams.get('item'));
+    limit = Math.max(5, Math.min(200, Number(url.searchParams.get('limit')) || 60));
+  } catch {
+    /* 参数坏了就当空 */
+  }
+  if (!sessionId) return sendJson(res, 400, { error: 'need session' });
+  const trace = transcriptTrace(sessionId, limit, item);
+  return sendJson(res, 200, { ...trace, at: Date.now() });
+}
+
 /** 从一条焦点里抽「关键词信号」：条目 id（10）/ 路径与文件名（5）/ 英文词（3）/ 中文 4~6 字片段（4~6）。 */
 function signalTokens(item) {
   const tokens = new Map();
@@ -5701,6 +5833,7 @@ function composeDirectionPrompt(dir, now) {
     '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
     `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板，也不许向人要东西** —— 不要建 kind:'choice' / 'clarify'，不要在条目里写「等你授权」。碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就绕开：换一条不需要授权的实现路径；绕不过就把这条标成停下并写清「绕不过什么」，然后去做别的。别来问我。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
     '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
+    '5. 派出去的活要收口：后面几轮里，**做完了就 focus close 写结论；做不动就 focus update 把卡点写进 stallNote 与 next**。别把已完成的条目挂着 —— 机器会以为它还在跑，最后按「没进展」把它停掉，人就只能看到一条 blocked。',
     '5. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
     '6. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
   ].join('\n');
@@ -6023,6 +6156,9 @@ function schedTick(now = Date.now()) {
     );
   for (const item of machineQueue) {
     if (item.lane !== 'auto') continue;
+    // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
+    // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。
+    if (item.status === 'blocked') continue;
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
@@ -6031,17 +6167,17 @@ function schedTick(now = Date.now()) {
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);
     if (rounds > 0 && generation <= lastGeneration) {
-      // 上一轮还没换来新回答：等。等太久就记一次空转，两次就停。
+      // 上一轮还没换来新回答：等。按间隔计时，等满两轮才判空转（不再每 tick 都 +1）。
+      if (Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
-      if (sentAt && now - sentAt > 25 * 60 * 1000) {
-        const idle = Number(run.autoIdle || 0) + 1;
-        runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + autoGap };
-        if (idle >= AUTO_IDLE_STOP) {
-          item.status = 'blocked';
-          item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答），停下等新证据`;
-          item.updatedAt = now;
-          logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle });
-        }
+      if (!sentAt || now - sentAt <= 25 * 60 * 1000) continue;
+      const idle = Number(run.autoIdle || 0) + 1;
+      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + autoGap };
+      if (idle >= AUTO_IDLE_STOP) {
+        item.status = 'blocked';
+        item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答）。可能是它认为做完了但没 focus close —— 去「看全貌」核一下再决定收尾还是继续。`;
+        item.updatedAt = now;
+        logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle });
       }
       continue;
     }
@@ -6248,6 +6384,16 @@ function schedReport(jobId, result, note) {
     runsAuto[job.itemId] = {
       ...prev,
       at: [...(Array.isArray(prev.at) ? prev.at : []), now].slice(-20),
+      // 每一轮的完整交代：第几轮、什么时候、结果、附注（面板按它画「这台机器干了什么」）。
+      log: [
+        ...(Array.isArray(prev.log) ? prev.log : []),
+        {
+          at: now,
+          round: Number(job.round || 0),
+          result: textOf(result) || 'done',
+          note: textOf(note).slice(0, 200),
+        },
+      ].slice(-20),
       lastKind: 'auto',
       lastGeneration: Number(job.generation || prev.autoGeneration || 0),
       lastResult: textOf(result) + (textOf(note) ? `:${textOf(note).slice(0, 80)}` : ''),
@@ -6509,6 +6655,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/lesson`, handler: lessonRoute }));
     // 工具台账：CLI / MCP / 脚本 / 插件自带能力的留档。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/toolbox`, handler: toolboxRoute }));
+    // 看全貌：某条会话最近发生了什么（提示词 / 工具调用 / 回答）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/trace`, handler: traceRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/actions`, handler: actionsRoute }));
     // 调度器：只产出「该跑什么」的队列，由客户端执行；节流全在这里管。
     // 调度器：每 60s 醒一次，但是否真的盘点由 schedTick 按当期节奏（白天 5 分钟 / 夜里 1 小时）决定。
