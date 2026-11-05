@@ -3076,6 +3076,46 @@ async function itemRoute(req, res) {
       item.updatedAt = Date.now();
       logAction(board, 'human', 'item-session-created', { itemId: item.id, sessionId, cwd });
     }
+  } else if (status === 'nudge') {
+    // 宿主自己把「重新判断」发进这条的会话：客户端插件那半边不在了也能用
+    // （/focus-board/ui 这一页就是为这种情况准备的）。
+    const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+    if (!controller || typeof controller.prompt !== 'function') {
+      return sendJson(res, 400, { error: '宿主没有 sessionController（插件没重载？）' });
+    }
+    let sid = textOf(item.sessionId);
+    if (!sid) {
+      const dirs0 = normalizeDirections(board.directions);
+      const dir0 = dirs0.find((entry) => entry.id === textOf(item.directionId));
+      try {
+        sid = dir0 ? await ensureDirectionSession(controller, board, dir0) : '';
+        if (!sid && typeof controller.create === 'function') {
+          const ws = candidateWorkspaces()[0];
+          const created = await controller.create({ cwd: (ws && ws.path) || configText('arrayRoot') || process.cwd() });
+          sid = textOf(created && created.sessionId);
+        }
+      } catch (error) {
+        sid = '';
+      }
+      if (!sid) return sendJson(res, 400, { error: '没能建出会话' });
+      item.sessionId = sid;
+    }
+    try {
+      const accepted = await controller.prompt(
+        {
+          requestId: `fb-nudge-${item.id}-${Date.now()}`,
+          sessionId: sid,
+          mode: 'queue',
+          content: [{ type: 'text', text: rejudgePromptOf(item) }],
+        },
+        new AbortController().signal,
+      );
+      if (!accepted || accepted.accepted !== true) throw new Error('会话没有接收');
+    } catch (error) {
+      return sendJson(res, 400, { error: `发不出去：${String((error && error.message) || error)}` });
+    }
+    item.lastJudgeAt = Date.now();
+    logAction(board, 'human', 'item-nudge', { itemId: item.id, sessionId: sid });
   } else if (status === 'sent') {
     // 面板把提示词直接发进了会话：留一份「确实发过什么、发到哪」的证据。
     item.sent = {
@@ -3127,6 +3167,83 @@ async function itemRoute(req, res) {
 /* ------------------------------------------------------------------ */
 
 const diagEvents = [];
+
+/* ------------------------------------------------------------------ */
+/* 宿主自带的极简面板（v0.88）：/focus-board/ui                          */
+/*                                                                     */
+/* 为什么要有：客户端插件那一半在某些情况下会整块不注册（2026-11-05 望月  */
+/* 重启后焦点台消失），而宿主这一半一直健康。所以再给一条**不依赖客户端**  */
+/* 的入口：任何浏览器/窗口打开 http://127.0.0.1:<port>/focus-board/ui 就能  */
+/* 看到同一份账本，并能点「重新判断」（由宿主直接发进那条会话）。          */
+/* ------------------------------------------------------------------ */
+
+function boardUiHtml() {
+  return [
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<title>焦点台 · 宿主面板</title><style>',
+    'body{margin:0;background:#17181c;color:#e6e7ea;font:13px/1.5 -apple-system,Segoe UI,Microsoft YaHei,sans-serif}',
+    'header{padding:14px 18px;border-bottom:1px solid #2a2c33;display:flex;gap:14px;align-items:baseline;flex-wrap:wrap}',
+    'h1{font-size:16px;margin:0}p{margin:0;color:#9aa0aa}',
+    'main{padding:12px 18px;display:flex;flex-direction:column;gap:8px}',
+    '.card{border:1px solid #2a2c33;border-left-width:3px;border-radius:8px;padding:9px 12px;display:flex;flex-direction:column;gap:5px;background:#1e2026}',
+    '.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.id{color:#9aa0aa;font-variant-numeric:tabular-nums}',
+    '.title{font-weight:600}.chip{font-size:11px;padding:0 7px;border-radius:999px;border:1px solid currentColor}',
+    '.next{color:#c8ccd4}.muted{color:#9aa0aa;font-size:11px}',
+    'button{font:inherit;font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid #3a3d46;background:#23252c;color:#e6e7ea;cursor:pointer}',
+    'button:hover{border-color:#5a6070}button:disabled{opacity:.5;cursor:default}',
+    'footer{padding:10px 18px;color:#7a808a;font-size:11px}',
+    '</style></head><body>',
+    '<header><h1>焦点台</h1><p id="sum">载入中…</p>',
+    '<button id="refresh">刷新</button></header>',
+    '<main id="list"></main>',
+    '<footer>宿主自带的只读清单 + 「重新判断」（由宿主发进该条会话）。完整功能在客户端面板；这一页不依赖客户端插件。</footer>',
+    '<script>',
+    "var TONE={attention:'#e0736a',active:'#5b8cff',machine:'#8b7cf6',biz:'#3f9c6a',ops:'#c98a1a',idle:'#7a808a'};",
+    "var LABEL={attention:'等你',active:'正在跑',machine:'机器在推',biz:'业务',ops:'运维',idle:'非活跃'};",
+    "function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n}",
+    'function load(){',
+    "  fetch('board').then(function(r){return r.json()}).then(render).catch(function(e){",
+    "    document.getElementById('sum').textContent='读不到账本：'+e;});",
+    '}',
+    'function render(b){',
+    '  var open=b.open||[];var tone=(b.counts&&b.counts.tone)||{};',
+    "  document.getElementById('sum').textContent=open.length+' 项未收尾 · '+Object.keys(tone).map(function(k){return (LABEL[k]||k)+' '+tone[k]}).join(' · ');",
+    "  var list=document.getElementById('list');list.textContent='';",
+    '  open.forEach(function(it){',
+    "    var c=el('div','card');c.style.borderLeftColor=TONE[it.tone]||TONE.idle;",
+    "    var row=el('div','row');row.appendChild(el('span','id',it.id));",
+    "    var chip=el('span','chip',LABEL[it.tone]||'—');chip.style.color=TONE[it.tone]||TONE.idle;row.appendChild(chip);",
+    "    row.appendChild(el('span','title',it.title||''));",
+    "    var st=el('span','muted',it.status+' · '+(it.directionId||'—'));row.appendChild(st);",
+    '    c.appendChild(row);',
+    "    if(it.next)c.appendChild(el('div','next','下一步：'+it.next));",
+    "    var acts=el('div','row');",
+    "    var b1=el('button',null,'重新判断');",
+    "    b1.onclick=function(){b1.disabled=true;b1.textContent='已发…';",
+    "      fetch('item',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({id:it.id,status:'nudge'})})",
+    "        .then(function(r){return r.json()}).then(function(j){b1.textContent=j&&j.error?('失败：'+j.error):'已发出';})",
+    "        .catch(function(e){b1.textContent='失败：'+e});};",
+    '    acts.appendChild(b1);c.appendChild(acts);list.appendChild(c);',
+    '  });',
+    '  if(!open.length)list.appendChild(el("div","muted","没有未收尾项"));',
+    '}',
+    "document.getElementById('refresh').onclick=load;load();",
+    '</script></body></html>',
+  ].join('\n');
+}
+
+function boardUiRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const body = boardUiHtml();
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
 
 /* ------------------------------------------------------------------ */
 /* 部署子看板：人类交互（确认 → 执行 → 留痕）                          */
@@ -7691,6 +7808,8 @@ export function apply(ctx) {
   // is reachable from a plain local probe, which is what verifies the handler.
   for (const prefix of ['/api/focus-board', '/focus-board']) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
+    // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ui`, handler: boardUiRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/item`, handler: itemRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/loop`, handler: loopRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grants`, handler: grantRoute }));
