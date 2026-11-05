@@ -6534,9 +6534,9 @@ const DIRECTION_MAX_PENDING = 1;
 // 机机车道（lane=auto）：大方向派出来的活由机器自己往下推。
 // 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 24 轮、
 // 连续两轮没带来新回答就判空转停下，把条目交回人看（但不进人的待办）。
-const AUTO_MAX_ROUNDS = 6;
-const AUTO_IDLE_STOP = 2;
-const AUTO_PER_DAY = 24;
+const AUTO_MAX_ROUNDS = 40;
+const AUTO_IDLE_STOP = 5;
+const AUTO_PER_DAY = 240;
 // 一条大方向手头积压太多活就不再派新的：不然每 6 小时一轮、每轮 3 条，
 // 队列会越堆越长，机器反而哪条都推不动（背压）。
 const AUTO_ITEMS_PER_DIRECTION = 6;
@@ -7771,7 +7771,8 @@ function schedTick(now = Date.now()) {
     const kept = [];
     const dropped = [];
     for (const job of cfg.jobs) {
-      const needsItem = job && job.itemId && (job.kind === 'rejudge' || job.kind === 'send');
+      // auto 也算：条目录已收尾了还排着机机轮次，就会出现「很久以后又冒出一条自动提示」（2026-11-05 望月遇到）。
+      const needsItem = job && job.itemId && (job.kind === 'rejudge' || job.kind === 'send' || job.kind === 'auto');
       if (needsItem && (!known.has(job.itemId) || !alive.has(job.itemId))) {
         dropped.push(job);
         continue;
@@ -7854,7 +7855,7 @@ function schedTick(now = Date.now()) {
   // 其余机机活保持 8 分钟，避免 token 全面变大。
   // 快节奏判定：人提的截流条目（origin=human）与 agent 按人要求当场建的机机条目（fast=true）。
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
-  const gapOf = (item) => (isFastAuto(item) ? 3 : AUTO_GAP_MIN) * 60 * 1000;
+  const gapOf = (item) => (isFastAuto(item) ? 1.5 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
   // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
@@ -7895,12 +7896,17 @@ function schedTick(now = Date.now()) {
     const mark = seen[item.id];
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);
-    if (rounds > 0 && generation <= lastGeneration) {
+    // 进度判定：不只看扫描序号（会话写了 note 但没被扫到就会被误判成空转）。
+    // 只要条目本身被改写过（updatedAt 比发出去时新），就算这一轮有进展。
+    const rewritten = Number(item.updatedAt || 0) > Number(run.autoUpdatedAt || 0);
+    // 有改写 = 这一轮真的动了账本 → 当成「有新回答」，走到下面正常派发；
+    // 只有「没改写且没新回答」才进空转分支（之前只看扫描序号，写 note 也会被误判空转）。
+    if (rounds > 0 && !rewritten && generation <= lastGeneration) {
       // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
       if (Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
-      const noAnswerWaitMs = isFastAuto(item) ? Math.max(120000, gapOf(item)) : 25 * 60 * 1000;
+      const noAnswerWaitMs = isFastAuto(item) ? Math.max(90000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
@@ -7956,6 +7962,7 @@ function schedTick(now = Date.now()) {
       autoGeneration: generation,
       autoSentAt: now,
       autoNextAt: now + gapOf(item),
+      autoUpdatedAt: Number(item.updatedAt || 0),
       autoStuck: '',
       lastKind: 'auto',
     };
