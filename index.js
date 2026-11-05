@@ -1495,6 +1495,36 @@ async function ensureDirectionSession(controller, board, dir) {
 }
 
 /** 跑掉队首那条「该由主机执行」的大方向。一次只跑一条。 */
+/**
+ * DSH 自带「自动化任务」（宿主服务 ctx.schedule）：durable、重启不丢、有投递历史，
+ * 人在「自动化任务」面板里也能看见。焦点台只借它**投递**，判断与节流仍在自己手里。
+ * 契约：create(sessionId, {title, prompt, after_seconds}) —— 不可用或失败时退回原路径。
+ */
+function scheduleService() {
+  try {
+    return pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('schedule') : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fireViaSchedule(sessionId, title, prompt, afterSeconds = 5) {
+  if (String(process.env.FB_USE_SCHEDULES || '') === '0') return { ok: false, reason: 'disabled-by-env' };
+  const svc = scheduleService();
+  if (!svc || typeof svc.create !== 'function') return { ok: false, reason: 'no-schedule-service' };
+  try {
+    const record = await svc.create(sessionId, {
+      title: String(title || '焦点台').slice(0, 80),
+      prompt: String(prompt || ''),
+      after_seconds: Math.max(5, Math.round(Number(afterSeconds) || 5)),
+    });
+    return { ok: true, id: (record && record.id) || '', scheduledAt: (record && record.scheduledAt) || '' };
+  } catch (error) {
+    const reason = String((error && (error.code || error.message)) || error).slice(0, 120);
+    return { ok: false, reason };
+  }
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -1537,6 +1567,24 @@ async function hostDispatch() {
         saveBoard(board);
       }
       const text = resumePromptOf(item);
+      // 先用宿主自带的「自动化任务」投递（durable、重启不丢、面板可见）。
+      const viaSchedule = await fireViaSchedule(
+        sessionId,
+        `焦点 ${item.id}：${String(item.title || '').slice(0, 50)}`,
+        text,
+        5,
+      );
+      if (viaSchedule.ok) {
+        schedReport(job.id, 'scheduled', `schedule:${viaSchedule.id}`);
+        logAction(loadBoard(), 'scheduler', 'host-auto-scheduled', {
+          itemId: item.id,
+          sessionId,
+          scheduleId: viaSchedule.id,
+          scheduledAt: viaSchedule.scheduledAt,
+        });
+        return { ok: true, ran: true, itemId: item.id, sessionId, viaSchedule: viaSchedule.id };
+      }
+      logAction(loadBoard(), 'scheduler', 'host-auto-fallback-prompt', { itemId: item.id, reason: viaSchedule.reason });
       try {
         const signal = new AbortController().signal;
         const result = await controller.prompt(
