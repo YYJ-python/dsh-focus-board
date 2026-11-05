@@ -3277,6 +3277,21 @@ function clientDiagRoute(req, res) {
   if (!svc) return sendJson(res, 200, { ok: false, reason: '宿主里没有 clientModules 服务' });
   const out = { ok: true, ids: {} };
   const force = /rebuild=1/.test(textOf(req.url));
+  // index 注入是否真的挂上了：拿一段假 HTML 走一遍 applyIndexTaps，看我们的 script 有没有被插进去。
+  try {
+    const web = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('webServer') : null;
+    if (web && typeof web.applyIndexTaps === 'function') {
+      const sample = web.applyIndexTaps('<html><head></head><body>x</body></html>');
+      out.indexTap = {
+        injected: textOf(sample).includes('/focus-board/client.js'),
+        chars: textOf(sample).length,
+      };
+    } else {
+      out.indexTap = { injected: false, reason: '宿主没有 applyIndexTaps' };
+    }
+  } catch (error) {
+    out.indexTap = { injected: false, error: String((error && error.message) || error) };
+  }
   // 对照组：能正常加载的插件必须 clientPath 有值。若它们有、我们没有 → 差异在「这条包能不能被解析」，
   // 不在加载环节。
   for (const id of ['dsh-context', 'dsh-canvas-preview', '@local/dsh-focus-board', 'dsh-focus-board']) {
