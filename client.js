@@ -255,19 +255,6 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 没有会话归属的条目（自动扫描建的，如「superassets 有未提交改动」）以前发不出去、
-     * 连「重新判断」都点不动。望月 2026-11-05 定：这种就**默认新起一个对话**。
-     * 宿主用阵列工作区当 cwd 建会话并把 id 记回条目，这里只负责取回来。
-     */
-    async function ensureSession(item) {
-      if (!item || !item.id) return '';
-      const next = await postItem({ id: item.id, status: 'ensure-session' });
-      if (!next) return '';
-      const fresh = (Array.isArray(next.open) ? next.open : []).find((row) => row.id === item.id);
-      return fresh ? sessionOf(fresh) : '';
-    }
-
-    /**
      * 单张卡片爆炸不该带走整块面板：包一层边界，只把那一条显示成错误行。
      * （上一版少了一个函数定义，整个「焦点台」页就整块消失，这个问题不该再出现。）
      */
@@ -633,15 +620,10 @@ window.__ModuleLoader__.load({
           say('提示词是空的，先写两句再发');
           return;
         }
-        let sid = sessionOf(item);
+        const sid = sessionOf(item);
         if (!sid) {
-          // 没有会话归属：默认新起一个（而不是让人去开对话再回来点）。
-          say(`「${item.id}」还没有对话，正在给它新起一个…`);
-          sid = await ensureSession(item);
-          if (!sid) {
-            say(`「${item.id}」新起会话失败，看看宿主有没有 sessionController`);
-            return;
-          }
+          say(`「${item.id}」没有记录会话，发不出去`);
+          return;
         }
         const holder = busyOf(sid);
         if (holder && holder.itemId !== item.id) {
@@ -834,35 +816,6 @@ window.__ModuleLoader__.load({
      * 谁在这个对话里、正在跑哪条；其余同对话的条目在两个座位上一起锁住。
      */
     const SESSION_BUSY = new Map();
-
-    /**
-     * 节奏（v0.85）：一张卡片先告诉你「这条属于哪一类、现在该不该动它」。
-     * 颜色不是装饰，是治理口径：红=等你、蓝=正在跑、紫=机器在推、绿=业务、橙=运维、灰=非活跃。
-     */
-    const TONE = {
-      attention: { label: '等你', color: 'var(--dsw-alias-state-warn-primary)', hint: '在等你：不处理它就走不下去' },
-      active: { label: '正在跑', color: 'var(--dsw-alias-brand-primary)', hint: '这个对话正在跑一轮：先别动，等它跑完' },
-      machine: { label: '机器在推', color: '#8b7cf6', hint: '机器车道自己在推，不需要你介入' },
-      biz: { label: '业务', color: '#3f9c6a', hint: '业务口径：台账 / 货盘 / 预算 / 品牌花费那类' },
-      ops: { label: '运维', color: '#c98a1a', hint: '运维：部署 / 服务 / 日志 / 调度 / 权限' },
-      idle: { label: '非活跃', color: 'var(--dsw-alias-label-secondary)', hint: '最近没动静：想起来再看' },
-    };
-    const TONE_ORDER = ['attention', 'active', 'machine', 'biz', 'ops', 'idle'];
-
-    /** 「正在跑」的呼吸灯：只定义一次，避免每个组件各插一遍 <style>。 */
-    function ensureRhythmStyle(doc) {
-      try {
-        if (!doc || doc.getElementById('fb-rhythm-style')) return;
-        const style = doc.createElement('style');
-        style.id = 'fb-rhythm-style';
-        style.textContent =
-          '@keyframes fbPulse{0%,100%{box-shadow:0 0 0 0 rgba(80,140,255,0)}50%{box-shadow:0 0 0 3px rgba(80,140,255,.18)}}' +
-          '@media (prefers-reduced-motion: reduce){.fb-live{animation:none !important}}';
-        doc.head.appendChild(style);
-      } catch {
-        /* 没有 document 就算了，样式只是锦上添花 */
-      }
-    }
 
     function busyOf(sessionId) {
       if (!sessionId) return null;
@@ -6402,12 +6355,6 @@ window.__ModuleLoader__.load({
       const [board, setBoard, refresh] = useBoard();
       const [notice, setNotice] = React.useState('');
       const [filterKind, setFilterKind] = React.useState('all');
-      // 节奏开关：只看「等你」和「正在跑」的（其余先收起来，一件件来）。
-      const [onlyLive, setOnlyLive] = React.useState(false);
-      // 呼吸灯 keyframes 只插一次（没有 document 的环境就算了）。
-      React.useEffect(() => {
-        ensureRhythmStyle(typeof document !== 'undefined' ? document : null);
-      }, []);
       const [view, setView] = React.useState('items');
       // 折叠式列表：默认全收，同时只展开一条。
       const [expandedId, setExpandedId] = React.useState('');
@@ -6536,23 +6483,12 @@ window.__ModuleLoader__.load({
         // 待澄清的东西堵着所有后续动作，排最前。
         if ((item.kind || 'task') === 'clarify') return 0;
         if (item.kind === 'choice' && !item.decision) return 1;
-        // 等你动手的（受阻 / 缺授权 / 待回填）排第二：理完原则上的事再谈别的。
-        if (item.tone === 'attention') return 2;
-        return item.review && item.review !== 'fresh' ? 3 : item.tone === 'active' ? 5 : 4;
+        return item.review && item.review !== 'fresh' ? 2 : 3;
       };
       const kinds = ['all', 'clarify', 'choice', 'task', 'blocked', 'waiting'];
       const kindCount = (kind) =>
         kind === 'all' ? latest.length : latest.filter((item) => (item.kind || 'task') === kind).length;
-      const visible = latest.filter(
-        (item) =>
-          (filterKind === 'all' || (item.kind || 'task') === filterKind) &&
-          (!onlyLive || item.tone === 'attention' || item.tone === 'active'),
-      );
-      const toneCount = latest.reduce((acc, item) => {
-        const tone = item.tone || 'idle';
-        acc[tone] = Number(acc[tone] || 0) + 1;
-        return acc;
-      }, {});
+      const visible = latest.filter((item) => filterKind === 'all' || (item.kind || 'task') === filterKind);
       /**
        * 层级排序：主焦点在前，它的子焦点紧跟其后并缩进；孙焦点再进一层。
        * 人只要看「主焦点那一行 + 它下面缩进的孩子」，就能判断该在哪一层切入决策。
@@ -6761,18 +6697,11 @@ window.__ModuleLoader__.load({
       }, [items, props.sessionId]);
 
       const rejudge = async (entry) => {
-        let sid = sessionOf(entry);
-        if (!sid) {
-          // 没有对话就不让人卡住：默认新起一个（宿主用阵列工作区建）。
-          say(`「${entry.id}」还没有对话，正在给它新起一个…`);
-          sid = await ensureSession(entry);
-          if (!sid) {
-            say(`「${entry.id}」新起会话失败，看看宿主有没有 sessionController`);
-            return;
-          }
+        if (!sessionOf(entry)) {
+          say(`「${entry.id}」没有会话归属，发不出去`);
+          return;
         }
-        const sendTarget = { ...entry, sessionId: sid, sendSessionId: sid };
-        const lockedBy = lockReasonFor(sendTarget, '', liveRunningSession(props));
+        const lockedBy = lockReasonFor(entry, '', liveRunningSession(props));
         if (lockedBy) {
           say(lockedBy);
           return;
@@ -6781,12 +6710,12 @@ window.__ModuleLoader__.load({
           entry.rejudgePrompt ||
           `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
         try {
-          await sendIntoSession(props, sendTarget, text);
+          await sendIntoSession(props, entry, text);
           diag({ event: 'rejudge-send', id: entry.id, ok: true });
           // 回写时间戳：同一个对话变动只触发一次，不会反复发
           postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
-          setBusy(sid, entry.id);
-          waitSessionIdle(props, sid, 30 * 60 * 1000)
+          setBusy(entry.sessionId, entry.id);
+          waitSessionIdle(props, entry.sessionId, 30 * 60 * 1000)
             .catch(() => {})
             .then(async () => {
               // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
@@ -6806,7 +6735,7 @@ window.__ModuleLoader__.load({
                 /* 级联失败不影响主流程 */
               }
             })
-            .finally(() => clearBusy(sid, entry.id));
+            .finally(() => clearBusy(entry.sessionId, entry.id));
           say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
         } catch (error) {
           const reason = String((error && error.message) || error);
@@ -6933,14 +6862,9 @@ window.__ModuleLoader__.load({
               flexDirection: 'column',
               gap: 6,
               padding: '10px 12px',
-              // 左侧色条 = 这一条的「调」；边框也跟着变淡，让人一眼归类，不用读字。
-              border: `1px solid ${TONE[item.tone] ? TONE[item.tone].color : 'var(--dsw-alias-border-l1)'}`,
-              borderLeft: `3px solid ${TONE[item.tone] ? TONE[item.tone].color : 'var(--dsw-alias-border-l2)'}`,
+              border: '1px solid var(--dsw-alias-border-l1)',
               borderRadius: 10,
               background: 'var(--dsw-alias-bg-layer-1)',
-              // 正在跑的那条轻轻呼吸：不是催你去点，是告诉你「它自己在动，先别动它」。
-              animation: item.tone === 'active' ? 'fbPulse 1.8s ease-in-out infinite' : 'none',
-              opacity: item.tone === 'idle' ? 0.72 : 1,
             },
           },
           h(
@@ -6958,24 +6882,6 @@ window.__ModuleLoader__.load({
               { style: { color: 'var(--dsw-alias-label-secondary)', fontVariantNumeric: 'tabular-nums' } },
               item.id,
             ),
-            // 调（等你 / 正在跑 / 机器在推 / 业务 / 运维）—— 颜色就是治理口径，不用读字也知道该不该动。
-            item.tone
-              ? h(
-                  'span',
-                  {
-                    title: (TONE[item.tone] || TONE.idle).hint,
-                    style: {
-                      fontSize: 10,
-                      padding: '0 6px',
-                      borderRadius: 999,
-                      whiteSpace: 'nowrap',
-                      border: `1px solid ${(TONE[item.tone] || TONE.idle).color}`,
-                      color: (TONE[item.tone] || TONE.idle).color,
-                    },
-                  },
-                  (TONE[item.tone] || TONE.idle).label,
-                )
-              : null,
             h(
               'span',
               { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } },
@@ -7630,48 +7536,6 @@ window.__ModuleLoader__.load({
             { style: { color: 'var(--dsw-alias-label-secondary)' } },
             `${counts.open || items.length} 项未收尾 · 进行中 ${counts.doing || 0} · 受阻 ${counts.blocked || 0} · 待决策 ${pending} · 待复核 ${due} · 本会话 ${mine}`,
           ),
-          // 节奏条：每类几个，一眼看出「该先处理哪一类」。点一下就只留正在跑与等你的。
-          h(
-            'span',
-            { style: { display: 'flex', gap: 5, alignItems: 'center' } },
-            ...TONE_ORDER.filter((key) => toneCount[key]).map((key) =>
-              h(
-                'span',
-                {
-                  key,
-                  title: TONE[key].hint,
-                  style: {
-                    fontSize: 11,
-                    padding: '0 7px',
-                    borderRadius: 999,
-                    border: `1px solid ${TONE[key].color}`,
-                    color: TONE[key].color,
-                    whiteSpace: 'nowrap',
-                  },
-                },
-                `${TONE[key].label} ${toneCount[key]}`,
-              ),
-            ),
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              onClick: () => setOnlyLive((prev) => !prev),
-              title: '只留「等你」和「正在跑」的，其余先收起来',
-              style: {
-                padding: '2px 10px',
-                borderRadius: 999,
-                border: `1px solid ${onlyLive ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                background: 'transparent',
-                color: onlyLive ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                fontFamily: 'inherit',
-                fontSize: 11,
-                cursor: 'pointer',
-              },
-            },
-            onlyLive ? '只看当下 ✓' : '只看当下',
-          ),
           (() => {
             const eligible = latest.filter((item) => item.loop && item.loop.ok).length;
             return h(
@@ -8205,11 +8069,9 @@ window.__ModuleLoader__.load({
     diag({ event: 'module-loaded' });
 
     return {
-      // 只硬依赖 slots。uiWorkspace / sessions 用 getter 容错读取（下面 services 已经 try/catch 包住）：
-      // Cordis 的 inject 缺一个服务就整个 apply 不执行 —— 表现是「面板凭空消失、没有任何报错」。
-      // 2026-11-05 重启 DSH 客户端后焦点台整块不见了（宿主路由 200、账本完好、客户端插槽里没有我们），
-      // 就是这个形状：宁可少两个能力的降级，也不要整块不注册。
-      inject: ['slots'],
+      // `uiWorkspace` / `sessions` must be DECLARED: reading an uninjected Cordis service throws.
+      // `sessions` 是「把提示词直接送进那条会话」的通道（不跳转、不写草稿）。
+      inject: ['slots', 'uiWorkspace', 'sessions'],
       apply(ctx) {
         const services = {
           get uiWorkspace() {
@@ -8230,15 +8092,6 @@ window.__ModuleLoader__.load({
 
         const seen = new Set();
 
-        /** 挂一个座位：某个座位挂不上，也要让其余座位活着（否则一次失败=整块消失）。 */
-        const mount = (slot, factory) => {
-          try {
-            ctx.slots.inject(slot, factory);
-          } catch (error) {
-            diag({ event: 'slot-inject-error', slot, message: String((error && error.message) || error) });
-          }
-        };
-
         const safeRender = (seat, props, Component) => {
           if (!seen.has(seat)) {
             seen.add(seat);
@@ -8254,26 +8107,26 @@ window.__ModuleLoader__.load({
 
         // 全局入口：焦点台是跨会话 / 跨工作台的，按望月要求挪到「上下文洞察」「自动化任务」
         // 那一排（sidebar.panellist），并在 main 里占据自己的整块面板，而不是挂在某个对话的页签里。
-        mount('sidebar.panellist', () =>
+        ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register(
             { name: 'sidebar.panellist', id: 'dsh-focus-board', order: 30, label: '焦点台' },
             (props) => h(FocusIcon, props),
           ),
         );
 
-        mount('main', () =>
+        ctx.slots.inject('main', () =>
           ctx.slots.register({ name: 'main', key: 'dsh-focus-board' }, (props) => safeRender('main', props, FocusPanel)),
         );
 
         // The quick strip above the composer.
         // 焦点台公告：整框架最上方的状态带，回答「后台正在干啥」。
-        mount('shell.overlay', () =>
+        ctx.slots.inject('shell.overlay', () =>
           ctx.slots.register(
             { name: 'shell.overlay', id: 'dsh-focus-board-announce', order: 5 },
             () => safeRender('announce', {}, FocusAnnouncement),
           ),
         );
-        mount('conversation.input.dock', () =>
+        ctx.slots.inject('conversation.input.dock', () =>
           ctx.slots.register(
             { name: 'conversation.input.dock', id: 'dsh-focus-board-strip', order: 20 },
             (props) => safeRender('dock', props, FocusStrip),
