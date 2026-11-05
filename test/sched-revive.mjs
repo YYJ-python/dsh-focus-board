@@ -123,6 +123,20 @@ writeBoard(board);
 result = __report('j-11', 'failed', 'boom');
 ok((result.revived || []).length === 0 && readBoard().items.find((entry) => entry.id === 'f-100').status === 'blocked', '方向失败时不复活');
 
+// 3b) 走宿主原生「自动化任务」投递（scheduled）同样算成功 → 也要复活
+board = readBoard();
+board.items.find((entry) => entry.id === 'f-100').revives = 0;
+board.items.find((entry) => entry.id === 'f-100').status = 'blocked';
+board.sched.jobs = [directionJob('j-12')];
+board.sched.runs['f-100'] = { autoIdle: 5, autoGeneration: 9, autoRounds: 2 };
+writeBoard(board);
+result = __report('j-12', 'scheduled', 'schedule:schedule-x');
+board = readBoard();
+ok(
+  (result.revived || []).length === 1 && board.items.find((entry) => entry.id === 'f-100').status === 'open',
+  'scheduled 投递也算成功并复活',
+);
+
 // 4) 常量对齐：判死阈值必须和调度器用的是同一个（2026-11-05 起是 5，旧断言写 2 已过期）
 ok(__idleStop === 5, `AUTO_IDLE_STOP 是 5（实际 ${__idleStop}）`);
 
