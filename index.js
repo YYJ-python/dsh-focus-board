@@ -3273,6 +3273,9 @@ function clientDiagRoute(req, res) {
     const text = JSON.stringify(graph || null);
     out.graphChars = text.length;
     out.graphKeys = graph && typeof graph === 'object' ? Object.keys(graph) : [];
+    // 这张表里有谁（只看 id，不吐实现）：判断「扫描来源」是 node_modules 还是 bundle 行。
+    out.entryIds = Array.isArray(graph && graph.entries) ? graph.entries.map((entry) => textOf(entry && entry.id)) : [];
+    out.entryCount = out.entryIds.length;
     // 只挑与 focus-board 有关的片段，避免把整张图回给她。
     const slices = [];
     const needle = 'focus-board';
