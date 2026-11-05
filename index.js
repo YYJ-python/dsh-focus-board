@@ -3217,6 +3217,8 @@ function boardUiHtml() {
     '<button id="refresh">刷新</button></header>',
     '<main id="list"></main>',
     '<main id="mirror"></main>',
+    '<h2 style="font-size:13px;margin:14px 0 6px;color:#9aa0aa">运维调度（控制台）</h2>',
+    '<main id="ops"></main>',
     '<footer>宿主自带的只读清单 + 「重新判断」（由宿主发进该条会话）。完整功能在客户端面板；这一页不依赖客户端插件。</footer>',
     '<script>',
     "var TONE={attention:'#e0736a',active:'#5b8cff',machine:'#8b7cf6',biz:'#3f9c6a',ops:'#c98a1a',idle:'#7a808a'};",
@@ -3266,10 +3268,42 @@ function boardUiHtml() {
     '    var grants = m.grants || [];',
     '    host.appendChild(mirrorSection("授权台账（值与机制只有人能改）", ["id", "类别", "机制", "到期", "范围"], grants.map(function(g){ return [g.id, g.category || "—", g.mode, g.expiresAt ? new Date(g.expiresAt).toLocaleString("zh-CN") : "永久", (g.scope || []).join("/") || "—"]; })));',
     '  }',
+    'function renderOps(o){',
+    '  var host = document.getElementById("ops");',
+    '  if (!host) return;',
+    '  host.textContent = "";',
+    '  var card = document.createElement("div");',
+    '  card.className = "card";',
+    '  var head = document.createElement("div");',
+    '  head.className = "row";',
+    '  head.textContent = "总闸 " + (o.enabled ? "开" : "关") + " · 执行器 " + (o.executor === "not-ready" ? "未就绪（supertune 侧 f-104）" : "就绪");',
+    '  card.appendChild(head);',
+    '  (o.targets || []).forEach(function(t){',
+    '    var p = t.probe || {};',
+    '    var line = document.createElement("div");',
+    '    line.className = "muted";',
+    '    line.textContent = t.name + " — " + (p.ok ? ("可达 " + p.ms + "ms") : ("不可达 " + (p.error || p.status || "")));',
+    '    card.appendChild(line);',
+    '  });',
+    '  (o.plans || []).forEach(function(pl){',
+    '    var row = document.createElement("div");',
+    '    row.className = "next";',
+    '    row.textContent = (pl.runnable ? "可跑" : "等：" + pl.blockedBy) + " · " + pl.kind + " @ " + pl.window + " · " + pl.title;',
+    '    card.appendChild(row);',
+    '  });',
+    '  if (!(o.plans || []).length) {',
+    '    var empty = document.createElement("div");',
+    '    empty.className = "muted";',
+    '    empty.textContent = "还没有计划：计划表归 supertune（ops_plan），这里等它上线后只读展示。";',
+    '    card.appendChild(empty);',
+    '  }',
+    '  host.appendChild(card);',
+    '}',
     'function load(){',
     "  fetch('board').then(function(r){return r.json()}).then(render).catch(function(e){",
     "    document.getElementById('sum').textContent='读不到账本：'+e;});",
     "  fetch('mirror').then(function(r){return r.json()}).then(renderMirror).catch(function(){});",
+    "  fetch('ops').then(function(r){return r.json()}).then(renderOps).catch(function(){});",
     '}',
     'function render(b){',
     '  var open=b.open||[];var tone=(b.counts&&b.counts.tone)||{};',
@@ -3337,6 +3371,68 @@ function clientBootRoute(req, res) {
  * 宿主面板的只读镜像：经验 / 工具 / 授权三本台账。只喂数据，不做任何决策。
  * 客户端插件挂掉时，人还能从这里看到「机器都自己判断了什么」。
  */
+/* ------------------------------------------------------------------ */
+/* 运维调度（ops lane）—— 焦点台只做控制台：目标探活 + 展示 supertune 的计划 */
+/* 设计与分工见 docs/运维调度-v1.md：执行器在 supertune，这里不执行任何动作。 */
+/* ------------------------------------------------------------------ */
+
+const OPS_DEFAULT_TARGETS = [
+  { id: 't-portal', name: 'superportal（门户）', url: 'http://172.20.28.29:19000/' },
+  { id: 't-olap', name: 'superolap（OLAP）', url: 'http://172.20.28.29:19004/' },
+];
+
+function opsConfig(board) {
+  const raw = board && board.ops && typeof board.ops === 'object' ? board.ops : {};
+  return {
+    enabled: raw.enabled !== false,
+    targets: Array.isArray(raw.targets) && raw.targets.length ? raw.targets : OPS_DEFAULT_TARGETS,
+  };
+}
+
+/** 目标活不活：HTTP 探活（v1 只用这一种；SSH/访问数留到 supertune 侧执行器） */
+async function opsProbe(target, timeoutMs = 2500) {
+  const started = Date.now();
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const response = await fetch(target.url, { signal: controller.signal, redirect: 'manual' })
+      .finally(() => clearTimeout(timer));
+    return { ok: response.status < 500, status: response.status, ms: Date.now() - started };
+  } catch (error) {
+    return { ok: false, status: 0, ms: Date.now() - started, error: String((error && error.message) || error).slice(0, 120) };
+  }
+}
+
+let opsProbeCache = { at: 0, probes: {} };
+
+async function opsPayload(board, now = Date.now()) {
+  const ops = opsConfig(board);
+  if (now - opsProbeCache.at > 30000) {
+    const probes = {};
+    await Promise.all(ops.targets.map(async (target) => { probes[target.id] = await opsProbe(target); }));
+    opsProbeCache = { at: now, probes };
+  }
+  return {
+    at: now,
+    enabled: ops.enabled,
+    // 执行器还没上线（supertune 侧 f-104）：这里如实说「未就绪」，不编计划。
+    executor: 'not-ready',
+    targets: ops.targets.map((target) => ({
+      id: textOf(target.id),
+      name: textOf(target.name),
+      url: textOf(target.url),
+      probe: opsProbeCache.probes[target.id] || null,
+    })),
+    plans: [],
+    runs: [],
+  };
+}
+
+async function opsRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  return sendJson(res, 200, await opsPayload(loadBoard()));
+}
+
 function mirrorRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const board = loadBoard();
@@ -8108,6 +8204,7 @@ export function apply(ctx) {
     // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ui`, handler: boardUiRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/mirror`, handler: mirrorRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ops`, handler: opsRoute }));
     // 诊断口：客户端插件为什么没加载（读宿主 clientModules 的 boot graph）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/clientdiag`, handler: clientDiagRoute }));
     // 客户端半边的「自带装载通道」：插件表没收录本插件时（clientModules.graph() 里 82 条
