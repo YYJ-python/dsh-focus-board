@@ -3271,7 +3271,7 @@ function boardUiRoute(req, res) {
  * 宿主有 clientModules 服务（"web plugin table: dsh.client scan + wire composition + bundle route"），
  * 它记着每个 entry 的最后一次 import 失败原因。这一条把「看不见的加载失败」摊成 JSON。
  */
-function clientDiagRoute(req, res) {
+async function clientDiagRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const svc = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('clientModules') : null;
   if (!svc) return sendJson(res, 200, { ok: false, reason: '宿主里没有 clientModules 服务' });
@@ -3324,6 +3324,30 @@ function clientDiagRoute(req, res) {
     // 这张表里有谁（只看 id，不吐实现）：判断「扫描来源」是 node_modules 还是 bundle 行。
     out.entryIds = Array.isArray(graph && graph.entries) ? graph.entries.map((entry) => textOf(entry && entry.id)) : [];
     out.entryCount = out.entryIds.length;
+    // ?bundle=1：把「浏览器真正会拿到的那份字节」取回来验一遍 —— 修好的 id / 守卫有没有真的送达。
+    if (/bundle=1/.test(textOf(req.url))) {
+      const entry = Array.isArray(graph && graph.entries)
+        ? graph.entries.find((row) => /focus-board/.test(textOf(row && row.id)))
+        : null;
+      const url = textOf(entry && entry.url);
+      const probe = { url, rev: textOf(entry && entry.rev) };
+      try {
+        const origin = typeof svc.clientPath === 'function' ? '' : '';
+        const request = new Request(`http://127.0.0.1/${url}`, { method: 'GET' });
+        const response = await svc.fetchBundle(request);
+        const body = await response.text();
+        probe.status = response.status;
+        probe.bytes = body.length;
+        probe.hasFixedId = body.includes("id: 'dsh-focus-board'");
+        probe.hasOldId = body.includes("id: '@local/dsh-focus-board'");
+        probe.hasGuard = body.includes('__dshFocusBoardBooted');
+        probe.head = body.slice(0, 120);
+        void origin;
+      } catch (error) {
+        probe.error = String((error && error.message) || error);
+      }
+      out.bundle = probe;
+    }
     // 只挑与 focus-board 有关的片段，避免把整张图回给她。
     const slices = [];
     const needle = 'focus-board';
