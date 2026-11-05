@@ -7593,14 +7593,19 @@ function intakeScan(board, now = Date.now()) {
         }
         const unmatched = [];
         let taken = 0;
+        // 人的每一句诉求都留档（含被方向接住的）——「归纳人的言行」需要全量样本，
+        // 只看「没被接住的」会把「已经反复出现、但每次都恰好落进某条方向」的规律漏掉。
+        const utterRows = [];
         for (const segment of segments) {
           if (taken >= 3) break;
           const hit = matchDirection(dirs, segment);
           if (!hit) {
             // 存长一点：方向 discovery 要让 AI 看懂诉求，60 字常把条件截掉。
             unmatched.push(segment.slice(0, 240));
+            utterRows.push({ at: now, text: segment.slice(0, 240), directionId: '', sessionId: textOf(entry.sid) });
             continue;
           }
+          utterRows.push({ at: now, text: segment.slice(0, 240), directionId: hit.dir.id, sessionId: textOf(entry.sid) });
           if (Number(openByDirection.get(hit.dir.id) || 0) >= AUTO_ITEMS_PER_DIRECTION) break;
           const hash = `${hit.dir.id}:${segment.replace(/\s+/g, '').slice(0, 80)}`;
           if (hashes.includes(hash)) continue;
@@ -7618,6 +7623,13 @@ function intakeScan(board, now = Date.now()) {
             demand: segment.slice(0, 60),
           });
           taken += 1;
+        }
+        if (utterRows.length) {
+          const rawU = board.sched && typeof board.sched === 'object' ? board.sched : {};
+          const keptU = (Array.isArray(rawU.utterances) ? rawU.utterances : []).filter(
+            (row) => now - Number(row.at || 0) < 30 * 24 * 60 * 60 * 1000,
+          );
+          board.sched = { ...rawU, utterances: [...keptU, ...utterRows].slice(-400) };
         }
         // 不归任何方向的那几段：不收，但记下来 —— 人得知道「这句里哪些被接管、哪些没被接管」。
         if (unmatched.length) {
@@ -7994,23 +8006,33 @@ function publicDirections(board, now = Date.now()) {
 }
 
 const DISCOVER_MIN_FRAGMENTS = 3;
-const DISCOVER_GAP_MS = 24 * 60 * 60 * 1000;
+const DISCOVER_GAP_MS = 6 * 60 * 60 * 1000;   // 6 小时一轮：人的「反复诉求」不必等一天才被归纳
 const DISCOVER_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
  * 方向发现那一轮的提示词：把「人提了、但没被任何方向接住」的原话摊给 AI 看，
  * 让它归纳成 0-3 条候选方向。这一步只归纳与提议，不改代码 —— 和方向自己的那一轮同构。
  */
-function composeDiscoverPrompt(fragments, now) {
+function composeDiscoverPrompt(fragments, now, utterances = []) {
   const rows = fragments
     .slice(-40)
     .map((entry) => `- ${localDayKey(entry.at)} ${entry.text}`)
     .join('\n');
+  // 全量人话：连「被某条方向接住」的也列出来 —— 反复出现却被拆散吸收的规律只有在这里才看得见。
+  const utterRows = (Array.isArray(utterances) ? utterances : [])
+    .slice(-60)
+    .map((entry) => `- ${localDayKey(entry.at)} 【${entry.directionId || '未归属'}】${entry.text}`)
+    .join('\n');
   return [
     '【大方向发现】这一轮不是干活，是归纳。',
     '',
-    `最近这些事是人在对话里提的、但没被任何一条大方向接住（${fragments.length} 条原话）：`,
-    rows,
+    `A. 人提了、但没被任何一条大方向接住的（${fragments.length} 条原话）：`,
+    rows || '（无）',
+    '',
+    `B. 最近全部人话（含已被某条方向接住的，标了归属；共 ${(utterances || []).length} 条）：`,
+    utterRows || '（无）',
+    '',
+    '重点看 B：如果同一类诉求散落在不同方向（每条都「接住了」但没人管整体），那本身就是一条缺失的大方向。',
     '',
     '请判断：这里面有没有反复出现的诉求，足以成为一条新的「大方向」（一个会持续演进的方向，而不是一次性任务）？',
     '',
@@ -8050,7 +8072,14 @@ function directionDiscovery(board, cfg, now = Date.now()) {
   if (lastAt && now - lastAt < DISCOVER_GAP_MS) return empty;
   const cursor = Number(raw.discoverCursor || 0);
   const fresh = pool.filter((entry) => Number(entry.at || 0) > cursor);
-  if (fresh.length < DISCOVER_MIN_FRAGMENTS) return empty;
+  // 全量人话（含被方向接住的）：用来找「反复出现却被分散吸收」的规律。
+  const utterPool = (Array.isArray(raw.utterances) ? raw.utterances : []).filter(
+    (entry) => entry && now - Number(entry.at || 0) < DISCOVER_WINDOW_MS && textOf(entry.text) && !isSystemishText(entry.text),
+  );
+  const freshUtter = utterPool.filter((entry) => Number(entry.at || 0) > cursor);
+  // 触发条件：没被接住的 ≥3 条；或全量人话里出现了 ≥5 条新样本（够归纳一次规律）。
+  const enough = fresh.length >= DISCOVER_MIN_FRAGMENTS || freshUtter.length >= 5;
+  if (!enough) return empty;
   const target = normalizeDirections(board.directions)
     .filter((dir) => dir.enabled && dir.status === 'active' && dir.hostSessionId)
     .sort((a, b) => Number(b.lastRunAt || 0) - Number(a.lastRunAt || 0))[0];
@@ -8062,7 +8091,7 @@ function directionDiscovery(board, cfg, now = Date.now()) {
     directionId: target.id,
     sessionId: target.hostSessionId,
     executor: 'host',
-    prompt: composeDiscoverPrompt(fresh, now),
+    prompt: composeDiscoverPrompt(fresh, now, freshUtter),
   };
   board.sched = {
     ...raw,
