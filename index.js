@@ -7677,8 +7677,8 @@ function schedCfg(board) {
   const activity = activityState(board);
   const eff =
     activity.mode === 'collab'
-      ? { tickSec: 300, minGapMin: 15, maxPerHour: 1, maxPerTick: 2 }
-      : { tickSec: 3600, minGapMin: 60, maxPerHour: 3, maxPerTick: 2 };
+      ? { tickSec: 120, minGapMin: 2, maxPerHour: 20, maxPerTick: 3 }
+      : { tickSec: 600, minGapMin: 10, maxPerHour: 10, maxPerTick: 3 };
   return {
     enabled: raw.enabled !== false,
     cascade: raw.cascade !== false,
