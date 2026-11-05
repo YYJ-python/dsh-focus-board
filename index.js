@@ -3197,14 +3197,60 @@ function boardUiHtml() {
     '<header><h1>焦点台</h1><p id="sum">载入中…</p>',
     '<button id="refresh">刷新</button></header>',
     '<main id="list"></main>',
+    '<main id="mirror"></main>',
     '<footer>宿主自带的只读清单 + 「重新判断」（由宿主发进该条会话）。完整功能在客户端面板；这一页不依赖客户端插件。</footer>',
     '<script>',
     "var TONE={attention:'#e0736a',active:'#5b8cff',machine:'#8b7cf6',biz:'#3f9c6a',ops:'#c98a1a',idle:'#7a808a'};",
     "var LABEL={attention:'等你',active:'正在跑',machine:'机器在推',biz:'业务',ops:'运维',idle:'非活跃'};",
     "function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n}",
+    '  function mirrorSection(title, head, rows){',
+    '    var box = document.createElement("details");',
+    '    box.open = false;',
+    '    var sum = document.createElement("summary");',
+    '    sum.textContent = title + "（" + rows.length + "）";',
+    '    sum.style.cursor = "pointer";',
+    '    sum.style.fontWeight = "600";',
+    '    box.appendChild(sum);',
+    '    var table = document.createElement("table");',
+    '    table.style.width = "100%";',
+    '    table.style.borderCollapse = "collapse";',
+    '    table.style.marginTop = "6px";',
+    '    var tr = document.createElement("tr");',
+    '    head.forEach(function(t){',
+    '      var th = document.createElement("th");',
+    '      th.textContent = t;',
+    '      th.style.cssText = "text-align:left;font-size:11px;color:#9aa0aa;padding:2px 6px";',
+    '      tr.appendChild(th);',
+    '    });',
+    '    table.appendChild(tr);',
+    '    rows.forEach(function(cells){',
+    '      var r = document.createElement("tr");',
+    '      cells.forEach(function(v){',
+    '        var td = document.createElement("td");',
+    '        td.textContent = v;',
+    '        td.style.cssText = "padding:2px 6px;font-size:12px;border-top:1px solid #2a2c33";',
+    '        r.appendChild(td);',
+    '      });',
+    '      table.appendChild(r);',
+    '    });',
+    '    box.appendChild(table);',
+    '    return box;',
+    '  }',
+    '  function renderMirror(m){',
+    '    var host = document.getElementById("mirror");',
+    '    if (!host) return;',
+    '    host.textContent = "";',
+    '    var lessons = (m.lessons || []).slice().sort(function(a, b){ return (b.updatedAt || 0) - (a.updatedAt || 0); }).slice(0, 40);',
+    '    host.appendChild(mirrorSection("经验板（机器自己采纳/升级/退役）", ["id", "状态", "命中", "标题", "skill"], lessons.map(function(l){ return [l.id, l.status, String(l.hits || 0), l.title, l.promoted ? "已升级" : "—"]; })));',
+    '    var tools = m.tools || [];',
+    '    host.appendChild(mirrorSection("工具台账（异常自动退役）", ["id", "名字", "类型", "状态", "缺次数"], tools.map(function(t){ return [t.id, t.name, t.kind, t.status, String(t.missing || 0)]; })));',
+    '    var grants = m.grants || [];',
+    '    host.appendChild(mirrorSection("授权台账（值与机制只有人能改）", ["id", "类别", "机制", "到期", "范围"], grants.map(function(g){ return [g.id, g.category || "—", g.mode, g.expiresAt ? new Date(g.expiresAt).toLocaleString("zh-CN") : "永久", (g.scope || []).join("/") || "—"]; })));',
+    '  }',
     'function load(){',
     "  fetch('board').then(function(r){return r.json()}).then(render).catch(function(e){",
     "    document.getElementById('sum').textContent='读不到账本：'+e;});",
+    "  fetch('mirror').then(function(r){return r.json()}).then(renderMirror).catch(function(){});",
     '}',
     'function render(b){',
     '  var open=b.open||[];var tone=(b.counts&&b.counts.tone)||{};',
@@ -3253,6 +3299,40 @@ function clientBootRoute(req, res) {
     'content-length': Buffer.byteLength(body),
   });
   res.end(body);
+}
+
+/**
+ * 宿主面板的只读镜像：经验 / 工具 / 授权三本台账。只喂数据，不做任何决策。
+ * 客户端插件挂掉时，人还能从这里看到「机器都自己判断了什么」。
+ */
+function mirrorRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const board = loadBoard();
+  const lessons = (Array.isArray(board.lessons) ? board.lessons : []).map((lesson) => ({
+    id: textOf(lesson.id),
+    title: textOf(lesson.title).slice(0, 120),
+    status: textOf(lesson.status) || 'active',
+    hits: Number(lesson.hits || 0),
+    promoted: lesson.promoted && lesson.promoted.path ? textOf(lesson.promoted.path) : '',
+    updatedAt: Number(lesson.updatedAt || lesson.createdAt || 0),
+  }));
+  const tools = (Array.isArray(board.tools) ? board.tools : []).map((tool) => ({
+    id: textOf(tool.id),
+    name: textOf(tool.name),
+    kind: textOf(tool.kind),
+    status: textOf(tool.status) || 'active',
+    missing: Number(tool.missing || 0),
+    verifiedAt: Number(tool.verifiedAt || 0),
+  }));
+  const grants = (Array.isArray(board.grants) ? board.grants : []).map((grant) => ({
+    id: textOf(grant.id),
+    name: textOf(grant.name),
+    category: textOf(grant.category),
+    mode: textOf(grant.mode) || 'ask',
+    expiresAt: Number(grant.expiresAt || 0),
+    scope: Array.isArray(grant.scope) ? grant.scope.slice(0, 4).map((row) => textOf(row)) : [],
+  }));
+  return sendJson(res, 200, { at: Date.now(), lessons, tools, grants });
 }
 
 function boardUiRoute(req, res) {
@@ -7961,6 +8041,7 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
     // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ui`, handler: boardUiRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/mirror`, handler: mirrorRoute }));
     // 诊断口：客户端插件为什么没加载（读宿主 clientModules 的 boot graph）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/clientdiag`, handler: clientDiagRoute }));
     // 客户端半边的「自带装载通道」：插件表没收录本插件时（clientModules.graph() 里 82 条
