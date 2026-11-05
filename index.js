@@ -1455,10 +1455,13 @@ function hostExecEnabled() {
 
 /** 给一条大方向要一个属于它自己的会话（第一次用时创建，之后一直复用）。 */
 async function ensureDirectionSession(controller, board, dir) {
+  const wanted = directionWorkspace(dir);
   const existing = textOf(dir.hostSessionId);
-  if (existing) return existing;
+  // 换了工作空间就不能复用旧会话：会话的 cwd 在 create 时就定死了，
+  // 复用它等于继续在起不了 shell 的目录里干活（2026-11-05 就是这么卡了 4 条）。
+  if (existing && textOf(dir.hostSessionCwd) === wanted) return existing;
   const created = await controller.create({
-    cwd: configText('arrayRoot') || process.cwd(),
+    cwd: wanted,
   });
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出会话');
@@ -1466,6 +1469,7 @@ async function ensureDirectionSession(controller, board, dir) {
   const target = fresh.find((entry) => entry.id === dir.id);
   if (target) {
     target.hostSessionId = sessionId;
+    target.hostSessionCwd = wanted;
     board.directions = fresh;
     saveBoard(board);
   }
@@ -5744,6 +5748,183 @@ function normalizeDirectionSchedule(raw) {
   };
 }
 
+/* ------------------------------------------------------------------ */
+/* 工作空间（v0.77）：每条大方向必须指定一个目录，机器会话就在那儿跑。    */
+/*                                                                     */
+/* 为什么必须有：DSH 建会话时要求「工作空间根」的属主是当前用户，否则     */
+/* shell 一启动就报 workspace preparation failed / WRITE_OWNER —— 文件   */
+/* 能读写，但跑不了任何命令，等于机器没法自测。而阵列根                  */
+/* C:\Users\tieshou\supertrend_array 的属主是 BUILTIN\Administrators，    */
+/* 它下面的 array\ 与各仓库才属于 TONGXUEEYE\tieshou。所以把每条方向的   */
+/* cwd 落到「我自己的目录」上，就不需要提权改属主，也不需要放宽沙箱。     */
+/* ------------------------------------------------------------------ */
+
+/** 校验一个目录能不能当机器会话的工作空间。 */
+function workspaceCheck(raw) {
+  const target = textOf(raw).trim().replace(/[\\/]+$/, '');
+  if (!target) return { ok: false, path: '', reason: '没有指定工作空间', owner: null, owned: null };
+  if (!path.isAbsolute(target)) {
+    return {
+      ok: false,
+      path: target,
+      reason: '要写绝对路径，例如 C:\\Users\\tieshou\\supertrend_array\\array',
+      owner: null,
+      owned: null,
+    };
+  }
+  let stat = null;
+  try {
+    stat = fs.statSync(target);
+  } catch (error) {
+    return { ok: false, path: target, reason: '这个目录不存在', owner: null, owned: null };
+  }
+  if (!stat.isDirectory()) return { ok: false, path: target, reason: '这是个文件，不是目录', owner: null, owned: null };
+  try {
+    fs.accessSync(target, fs.constants.W_OK);
+  } catch (error) {
+    return { ok: false, path: target, reason: '没有写权限', owner: null, owned: null };
+  }
+  // 最关键的一条：DSH 给沙箱做 workspace 准备时，要求这个目录的「属主」就是当前用户，
+  // 否则直接拒绝（bash 报 workspace preparation failed / refusing automatic ACL preparation）。
+  // 属主是按目录各自继承的，同一个仓里可能一半是我的、一半是 Administrators，
+  // 所以必须逐个问，不能按「父目录是我的」推断。
+  const owner = workspaceOwner(target);
+  const me = currentUserLabel();
+  const owned = owner && me ? owner.toLowerCase() === me.toLowerCase() : null;
+  if (owned === false) {
+    return {
+      ok: false,
+      path: target,
+      reason: `属主是 ${owner}，不是当前用户 ${me} —— 机器会话在这里跑不了命令（shell 会被拒），先改属主再来`,
+      owner,
+      owned,
+    };
+  }
+  return { ok: true, path: target, reason: '', owner, owned };
+}
+
+const OWNER_CACHE = new Map();
+
+/** 当前用户的标准写法（DOMAIN\user），和 Get-Acl 的 Owner 对齐。 */
+function currentUserLabel() {
+  let user = '';
+  try {
+    user = textOf(process.env.USERNAME) || textOf(os.userInfo().username);
+  } catch (error) {
+    user = '';
+  }
+  const domain = textOf(process.env.USERDOMAIN);
+  if (!user) return '';
+  return domain ? `${domain}\\${user}` : user;
+}
+
+/** 一次问多个目录的属主（PowerShell 只起一次进程），结果进缓存，之后都不再问。 */
+function primeOwners(dirs) {
+  if (process.platform !== 'win32') return;
+  const missing = [...new Set(dirs.map((dir) => textOf(dir)).filter(Boolean))].filter(
+    (dir) => !OWNER_CACHE.has(dir.toLowerCase()),
+  );
+  if (!missing.length) return;
+  const quoted = missing.map((dir) => `'${dir.replace(/'/g, "''")}'`).join(',');
+  let out = '';
+  try {
+    out = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Get-Acl -LiteralPath ${quoted} | ForEach-Object { $_.Path + "\`t" + $_.Owner }`,
+      ],
+      { encoding: 'utf8', timeout: 20000, windowsHide: true },
+    );
+  } catch (error) {
+    out = '';
+  }
+  for (const line of String(out).split(/\r?\n/)) {
+    const at = line.lastIndexOf('\t');
+    if (at <= 0) continue;
+    // PowerShell 报的是 Microsoft.PowerShell.Core\FileSystem::C:\… —— 去掉 provider 前缀再当键。
+    const key = line
+      .slice(0, at)
+      .replace(/^.*?::/, '')
+      .trim()
+      .toLowerCase();
+    if (key) OWNER_CACHE.set(key, line.slice(at + 1).trim());
+  }
+  // 查不到的记成 null：别每一轮都去起进程重试。
+  for (const dir of missing) {
+    const key = dir.toLowerCase();
+    if (!OWNER_CACHE.has(key)) OWNER_CACHE.set(key, null);
+  }
+}
+
+function workspaceOwner(dir) {
+  const target = textOf(dir).trim().replace(/[\\/]+$/, '');
+  if (!target) return null;
+  if (!OWNER_CACHE.has(target.toLowerCase())) primeOwners([target]);
+  return OWNER_CACHE.get(target.toLowerCase()) || null;
+}
+
+/** 扫出 root 下面（最多 depth 层）的 git 仓库目录 —— 它们是天然的「工作空间」候选。 */
+function scanRepoDirs(root, depth, out) {
+  if (!root || depth < 1) return out;
+  let kids = [];
+  try {
+    kids = fs.readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    return out;
+  }
+  for (const kid of kids) {
+    if (!kid.isDirectory() || kid.name.startsWith('.') || kid.name === 'node_modules') continue;
+    const full = path.join(root, kid.name);
+    let isRepo = false;
+    try {
+      isRepo = fs.existsSync(path.join(full, '.git'));
+    } catch (error) {
+      isRepo = false;
+    }
+    if (isRepo) {
+      out.push({ path: full, label: kid.name });
+      continue;
+    }
+    scanRepoDirs(full, depth - 1, out);
+  }
+  return out;
+}
+
+/** 面板下拉里给的候选：阵列工作区 + 各仓库（只给真能跑命令的目录）。 */
+function candidateWorkspaces() {
+  const root = textOf(configText('arrayRoot'));
+  const arrayDir = root ? path.join(root, 'array') : '';
+  const pool = [];
+  scanRepoDirs(arrayDir, 2, pool);
+  scanRepoDirs(root, 1, pool);
+  pool.sort((a, b) => a.label.localeCompare(b.label));
+  // 一次问完所有候选的属主（一个个起 PowerShell 就要十几秒）。
+  primeOwners([arrayDir, ...pool.map((entry) => entry.path)]);
+  const out = [];
+  const add = (label, dir) => {
+    const check = workspaceCheck(dir);
+    if (!check.ok) return;
+    if (out.some((entry) => entry.path.toLowerCase() === check.path.toLowerCase())) return;
+    out.push({ path: check.path, label, owner: check.owner });
+  };
+  // 阵列工作区排第一：它是 8 个仓的父目录，属主就是我自己，最适合当默认值。
+  if (arrayDir) add('阵列工作区（8 个仓都在下面）', arrayDir);
+  for (const entry of pool) add(entry.label, entry.path);
+  return out.slice(0, 40);
+}
+
+/** 这条方向该在哪个目录跑：自己的 cwd 优先，缺了才退回第一个候选（老数据兜底）。 */
+function directionWorkspace(dir) {
+  const own = workspaceCheck(dir && dir.cwd);
+  if (own.ok) return own.path;
+  const first = candidateWorkspaces()[0];
+  if (first) return first.path;
+  return configText('arrayRoot') || process.cwd();
+}
+
 function normalizeDirections(raw) {
   if (!Array.isArray(raw)) return [];
   return raw
@@ -5755,6 +5936,10 @@ function normalizeDirections(raw) {
       prompt: textOf(entry.prompt).slice(0, 8000),
       enabled: entry.enabled !== false,
       schedule: normalizeDirectionSchedule(entry.schedule),
+      // 工作空间（必填）：机器会话的 cwd。hostSessionCwd 记录「建会话时用的是哪个目录」，
+      // 两者不一致就说明换过目录，旧会话不能复用（会话的 cwd 建的时候就定死了）。
+      cwd: textOf(entry.cwd).slice(0, 300),
+      hostSessionCwd: textOf(entry.hostSessionCwd).slice(0, 300),
       sessionId: textOf(entry.sessionId),
       hostSessionId: textOf(entry.hostSessionId),
       createdAt: Number(entry.createdAt || 0),
@@ -5825,6 +6010,10 @@ function directionReport(board, now = Date.now()) {
       title: dir.title,
       scheduleLabel: directionScheduleText(dir.schedule),
       enabled: dir.enabled,
+      // 工作空间状态一起报：方向没指定 / 目录没了，是「一运作就受阻」的常见根因。
+      cwd: dir.cwd,
+      cwdOk: workspaceCheck(dir.cwd).ok,
+      cwdReason: dir.cwd ? workspaceCheck(dir.cwd).reason : '还没有指定工作空间',
       runsToday: todayRuns.length,
       sent,
       failed,
@@ -5868,11 +6057,15 @@ function directionReport(board, now = Date.now()) {
   // 顺序按「解开它能救回多少条」排：环境 > 空转 > 授权 > 其它 —— 环境不通时后面都是次要的。
   const advice = [];
   const rank = (reason) => (/环境：shell/.test(reason) ? 0 : /空转/.test(reason) ? 1 : /缺授权/.test(reason) ? 2 : 3);
+  // 方向自己没指定工作空间（或目录没了）时，环境建议要指名道姓说哪一条。
+  const badWorkspace = rows.filter((row) => !row.cwdOk);
   for (const obstacle of [...obstacles].sort((a, b) => rank(a.reason) - rank(b.reason) || b.count - a.count)) {
     if (/环境：shell/.test(obstacle.reason)) {
       advice.push({
-        text: '把 workspace 根目录的属主改回你自己（管理员 PowerShell 跑一次 icacls /setowner），或给机器会话 danger-full-access',
-        why: `${obstacle.count} 条机机活卡在「shell 起不来」上（${obstacle.ids.join('、')}）；它们能读能改文件，但跑不了任何命令，等于没法自测`,
+        text: badWorkspace.length
+          ? `给 ${badWorkspace.map((row) => row.id).join('、')} 指定一个「属主是你自己的目录」作工作空间（例如 C:\\Users\\tieshou\\supertrend_array\\array）`
+          : '把这几条大方向的工作空间从「阵列根」换成它下面的 array\\ 或具体仓库（属主是你的目录），机器会话就在那儿跑',
+        why: `${obstacle.count} 条机机活卡在「shell 起不来」上（${obstacle.ids.join('、')}）：它们能读能改文件，但一条命令都跑不了。根因是会话的工作空间根属主不是当前用户，换目录比改属主更省事、也不用放宽沙箱`,
       });
       continue;
     }
@@ -5893,6 +6086,12 @@ function directionReport(board, now = Date.now()) {
     advice.push({
       text: `看一眼 ${obstacle.ids.slice(0, 2).join('、')} 的「看全貌」，确认是不是同一处卡点`,
       why: `${obstacle.count} 条停在同一个说法上：${obstacle.reason}`,
+    });
+  }
+  if (badWorkspace.length && !advice.some((entry) => /工作空间/.test(entry.text))) {
+    advice.push({
+      text: `给 ${badWorkspace.map((row) => `${row.id}（${row.cwdReason}）`).join('、')} 指定工作空间`,
+      why: '机器会话是按方向的工作空间建的；没指定就退回阵列根，那里 shell 起不来，机器只能读不能跑',
     });
   }
   const blockedTotal = rows.reduce((sum, row) => sum + row.status.blocked, 0);
@@ -5916,6 +6115,9 @@ function directionReport(board, now = Date.now()) {
       createdToday: rows.reduce((sum, row) => sum + row.createdToday, 0),
       rounds: rows.reduce((sum, row) => sum + row.rounds, 0),
       blocked: blockedTotal,
+      // 工作空间没配好 / 配了但目录没了：这两个数就是「明早该点哪里」的入口。
+      noWorkspace: badWorkspace.length,
+      workspaceOk: rows.length - badWorkspace.length,
       machineOpen: items.filter((item) => item.lane === 'auto' && isOpen(item)).length,
     },
     directions: rows,
@@ -5987,6 +6189,7 @@ function directionIsDue(dir, now) {
 function composeDirectionPrompt(dir, now) {
   const day = localDayKey(now);
   const brief = dir.prompt.replace(/\s+/g, ' ').trim();
+  const ws = directionWorkspace(dir);
   return [
     `【大方向 ${dir.id}】${dir.title}`,
     '',
@@ -5995,6 +6198,9 @@ function composeDirectionPrompt(dir, now) {
     '它可能只有几个字。具体指什么，你自己去查出来（项目文档与代码、DSH 记忆、网络资料都算依据），不要拿这句话回来问我「你指的是哪个页面 / 哪一块」——',
     '先把这方向对应的范围定位清楚，再往下走。',
     '',
+    `工作空间：${ws}`,
+    '——这一轮就在这个目录里干活：读文件、改文件、跑命令（node / npm / git / build）都在它下面。别跑到它的上级目录去：那里属主不是我自己，shell 会直接起不来（报 workspace preparation failed / WRITE_OWNER），你只能读写文件、跑不了任何命令，等于没法自测。确实要一个新目录，就在它下面新建，别往上走。',
+    '',
     '——',
     '本轮按这个顺序做，别跳步：',
     '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
@@ -6002,8 +6208,9 @@ function composeDirectionPrompt(dir, now) {
     `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板，也不许向人要东西** —— 不要建 kind:'choice' / 'clarify'，不要在条目里写「等你授权」。碰到必须授权的动作（push / 部署 / 生产库写 / 花钱）就绕开：换一条不需要授权的实现路径；绕不过就把这条标成停下并写清「绕不过什么」，然后去做别的。别来问我。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
     '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
     '5. 派出去的活要收口：后面几轮里，**做完了就 focus close 写结论；做不动就 focus update 把卡点写进 stallNote 与 next**。别把已完成的条目挂着 —— 机器会以为它还在跑，最后按「没进展」把它停掉，人就只能看到一条 blocked。',
-    '5. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
-    '6. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
+    '6. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
+    '7. **全程不要申请提权**：不要传 sandbox_permissions、不要 runas / UAC / 提权脚本。机器会话等不到人点「批准」，一轮会整轮卡死在那儿（2026-11-05 就这么卡了一轮）。真需要更高权限，就换一条不需要的做法，或者把卡点写进条目后停下。',
+    '8. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
   ].join('\n');
 }
 
@@ -6018,6 +6225,10 @@ function publicDirections(board, now = Date.now()) {
       enabled: dir.enabled,
       schedule: dir.schedule,
       scheduleLabel: directionScheduleText(dir.schedule),
+      // 工作空间：cwd 是设定的目录；cwdState 是当下能不能用（不存在 / 没权限要当面说清）。
+      cwd: dir.cwd,
+      cwdState: dir.cwd ? workspaceCheck(dir.cwd) : { ok: false, path: '', reason: '还没有指定工作空间' },
+      hostSessionCwd: dir.hostSessionCwd,
       sessionId: dir.sessionId,
       hostSessionId: dir.hostSessionId,
       createdAt: dir.createdAt,
@@ -6088,6 +6299,7 @@ async function directionRoute(req, res) {
   if (req.method === 'GET') {
     return sendJson(res, 200, {
       directions: publicDirections(board, now),
+      workspaces: candidateWorkspaces(),
       sched: { enabled: !(board.sched && board.sched.enabled === false) },
     });
   }
@@ -6105,6 +6317,7 @@ async function directionRoute(req, res) {
       ok: true,
       ...payload,
       directions: publicDirections({ ...board, directions: dirs }, now),
+      workspaces: candidateWorkspaces(),
       sched: { enabled: !(board.sched && board.sched.enabled === false) },
     });
 
@@ -6115,6 +6328,15 @@ async function directionRoute(req, res) {
     if (!title) return sendJson(res, 400, { error: '大方向得有个标题' });
     let dir = id ? dirs.find((entry) => entry.id === id) : null;
     if (id && !dir) return sendJson(res, 404, { error: 'unknown direction' });
+    // 工作空间必填：没有它就等于让机器在阵列根里干活 —— 那里 shell 起不来。
+    // 编辑时留空则沿用原值，不然改个标题还得重填目录。
+    const rawCwd = textOf(body.cwd) || textOf(dir && dir.cwd);
+    const cwdCheck = workspaceCheck(rawCwd);
+    if (!cwdCheck.ok) {
+      return sendJson(res, 400, {
+        error: `工作空间不合格：${cwdCheck.reason}。要写一个存在的绝对路径，例如 C:\\Users\\tieshou\\supertrend_array\\array`,
+      });
+    }
     const created = !dir;
     if (!dir) {
       if (dirs.length >= DIRECTION_MAX) return sendJson(res, 400, { error: `最多留档 ${DIRECTION_MAX} 条大方向` });
@@ -6135,6 +6357,12 @@ async function directionRoute(req, res) {
     dir.prompt = prompt;
     dir.schedule = normalizeDirectionSchedule(body.schedule);
     dir.sessionId = textOf(body.sessionId) || dir.sessionId || '';
+    // 换了目录就丢掉旧宿主会话：会话的 cwd 是 create 时定死的，复用等于继续卡住。
+    if (textOf(dir.cwd) !== cwdCheck.path) {
+      dir.hostSessionId = '';
+      dir.hostSessionCwd = '';
+    }
+    dir.cwd = cwdCheck.path;
     if (body.enabled !== undefined) dir.enabled = Boolean(body.enabled);
     // 新建当天若「今天这个点已经过了」，就别立刻补跑：傍晚存一条「每天 0 点」，
     // 不该在保存的那一秒静默花掉一轮 token。明天按点开始；今天想跑就点「立即执行一次」。
@@ -6152,6 +6380,51 @@ async function directionRoute(req, res) {
 
   const dir = dirs.find((entry) => entry.id === textOf(body.id));
   if (!dir) return sendJson(res, 404, { error: 'unknown direction' });
+
+  if (action === 'probe') {
+    // 工作空间体检：真的在这个目录里建一个会话、真的跑一条命令，再把过程摊开给人看。
+    // 为什么值得单独做：属主 / 权限问题只有真跑才暴露，而机器一轮里未必用到 shell，
+    // 人就一直以为「配好了，只是它还没开始跑」——2026-11-05 就是这么误判的。
+    const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+    if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
+      return sendJson(res, 400, { error: '宿主没有 sessionController（插件没重载？）' });
+    }
+    const check = workspaceCheck(dir.cwd);
+    if (!check.ok) return sendJson(res, 400, { error: `先修好工作空间：${check.reason}` });
+    let probeSessionId = '';
+    try {
+      const created = await controller.create({ cwd: check.path });
+      probeSessionId = textOf(created && created.sessionId);
+      if (!probeSessionId) throw new Error('宿主没建出会话');
+      const accepted = await controller.prompt(
+        {
+          requestId: `fb-probe-${dir.id}-${Date.now()}`,
+          sessionId: probeSessionId,
+          mode: 'queue',
+          content: [
+            {
+              type: 'text',
+              text: [
+                '这是「工作空间体检」，只做一件事，别的都不要做：',
+                `用 bash 工具跑一句 \`node --version\`（工作目录就是它），把输出原样回给我。`,
+                '如果 bash 起不来，把它报的错原样贴出来；不要换别的办法，也不要申请提权。',
+                '不要改任何文件，也不要建焦点条目。',
+              ].join('\n'),
+            },
+          ],
+        },
+        new AbortController().signal,
+      );
+      if (!accepted || accepted.accepted !== true) throw new Error('会话没有接收');
+    } catch (error) {
+      return sendJson(res, 400, { error: `体检没跑起来：${String((error && error.message) || error)}` });
+    }
+    dir.runs = [...dir.runs, { at: now, kind: 'probe', sessionId: probeSessionId }].slice(-20);
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'human', 'direction-probe', { directionId: dir.id, sessionId: probeSessionId });
+    return reply({ probe: true, probeSessionId });
+  }
 
   if (action === 'toggle') {
     dir.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
@@ -6186,6 +6459,9 @@ async function directionRoute(req, res) {
       at: now,
       title: dir.title,
       sessionId: dir.sessionId,
+      // 手动这一轮也交给宿主：不然它会发进「人自己的对话」，还在浏览器关着时干等。
+      // 宿主执行会用它自己的会话（= 这条方向的工作空间），和人机对话互不打扰。
+      executor: hostExecEnabled() ? 'host' : 'client',
       prompt: composeDirectionPrompt(dir, now),
     });
     dir.lastRunAt = now;

@@ -128,6 +128,19 @@ window.__ModuleLoader__.load({
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
         });
+        const data = await response.json().catch(() => null);
+        // 校验不过（例如工作空间不合格）也要把原因带回来，不能只显示「保存失败」。
+        if (!response.ok) return { error: (data && data.error) || `HTTP ${response.status}` };
+        return data;
+      } catch {
+        return null;
+      }
+    }
+
+    /** 大方向：读一次（顺手拿工作空间候选）。 */
+    async function getDirections() {
+      try {
+        const response = await fetch(`${API}directions`);
         if (!response.ok) return null;
         return await response.json();
       } catch {
@@ -5418,6 +5431,9 @@ window.__ModuleLoader__.load({
       const [mode, setMode] = React.useState('');
       const [title, setTitle] = React.useState('');
       const [prompt, setPrompt] = React.useState('');
+      // 工作空间：机器的会话就在这个目录里跑命令，必填。
+      const [cwd, setCwd] = React.useState('');
+      const [workspaces, setWorkspaces] = React.useState([]);
       const [type, setType] = React.useState('daily');
       const [time, setTime] = React.useState('00:00');
       const [weekdays, setWeekdays] = React.useState([1]);
@@ -5425,8 +5441,21 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false);
       const [runsOf, setRunsOf] = React.useState('');
       const [traceOf, setTraceOf] = React.useState('');
+      // 工作空间体检：真建一个会话、真跑一句命令，过程直接摊在这张卡下面。
+      const [probe, setProbe] = React.useState(null);
       const say = props.say || (() => {});
       const refresh = props.refresh || (() => {});
+
+      // 候选目录由宿主算（阵列工作区 + 各 git 仓库），这里只负责显示成下拉。
+      React.useEffect(() => {
+        let alive = true;
+        getDirections().then((data) => {
+          if (alive && data && Array.isArray(data.workspaces)) setWorkspaces(data.workspaces);
+        });
+        return () => {
+          alive = false;
+        };
+      }, []);
 
       const pad = (n) => String(n).padStart(2, '0');
       const stampText = (at) => {
@@ -5449,6 +5478,8 @@ window.__ModuleLoader__.load({
         setMode('new');
         setTitle('');
         setPrompt('');
+        // 默认就给第一个候选（阵列工作区）：它的属主是我自己，shell 起得来。
+        setCwd((workspaces[0] && workspaces[0].path) || '');
         setType('daily');
         setTime('00:00');
         setWeekdays([1]);
@@ -5458,6 +5489,7 @@ window.__ModuleLoader__.load({
         setMode(dir.id);
         setTitle(dir.title || '');
         setPrompt(dir.prompt || '');
+        setCwd(dir.cwd || '');
         setType((dir.schedule && dir.schedule.type) || 'daily');
         setTime((dir.schedule && dir.schedule.time) || '00:00');
         setWeekdays((dir.schedule && dir.schedule.weekdays) || [1]);
@@ -5467,17 +5499,20 @@ window.__ModuleLoader__.load({
       const save = async () => {
         if (!title.trim()) return say('先给它一个名字');
         if (!prompt.trim()) return say('先写一句大方向（几个字也行）');
+        if (!cwd.trim()) return say('先指定工作空间：机器会话在那个目录里跑命令，不填它就跑不动');
         setBusy(true);
         const data = await postDirection({
           action: 'save',
           id: mode === 'new' ? '' : mode,
           title: title.trim(),
           prompt: prompt.trim(),
+          cwd: cwd.trim(),
           schedule: { type, time, weekdays, intervalMin },
           sessionId: props.sessionId || '',
         });
         setBusy(false);
         if (!data) return say('保存失败（多半是 Host 还没重载）');
+        if (data.error) return say(data.error);
         say(`已留档大方向「${title.trim()}」`);
         setMode('');
         refresh();
@@ -5487,6 +5522,7 @@ window.__ModuleLoader__.load({
         const data = await postDirection(payload);
         setBusy(false);
         if (!data) return say('操作没成功');
+        if (data.error) return say(data.error);
         say(note || '已更新');
         refresh();
       };
@@ -5566,6 +5602,57 @@ window.__ModuleLoader__.load({
             resize: 'vertical',
           },
         }),
+        h(
+          'label',
+          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+          '工作空间（必填：机器的会话就在这个目录里跑命令。要选属主是你自己的目录 —— 阵列根不行，那里的 shell 起不来）',
+        ),
+        h('input', {
+          value: cwd,
+          onChange: (event) => setCwd(event.target.value),
+          list: 'fb-cwd-options',
+          placeholder: 'C:\\Users\\tieshou\\supertrend_array\\array',
+          style: {
+            padding: '6px 8px',
+            borderRadius: 6,
+            border: `1px solid ${cwd.trim() ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-state-warn-primary)'}`,
+            background: 'var(--dsw-alias-bg-base)',
+            color: 'var(--dsw-alias-label-primary)',
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            fontSize: 12,
+          },
+        }),
+        h(
+          'datalist',
+          { id: 'fb-cwd-options' },
+          ...workspaces.map((ws) => h('option', { key: ws.path, value: ws.path }, ws.label)),
+        ),
+        workspaces.length
+          ? h(
+              'div',
+              { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 11 } },
+              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '常用：'),
+              ...workspaces.slice(0, 6).map((ws) =>
+                h(
+                  'button',
+                  {
+                    key: ws.path,
+                    type: 'button',
+                    title: ws.path,
+                    onClick: () => setCwd(ws.path),
+                    style: {
+                      ...BUTTON_STYLE,
+                      padding: '1px 6px',
+                      fontSize: 11,
+                      border: `1px solid ${cwd === ws.path ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                      color: cwd === ws.path ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
+                    },
+                  },
+                  ws.label,
+                ),
+              ),
+            )
+          : null,
         h(
           'div',
           { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
@@ -5673,6 +5760,24 @@ window.__ModuleLoader__.load({
               },
               dir.scheduleLabel,
             ),
+            // 工作空间就贴在卡片顶上：受阻时第一眼要能看出「它到底在哪个目录里跑」。
+            h(
+              'span',
+              {
+                title: dir.cwd || '还没有指定工作空间',
+                style: {
+                  fontSize: 11,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  border: `1px solid ${dir.cwdOk === false ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-border-l2)'}`,
+                  color: dir.cwdOk === false ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              dir.cwd
+                ? `💻 ${dir.cwd.split(/[\\/]/).filter(Boolean).slice(-2).join('/')}`
+                : '💻 未指定工作空间',
+            ),
             dir.pending
               ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)' } }, '已排队，等面板发出')
               : h(
@@ -5729,6 +5834,25 @@ window.__ModuleLoader__.load({
                 style: { ...BUTTON_STYLE, fontWeight: 600 },
               },
               '立即执行一次',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: busy,
+                title: '在这个工作空间里真跑一句 node --version，看 shell 到底能不能起来',
+                onClick: async () => {
+                  setBusy(true);
+                  const data = await postDirection({ action: 'probe', id: dir.id });
+                  setBusy(false);
+                  if (!data) return say('体检没发起（Host 没重载？）');
+                  if (data.error) return say(data.error);
+                  setProbe({ dirId: dir.id, sessionId: data.probeSessionId });
+                  say(`已在 ${dir.cwd} 里跑一句 node --version，结果在下面`);
+                },
+                style: BUTTON_STYLE,
+              },
+              '体检 shell',
             ),
             h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
             h(
@@ -5799,6 +5923,28 @@ window.__ModuleLoader__.load({
           traceOf === dir.id
             ? h(TraceBlock, { sessionId: dir.hostSessionId, limit: 80 })
             : null,
+          probe && probe.dirId === dir.id
+            ? h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                    padding: '6px 8px',
+                    borderRadius: 8,
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    background: 'var(--dsw-alias-bg-base)',
+                  },
+                },
+                h(
+                  'div',
+                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  '体检：刚刚在这个工作空间里跑了一句 node --version',
+                ),
+                h(TraceBlock, { sessionId: probe.sessionId, limit: 30 }),
+              )
+            : null,
         );
       });
 
@@ -5818,8 +5964,13 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-label-secondary)',
             },
           },
-          h('div', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } }, '大方向 = 一句话目标 + 一个运作时间'),
+          h('div', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } }, '大方向 = 一句话目标 + 一个运作时间 + 一个工作空间'),
           '到点焦点台会把这段提示词发进会话，由 agent 自己去找活干：先调查（项目文档与代码、DSH 记忆、网络），再列出计划、把活派到「机机」页。那些活机器自己一轮轮推进，不需要你介入 —— 它们不会出现在「焦点」页，也不会进你早上的建议清单。',
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '工作空间是必填的：机器会话在那个目录里跑命令（npm / git / build）。要选属主是你自己的目录（例如 …\\supertrend_array\\array 或它下面的某个仓库）—— 选到上级的阵列根，文件能改但 shell 起不来，机器就只能读不能跑。',
+          ),
           schedOff
             ? h(
                 'div',
