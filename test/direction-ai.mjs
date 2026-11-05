@@ -28,11 +28,12 @@ export {
   directionDiscovery as __discover,
   normalizeDirections as __norm,
   nativeTimingOf as __timing,
+  isSystemishText as __systemish,
 };
 `,
   'utf8',
 );
-const { __direction, __discover, __norm, __timing } = await import(copyPath.href);
+const { __direction, __discover, __norm, __timing, __systemish } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -150,6 +151,27 @@ ok(t3.every_seconds === 10800, 'interval 转 every_seconds');
 // 10) 老数据兼容：没有 status/origin 的方向仍是 active + human
 const legacy = __norm([{ id: 'd-1', title: '老方向', prompt: 'p', enabled: true }]);
 ok(legacy[0].status === 'active' && legacy[0].origin === 'human' && legacy[0].enabled === true, '老数据默认 active/human');
+
+// 11) 系统包装文本不算人的原话（f-113 实测把 DSH 提醒当素材，AI 拿自己发的提醒归纳自己）
+ok(__systemish('This is a scheduled message from the user'), 'scheduled message 包装被拦');
+ok(__systemish('reminder_prompt_json: "【大方向发现】这一轮不是干活"'), 'reminder_prompt_json 被拦');
+ok(__systemish('schedule_id_json: "schedule-1"'), 'schedule_id_json 被拦');
+ok(!__systemish('希望把周报也自动汇总'), '正常人话放行');
+
+// 12) 发现轮只取干净素材：池子里混了系统文本也不进 prompt
+const board5 = emptyBoard();
+board5.directions = board3.directions.map((dir) => ({ ...dir }));
+board5.sched = {
+  unmatched: [
+    { at: now - 5000, text: 'This is a scheduled message from the user', sessionId: 's' },
+    { at: now - 4000, text: 'reminder_prompt_json: "【大方向发现】"', sessionId: 's' },
+    { at: now - 3000, text: '希望把周报也自动汇总', sessionId: 's' },
+    { at: now - 2000, text: '周报能不能按门店拆', sessionId: 's' },
+    { at: now - 1000, text: '周报图表太旧了', sessionId: 's' },
+  ],
+};
+const found5 = __discover(board5, { jobs: [], seq: 0 }, now);
+ok(found5.jobs.length === 1 && !/scheduled message|reminder_prompt_json/.test(found5.jobs[0].prompt), '污染素材不进发现提示词');
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

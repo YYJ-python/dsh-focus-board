@@ -1657,6 +1657,40 @@ async function dropNativeDirection(dir) {
   }
 }
 
+/**
+ * 按标题前缀清扫一条方向名下的所有原生任务。
+ *
+ * 为什么不用 nativeScheduleId：那个指向可能已经丢了（先清字段再异步删、历史数据、人手动改过），
+ * 只认它就会留下一条「无主的定时任务」，继续按点唤醒一个已经停用/删除的方向。
+ * 标题是我们自己写的（`方向 d-7：…`），它比字段更耐丢。
+ */
+async function dropNativeSchedulesOfDirection(dir) {
+  const directionId = textOf(dir && dir.id);
+  if (!directionId) return { ok: false, reason: 'no-direction-id' };
+  const svc = scheduleService();
+  if (!svc || typeof svc.catalog !== 'function' || typeof svc.delete !== 'function') {
+    return { ok: false, reason: 'no-schedule-service' };
+  }
+  const prefix = `方向 ${directionId}：`;
+  let rows = [];
+  try {
+    rows = await svc.catalog();
+  } catch (error) {
+    return { ok: false, reason: String((error && (error.code || error.message)) || error).slice(0, 120) };
+  }
+  const hits = (Array.isArray(rows) ? rows : []).filter((row) => row && textOf(row.title).startsWith(prefix));
+  let deleted = 0;
+  for (const row of hits) {
+    try {
+      await svc.delete({ sessionId: textOf(row.sessionId), id: textOf(row.id) });
+      deleted += 1;
+    } catch {
+      /* 下一条 */
+    }
+  }
+  return { ok: true, deleted, found: hits.length };
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -7389,7 +7423,24 @@ function isHumanPromptText(text) {
   if (/^【(大方向|焦点台|机机|人工)/.test(t)) return false;
   if (/^The working directory changed/.test(t)) return false;
   if (t.includes('## 焦点台') || t.includes('协作偏好')) return false;
+  // DSH 原生「自动化任务」投递过来的提醒，长这样（f-113 实测被当成人的原话收进 unmatched，
+  // 结果是 AI 拿自己发出的提醒当素材去归纳，越归纳越像自己）：
+  //   This is a scheduled message from the user\nschedule_id_json: ...\noccurrence_at: ...\nreminder_prompt_json: "..."
+  if (/^This is a scheduled message from the user\b/i.test(t)) return false;
+  if (/^(schedule_id_json|occurrence_at|reminder_prompt_json|prompt_json)\s*:/i.test(t)) return false;
   return true;
+}
+
+/** 片段级的同一道闸：unmatched 是拆句后的片段，收料与取料两边都要再拦一次。 */
+function isSystemishText(text) {
+  const t = textOf(text);
+  if (!t) return true;
+  return (
+    /^This is a scheduled message from the user\b/i.test(t) ||
+    /^(schedule_id_json|occurrence_at|reminder_prompt_json|prompt_json)\s*:/i.test(t) ||
+    /^【(大方向|焦点台|机机|人工)/.test(t) ||
+    /^The working directory changed/.test(t)
+  );
 }
 
 /** 一条会话尾部里「人自己发的」提示词（带 seq 与时间）。 */
@@ -7506,7 +7557,9 @@ function intakeScan(board, now = Date.now()) {
           const kept = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(
             (row) => now - Number(row.at || 0) < 14 * 24 * 60 * 60 * 1000,
           );
-          const fresh = unmatched.map((text) => ({ at: now, text: textOf(text).slice(0, 240), sessionId: textOf(entry.sid) }));
+          const fresh = unmatched
+            .filter((text) => !isSystemishText(text))
+            .map((text) => ({ at: now, text: textOf(text).slice(0, 240), sessionId: textOf(entry.sid) }));
           board.sched = { ...raw, unmatched: [...kept, ...fresh].slice(-200) };
         }
       }
@@ -7913,7 +7966,12 @@ function composeDiscoverPrompt(fragments, now) {
 function directionDiscovery(board, cfg, now = Date.now()) {
   const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
   const pool = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(
-    (entry) => entry && now - Number(entry.at || 0) < DISCOVER_WINDOW_MS && textOf(entry.text),
+    (entry) =>
+      entry &&
+      now - Number(entry.at || 0) < DISCOVER_WINDOW_MS &&
+      textOf(entry.text) &&
+      // 历史里已经混进来的系统包装文本（DSH 提醒 / 插件自己发的）不再当素材。
+      !isSystemishText(entry.text),
   );
   const empty = { jobs: [], pool };
   if ((cfg && Array.isArray(cfg.jobs) ? cfg.jobs : []).some((job) => job && job.kind === 'discover')) return empty;
@@ -8170,10 +8228,26 @@ async function directionRoute(req, res) {
 
   if (action === 'toggle') {
     dir.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
-    if (!dir.enabled && dir.nativeScheduleId) {
-      // 关了就把原生任务撤掉，别让它继续按点唤醒一个「已停用」的方向。
-      Promise.resolve().then(() => dropNativeDirection(dir)).catch(() => {});
+    if (!dir.enabled) {
+      // 停用就按标题前缀清扫该方向的全部原生任务（不依赖 nativeScheduleId，那个指向可能已丢）。
+      const snapshot = { id: dir.id };
       dir.nativeScheduleId = '';
+      Promise.resolve()
+        .then(() => dropNativeSchedulesOfDirection(snapshot))
+        .then((result) => {
+          if (!result || result.ok !== true) {
+            logAction(loadBoard(), 'human', 'direction-native-drop-failed', {
+              directionId: snapshot.id,
+              reason: textOf(result && result.reason).slice(0, 120),
+            });
+          } else if (Number(result.deleted || 0) > 0) {
+            logAction(loadBoard(), 'human', 'direction-native-dropped', {
+              directionId: snapshot.id,
+              deleted: Number(result.deleted || 0),
+            });
+          }
+        })
+        .catch(() => {});
     }
     dir.updatedAt = now;
     board.directions = dirs;
@@ -8182,7 +8256,8 @@ async function directionRoute(req, res) {
   }
 
   if (action === 'delete') {
-    if (dir.nativeScheduleId) Promise.resolve().then(() => dropNativeDirection(dir)).catch(() => {});
+    // 删除方向：按标题前缀清扫它的原生任务（不依赖 nativeScheduleId，避免留下无主的定时唤醒）。
+    Promise.resolve().then(() => dropNativeSchedulesOfDirection({ id: dir.id })).catch(() => {});
     board.directions = dirs.filter((entry) => entry.id !== dir.id);
     // 就地删掉，别让下面 reply() 里闭包捕获的 dirs 还带着它。
     const at = dirs.indexOf(dir);
