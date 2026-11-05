@@ -29,11 +29,12 @@ export {
   normalizeDirections as __norm,
   nativeTimingOf as __timing,
   isSystemishText as __systemish,
+  isSentResult as __sent,
 };
 `,
   'utf8',
 );
-const { __direction, __discover, __norm, __timing, __systemish } = await import(copyPath.href);
+const { __direction, __discover, __norm, __timing, __systemish, __sent } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -172,6 +173,10 @@ board5.sched = {
 };
 const found5 = __discover(board5, { jobs: [], seq: 0 }, now);
 ok(found5.jobs.length === 1 && !/scheduled message|reminder_prompt_json/.test(found5.jobs[0].prompt), '污染素材不进发现提示词');
+
+// 13) 走原生「自动化任务」投递也算发出去（scheduled 不能当失败，否则 5 轮后整批误判 blocked）
+ok(__sent('done') && __sent('scheduled'), 'done / scheduled 都算发出');
+ok(!__sent('failed') && !__sent('') && !__sent('stale'), 'failed / 空 / stale 不算发出');
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

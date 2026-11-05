@@ -8790,6 +8790,17 @@ function schedExtras(board) {
   };
 }
 
+/**
+ * 一轮到底算不算「发出去了」。
+ * done = 宿主直接把提示词推进会话；scheduled = 走宿主原生「自动化任务」投递（durable，同样算发出）。
+ * 只认 done 会把所有走 schedule 的轮次记成失败，5 轮后整批机机条目被误判 blocked
+ * （2026-11-05 f-48/f-49 就是这样被停掉的）。
+ */
+function isSentResult(result) {
+  const value = textOf(result);
+  return value === 'done' || value === 'scheduled';
+}
+
 function schedReport(jobId, result, note) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -8831,7 +8842,7 @@ function schedReport(jobId, result, note) {
     // 方向新一轮真的发出去了 → 把上一轮停在 idle 的机器活重新武装一次（f-61）。
     // 必须在上面那行 board.sched = {...} 之后：那一行会把 runs 覆盖回 cfg.runs。
     const revived =
-      textOf(result) === 'done' ? reviveIdleStoppedItems(board, job.directionId || (dir && dir.id) || '', now) : [];
+      isSentResult(result) ? reviveIdleStoppedItems(board, job.directionId || (dir && dir.id) || '', now) : [];
     saveBoard(board);
     return { ok: true, direction: dir || null, tagged, revived, mode: cfg.mode };
   }
@@ -8846,7 +8857,7 @@ function schedReport(jobId, result, note) {
   if (job.kind === 'auto') {
     const runsAuto = { ...cfg.runs };
     const prev = runsAuto[job.itemId] || {};
-    const ok = textOf(result) === 'done';
+    const ok = isSentResult(result);
     const idle = ok ? Number(prev.autoIdle || 0) : Number(prev.autoIdle || 0) + 1;
     runsAuto[job.itemId] = {
       ...prev,
