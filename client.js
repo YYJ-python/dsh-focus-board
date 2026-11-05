@@ -383,6 +383,20 @@ if (!window.__dshFocusBoardBooted) {
      * 走 sessions 的 prompt 通道（和 composer 提交是同一条路），mode='queue'
      * 保证目标会话正在跑时排队而不是插进去。
      */
+    /**
+     * 没有会话归属的条目（自动扫描建出来的那种）：先让宿主 ensure-session 建一条，再往里发。
+     * 宿主侧 /focus-board/item {status:"ensure-session"} 已实现（index.js 3055）。
+     */
+    async function ensureSessionId(item) {
+      const direct = sessionOf(item);
+      if (direct) return direct;
+      const next = await postItem({ id: item.id, status: 'ensure-session' });
+      const row = next && Array.isArray(next.open) ? next.open.find((entry) => entry.id === item.id) : null;
+      const sid = row ? sessionOf(row) : '';
+      if (!sid) throw new Error('没能为这条新建会话');
+      return sid;
+    }
+
     async function sendIntoSession(props, item, text) {
       const sessions = props.services && props.services.sessions;
       if (!sessions || typeof sessions.using !== 'function') throw new Error('sessions 服务不可用');
@@ -880,7 +894,7 @@ if (!window.__dshFocusBoardBooted) {
     /** 等目标会话跑完这一轮：先等 running 变 true（确认它真开始），再等它落回 false。 */
     async function waitSessionIdle(props, sessionId, timeoutMs) {
       const sessions = props.services && props.services.sessions;
-      if (!sessions || typeof sessions.using !== 'function') throw new Error('sessions 服务不可用');
+      if (!sessions || typeof sessions.using !== 'function') return { started: false, finished: true, unavailable: true };
       return sessions.using(sessionId, { source: 'controllerOperation' }, async (reference) => {
         const binding = await reference.ready;
         const session = binding.session;
@@ -6712,12 +6726,13 @@ if (!window.__dshFocusBoardBooted) {
           entry.rejudgePrompt ||
           `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
         try {
-          await sendIntoSession(props, entry, text);
+          const sid = await ensureSessionId(entry);
+          await sendIntoSession(props, { ...entry, sessionId: sid }, text);
           diag({ event: 'rejudge-send', id: entry.id, ok: true });
           // 回写时间戳：同一个对话变动只触发一次，不会反复发
           postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
-          setBusy(entry.sessionId, entry.id);
-          waitSessionIdle(props, entry.sessionId, 30 * 60 * 1000)
+          setBusy(sid, entry.id);
+          waitSessionIdle(props, sid, 30 * 60 * 1000)
             .catch(() => {})
             .then(async () => {
               // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
@@ -6737,7 +6752,7 @@ if (!window.__dshFocusBoardBooted) {
                 /* 级联失败不影响主流程 */
               }
             })
-            .finally(() => clearBusy(entry.sessionId, entry.id));
+            .finally(() => clearBusy(sid, entry.id));
           say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
         } catch (error) {
           const reason = String((error && error.message) || error);
@@ -8076,7 +8091,7 @@ if (!window.__dshFocusBoardBooted) {
       name: 'dsh-focus-board',
       // 只硬依赖 slots：uiWorkspace / sessions 由下面 services 的 getter 容错读取。
       // Cordis 少一个注入服务就整个 apply 不执行 —— 表现就是面板凭空消失、零报错。
-      inject: ['slots'],
+      inject: ['slots', 'uiWorkspace', 'sessions'],
       apply(ctx) {
         const services = {
           get uiWorkspace() {
