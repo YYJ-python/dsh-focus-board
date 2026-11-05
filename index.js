@@ -3052,6 +3052,30 @@ async function itemRoute(req, res) {
     item.lane = textOf(body.lane) === 'auto' ? 'auto' : '';
     if (body.direction !== undefined) item.directionId = textOf(body.direction).slice(0, 20);
     item.updatedAt = Date.now();
+  } else if (status === 'ensure-session') {
+    // 没有会话归属的条目（多半是自动扫描建的：superassets 未提交改动这类）以前只能干看着 ——
+    // 「重新判断」「发到会话」都要求有会话。这里给它**默认新起一个对话**（望月 2026-11-05 定），
+    // 用阵列工作区当 cwd（属主是自己，shell 起得来），并把会话记回条目。
+    if (!textOf(item.sessionId)) {
+      const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+      if (!controller || typeof controller.create !== 'function') {
+        return sendJson(res, 400, { error: '宿主没有 sessionController（插件没重载？）' });
+      }
+      const ws = candidateWorkspaces()[0];
+      const cwd = (ws && ws.path) || configText('arrayRoot') || process.cwd();
+      let sessionId = '';
+      try {
+        const created = await controller.create({ cwd });
+        sessionId = textOf(created && created.sessionId);
+      } catch (error) {
+        return sendJson(res, 400, { error: `新起会话失败：${String((error && error.message) || error)}` });
+      }
+      if (!sessionId) return sendJson(res, 400, { error: '宿主没建出会话' });
+      item.sessionId = sessionId;
+      item.sessionCwd = cwd;
+      item.updatedAt = Date.now();
+      logAction(board, 'human', 'item-session-created', { itemId: item.id, sessionId, cwd });
+    }
   } else if (status === 'sent') {
     // 面板把提示词直接发进了会话：留一份「确实发过什么、发到哪」的证据。
     item.sent = {

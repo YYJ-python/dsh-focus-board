@@ -255,6 +255,19 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 没有会话归属的条目（自动扫描建的，如「superassets 有未提交改动」）以前发不出去、
+     * 连「重新判断」都点不动。望月 2026-11-05 定：这种就**默认新起一个对话**。
+     * 宿主用阵列工作区当 cwd 建会话并把 id 记回条目，这里只负责取回来。
+     */
+    async function ensureSession(item) {
+      if (!item || !item.id) return '';
+      const next = await postItem({ id: item.id, status: 'ensure-session' });
+      if (!next) return '';
+      const fresh = (Array.isArray(next.open) ? next.open : []).find((row) => row.id === item.id);
+      return fresh ? sessionOf(fresh) : '';
+    }
+
+    /**
      * 单张卡片爆炸不该带走整块面板：包一层边界，只把那一条显示成错误行。
      * （上一版少了一个函数定义，整个「焦点台」页就整块消失，这个问题不该再出现。）
      */
@@ -620,10 +633,15 @@ window.__ModuleLoader__.load({
           say('提示词是空的，先写两句再发');
           return;
         }
-        const sid = sessionOf(item);
+        let sid = sessionOf(item);
         if (!sid) {
-          say(`「${item.id}」没有记录会话，发不出去`);
-          return;
+          // 没有会话归属：默认新起一个（而不是让人去开对话再回来点）。
+          say(`「${item.id}」还没有对话，正在给它新起一个…`);
+          sid = await ensureSession(item);
+          if (!sid) {
+            say(`「${item.id}」新起会话失败，看看宿主有没有 sessionController`);
+            return;
+          }
         }
         const holder = busyOf(sid);
         if (holder && holder.itemId !== item.id) {
@@ -6743,11 +6761,18 @@ window.__ModuleLoader__.load({
       }, [items, props.sessionId]);
 
       const rejudge = async (entry) => {
-        if (!sessionOf(entry)) {
-          say(`「${entry.id}」没有会话归属，发不出去`);
-          return;
+        let sid = sessionOf(entry);
+        if (!sid) {
+          // 没有对话就不让人卡住：默认新起一个（宿主用阵列工作区建）。
+          say(`「${entry.id}」还没有对话，正在给它新起一个…`);
+          sid = await ensureSession(entry);
+          if (!sid) {
+            say(`「${entry.id}」新起会话失败，看看宿主有没有 sessionController`);
+            return;
+          }
         }
-        const lockedBy = lockReasonFor(entry, '', liveRunningSession(props));
+        const sendTarget = { ...entry, sessionId: sid, sendSessionId: sid };
+        const lockedBy = lockReasonFor(sendTarget, '', liveRunningSession(props));
         if (lockedBy) {
           say(lockedBy);
           return;
@@ -6756,12 +6781,12 @@ window.__ModuleLoader__.load({
           entry.rejudgePrompt ||
           `【重新判断】${entry.id}「${entry.title}」：请结合当下的代码与文档重新判断一次，结论写在答复里；该变的用 focus update / close 反映到账本。`;
         try {
-          await sendIntoSession(props, entry, text);
+          await sendIntoSession(props, sendTarget, text);
           diag({ event: 'rejudge-send', id: entry.id, ok: true });
           // 回写时间戳：同一个对话变动只触发一次，不会反复发
           postItem({ id: entry.id, lastJudgeAt: Date.now() }).then((next) => { if (next) setBoard(next); });
-          setBusy(entry.sessionId, entry.id);
-          waitSessionIdle(props, entry.sessionId, 30 * 60 * 1000)
+          setBusy(sid, entry.id);
+          waitSessionIdle(props, sid, 30 * 60 * 1000)
             .catch(() => {})
             .then(async () => {
               // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
@@ -6781,7 +6806,7 @@ window.__ModuleLoader__.load({
                 /* 级联失败不影响主流程 */
               }
             })
-            .finally(() => clearBusy(entry.sessionId, entry.id));
+            .finally(() => clearBusy(sid, entry.id));
           say(`已让「${entry.id}」按当下的代码重新判断：它会给新条目，或明确说不需要`);
         } catch (error) {
           const reason = String((error && error.message) || error);
