@@ -1630,6 +1630,27 @@ async function ensureNativeDirection(dirId) {
     board.directions = fresh;
     saveBoard(board);
   }
+  // 扫一遍同名任务：历史上改时间表会留下「幽灵」（旧节奏继续按时触发）。
+  // 只保留刚建的那条，其余按 title 前缀 `方向 d-X：` 全删掉。
+  try {
+    if (typeof svc.catalog === 'function' && typeof svc.delete === 'function') {
+      const rows = await svc.catalog();
+      const prefix = `方向 ${dir.id}：`;
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const rowId = textOf(row && row.id);
+        if (!rowId || rowId === textOf(record && record.id)) continue;
+        if (!textOf(row.title).startsWith(prefix)) continue;
+        try {
+          await svc.delete({ sessionId: textOf(row.sessionId), id: rowId });
+          logAction(loadBoard(), 'machine', 'direction-native-sweep', { directionId: dirId, removed: rowId });
+        } catch {
+          /* 单条删不掉不影响主流程 */
+        }
+      }
+    }
+  } catch {
+    /* catalog 不可用就算了 */
+  }
   logAction(board, 'machine', 'direction-native-schedule', {
     directionId: dirId,
     scheduleId: textOf(record && record.id),
