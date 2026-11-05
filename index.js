@@ -2520,16 +2520,46 @@ function loadOutline() {
   return null;
 }
 
+/**
+ * 焦点台的「灵魂」：望月 2026-11-06 指定的三条哲理。
+ * 它们不是装饰：每一轮机器推进的提示词都会带上，用来判断「这活算不算干完」。
+ * 改这里等于改焦点台的价值判断，要慎重；变更须留痕（写进 docs/项目大纲.md 同名小节）。
+ */
+const CREED = [
+  {
+    name: '授人以鱼不如授人以渔',
+    line: '交付不能只是这一次的结果，必须让机器下次自己会——通道、脚本、判定闭环、规则或 skill。',
+    judge: '同类活要人第三次动手，说明前两次交的是鱼；允许为此先花一轮把工具做出来。',
+  },
+  {
+    name: '磨刀不误砍柴工',
+    line: '卡住先修工具再干活：缺凭据补自足取钥、缺通道补通道、节奏慢调 tick、判定漏了补闭环。',
+    judge: '同一个坑第二次出现必须先升级成机制（脚本/规则/单测/lesson）；第三次靠人记着就是磨刀失败。',
+  },
+  {
+    name: '从实践中来到实践中去',
+    line: '规则、口径、方向都不许凭想象写：先有实测（命令输出/状态码/SQL 结果/文件:行），再沉淀成文档。',
+    judge: '每条结论都要能回答「出自哪次实践的哪条证据」与「下次怎么用它验证」。',
+  },
+];
+
+/** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
+function creedBlock() {
+  const rows = CREED.map((entry, index) => `${index + 1}. **${entry.name}**：${entry.line}判据：${entry.judge}`);
+  return ['【焦点台灵魂（望月 2026-11-06 定）】交付/收尾前先过这三条，任一条过不去就不算干完：', ...rows].join('\n');
+}
+
 function outlineDigest(outline) {
   if (!outline) return '';
   const head = outline.headings.length ? `目录：${outline.headings.join(' · ')}` : '';
   const keys = outline.keyLines.length ? `要点：\n${outline.keyLines.map((line) => `- ${line}`).join('\n')}` : '';
-  return `[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
+  return `${creedBlock()}\n\n[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
     keys ? `\n${keys}` : ''
   }`;
 }
 
 function briefAction() {
+
   const outline = loadOutline();
   if (!outline) {
     return {
@@ -3057,7 +3087,8 @@ function machinePrompt(item) {
     steps.find((step) => step.state === 'doing') ||
     steps.find((step) => step.state === 'blocked') ||
     steps.find((step) => step.state === 'todo');
-  const lines = [`继续推进焦点台条目 ${item.id}「${item.title}」。`];
+  const lines = [creedBlock(), ``];
+  lines.push(`继续推进焦点台条目 ${item.id}「${item.title}」。`);
   const intent = textOf(item.intent);
   if (intent) lines.push(`初衷：${intent}`);
   if (current) {
@@ -5491,6 +5522,8 @@ function outlinePayload() {
     chars: text.length,
     text,
     editable: rel === 'docs/项目大纲.md' || /项目大纲/.test(rel),
+    // 焦点台的灵魂：前端在大纲面板顶部渲染这三条，机器提示词里也会带上。
+    creed: CREED,
     source: isGuard ? 'AI_GUARD 兼容（建议改成自己的 docs/项目大纲.md）' : '内置大纲',
   };
 }
@@ -7944,6 +7977,8 @@ function composeDirectionPrompt(dir, now) {
   const brief = dir.prompt.replace(/\s+/g, ' ').trim();
   const ws = directionWorkspace(dir);
   return [
+    creedBlock(),
+    '',
     `【大方向 ${dir.id}】${dir.title}`,
     '',
     `这是我给你留档的大方向（${day} 这一轮）：${brief}`,
