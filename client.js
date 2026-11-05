@@ -5287,6 +5287,124 @@ window.__ModuleLoader__.load({
       );
     }
 
+    /** 大方向的每日汇报：成功/失败/受阻统计 + 障碍点 + 建议人做什么。纯展示，不轮询。 */
+    function DirBriefCard(props) {
+      const brief = props.brief;
+      if (!brief || !brief.totals) return null;
+      const t = brief.totals;
+      const cell = { padding: '3px 8px', borderBottom: '1px solid var(--dsw-alias-border-l1)', fontSize: 11 };
+      const num = (value, color) => h('span', { style: { color: color || 'inherit' } }, String(value));
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: 12,
+            borderRadius: 10,
+            border: '1px solid var(--dsw-alias-border-l2)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+          },
+        },
+        h(
+          'div',
+          { style: { display: 'flex', gap: 10, alignItems: 'baseline', flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: 13, fontWeight: 600 } }, `每日汇报 · ${brief.day || ''}`),
+          h(
+            'span',
+            { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+            `${t.directions} 条方向（启用 ${t.enabled}）· 今天 ${t.runsToday} 轮 · 发出 ${t.sent} · 失败 ${t.failed} · 新派 ${t.createdToday} 条 · 机机 ${t.rounds} 轮`,
+          ),
+          h(
+            'span',
+            {
+              style: {
+                marginLeft: 'auto',
+                fontSize: 11,
+                color: t.blocked > 0 ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)',
+              },
+            },
+            t.blocked > 0 ? `受阻 ${t.blocked} 条` : '无受阻',
+          ),
+        ),
+        h(
+          'table',
+          { style: { width: '100%', borderCollapse: 'collapse', fontSize: 11 } },
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              ...['方向', '今天轮次', '发出', '失败', '新派', '未收尾/受阻'].map((label) =>
+                h('th', { key: label, style: { ...cell, textAlign: 'left', color: 'var(--dsw-alias-label-secondary)' } }, label),
+              ),
+            ),
+          ),
+          h(
+            'tbody',
+            {},
+            ...(brief.directions || []).map((row) =>
+              h(
+                'tr',
+                { key: row.id },
+                h('td', { style: cell }, `${row.id} ${row.title}`),
+                h('td', { style: cell }, String(row.runsToday)),
+                h('td', { style: cell }, num(row.sent)),
+                h('td', { style: cell }, num(row.failed, row.failed ? 'var(--dsw-alias-state-warn-primary)' : 'inherit')),
+                h('td', { style: cell }, String(row.createdToday)),
+                h(
+                  'td',
+                  { style: cell },
+                  `${row.status.open + row.status.doing + row.status.blocked}/${row.status.blocked}`,
+                ),
+              ),
+            ),
+          ),
+        ),
+        (brief.obstacles || []).length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '障碍点'),
+              ...(brief.obstacles || []).map((obstacle) =>
+                h(
+                  'div',
+                  { key: obstacle.reason, style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  `×${obstacle.count} ${obstacle.reason}（${obstacle.ids.join('、')}）`,
+                ),
+              ),
+            )
+          : null,
+        (brief.contradictions || []).length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '矛盾点'),
+              ...(brief.contradictions || []).map((text, index) =>
+                h('div', { key: index, style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, `· ${text}`),
+              ),
+            )
+          : null,
+        (brief.advice || []).length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '建议你做'),
+              ...(brief.advice || []).map((item, index) =>
+                h(
+                  'div',
+                  { key: index, style: { fontSize: 11, lineHeight: 1.6 } },
+                  h('div', { style: { color: 'var(--dsw-alias-label-primary)' } }, `${index + 1}. ${item.text}`),
+                  h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `为什么：${item.why}`),
+                ),
+              ),
+            )
+          : null,
+      );
+    }
+
     /**
      * 大方向：人类留档一个目标（几个字就够）+ 一个运作时间。
      * 到点由宿主排一条 direction 任务，面板把它发进会话 —— agent 自己调查（代码/文档/网络）、
@@ -5721,6 +5839,7 @@ window.__ModuleLoader__.load({
           ),
         ),
         mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
+        h(DirBriefCard, { brief: board && board.dirBrief }),
         list.length
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
           : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，设成每天 00:00。'),

@@ -144,7 +144,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'lessons', 'lessonSeq', 'tools', 'toolSeq', 'secretIndex', 'items']);
+    const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'directions', 'dirSeq', 'dirBrief', 'dirBriefDay', 'lessons', 'lessonSeq', 'tools', 'toolSeq', 'secretIndex', 'items']);
     const extras = {};
     for (const [key, value] of Object.entries(data)) {
       if (!known.has(key)) extras[key] = value;
@@ -406,6 +406,13 @@ function writeMorningBrief(board, now = Date.now()) {
         `- ${dir.id}「${dir.title}」${dir.scheduleLabel} · 下次 ${nextText}${dir.lastResult ? ` · 上次 ${dir.lastResult}` : ''}`,
       );
     }
+    // 汇报摘要：成功 / 失败 / 受阻 + 头号障碍，一眼能看出「今天该我动哪一手」。
+    const report = directionReport(board, now);
+    const topObstacle = report.obstacles[0];
+    lines.push(
+      `- 汇报：今天 ${report.totals.runsToday} 轮 · 发出 ${report.totals.sent} · 失败 ${report.totals.failed} · 受阻 ${report.totals.blocked} · 新派 ${report.totals.createdToday} 条${topObstacle ? ` · 头号障碍「${topObstacle.reason}」×${topObstacle.count}` : ''}`,
+    );
+    for (const item of report.advice) lines.push(`- 建议：${item.text}`);
   }
   // 机机：机器自留地。夜里机器自己干了什么，写清「几条、卡在哪」，不混进人的待办。
   if (autoItems.length > 0) {
@@ -2760,6 +2767,8 @@ function panelPayload() {
     secretIndex: Array.isArray(board.secretIndex) ? board.secretIndex : [],
     // 大方向：人类留档的目标 + 运作时间；到点自动发起一轮「调查 → 列计划 → 落焦点」。
     directions: publicDirections(board, now),
+    // 每日汇报：成功 / 失败 / 受阻统计 + 障碍点 + 建议（全从账本事实算，不编数）。
+    dirBrief: directionReport(board, now),
     // 调度总开关的只读摘要（面板要告诉人「大方向为什么没触发」）。
     sched: (() => {
       const raw = board.sched && typeof board.sched === 'object' ? board.sched : {};
@@ -5759,6 +5768,165 @@ function normalizeDirections(raw) {
 
 const WEEKDAY_CN = ['一', '二', '三', '四', '五', '六', '日'];
 
+/**
+ * 把「为什么停」归成同一种说法：同一句报错在不同条目上出现 N 次，才算得上「障碍点」。
+ * 只做确定性归类，不猜原因。
+ */
+function blockerSignature(text) {
+  const raw = textOf(text);
+  if (!raw) return '';
+  // 同一件事常被写成好几种说法（「等 workspace 能起 shell」/「等 shell 恢复」/「按…恢复后收口」），
+  // 所以这里按「根因」归类，而不是按字面。
+  if (/could not be started|workspace preparation|WRITE_OWNER|sandbox|沙箱|\bshell\b|bash|\bterminal\b|终端/i.test(raw)) {
+    return '环境：shell / workspace 起不来（命令跑不了，只能读写文件）';
+  }
+  if (/没带来新回答|空转/.test(raw)) return '空转：上一轮没有产生新回答（多半是做完没 focus close）';
+  if (/授权|权限不足|403/.test(raw)) return '缺授权：要人放开某个动作';
+  if (/复核|过期|依据已变/.test(raw)) return '依据过期：结论要重新核对';
+  if (/部署|重启|deploy/i.test(raw)) return '部署/重启还没做';
+  return raw.replace(/\s+/g, ' ').slice(0, 28);
+}
+
+/**
+ * 大方向的每日汇报：成功/失败/受阻各多少、障碍点与矛盾点排前几、建议人做什么。
+ * 全部从账本事实里算，不编数；没有的就不写。
+ */
+function directionReport(board, now = Date.now()) {
+  const day = localDayKey(now);
+  const dayStart = (() => {
+    const date = new Date(now);
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  })();
+  const dirs = normalizeDirections(board.directions);
+  const items = Array.isArray(board.items) ? board.items : [];
+  const runs = (board.sched && board.sched.runs) || {};
+
+  const machineOf = (dirId) => items.filter((item) => item.lane === 'auto' && item.directionId === dirId);
+  const rows = dirs.map((dir) => {
+    const todayRuns = (dir.runs || []).filter((run) => Number(run.at || 0) >= dayStart);
+    const sent = todayRuns.filter((run) => textOf(run.kind) === 'done').length;
+    const failed = todayRuns.filter((run) => /fail|stale|dropped|skipped/.test(textOf(run.kind))).length;
+    const mine = machineOf(dir.id);
+    const createdToday = mine.filter((item) => Number(item.createdAt || 0) >= dayStart).length;
+    const status = { open: 0, doing: 0, blocked: 0, done: 0, pending: 0 };
+    for (const item of mine) status[item.status] = (status[item.status] || 0) + 1;
+    const rounds = mine.reduce((sum, item) => sum + Number((runs[item.id] && runs[item.id].autoRounds) || 0), 0);
+    const blockers = new Map();
+    for (const item of mine) {
+      if (item.status !== 'blocked') continue;
+      const key = blockerSignature(item.next);
+      if (!key) continue;
+      if (!blockers.has(key)) blockers.set(key, []);
+      blockers.get(key).push(item.id);
+    }
+    return {
+      id: dir.id,
+      title: dir.title,
+      scheduleLabel: directionScheduleText(dir.schedule),
+      enabled: dir.enabled,
+      runsToday: todayRuns.length,
+      sent,
+      failed,
+      createdToday,
+      rounds,
+      items: mine.length,
+      status,
+      blockers: [...blockers.entries()].map(([reason, ids]) => ({ reason, count: ids.length, ids: ids.slice(0, 5) })),
+      lastRunAt: dir.lastRunAt,
+      lastResult: dir.lastResult,
+    };
+  });
+
+  // 障碍点汇总：跨所有大方向，按出现次数排。
+  const obstacleMap = new Map();
+  for (const row of rows) {
+    for (const blocker of row.blockers) {
+      if (!obstacleMap.has(blocker.reason)) obstacleMap.set(blocker.reason, { reason: blocker.reason, count: 0, ids: [] });
+      const entry = obstacleMap.get(blocker.reason);
+      entry.count += blocker.count;
+      entry.ids = [...entry.ids, ...blocker.ids].slice(0, 6);
+    }
+  }
+  const obstacles = [...obstacleMap.values()].sort((a, b) => b.count - a.count).slice(0, 5);
+
+  // 矛盾点：同一件事被两边都说成不同结论（目前只认「同一方向的活既存在 done 又有 blocked」这种）。
+  const contradictions = [];
+  for (const row of rows) {
+    if (row.status.done > 0 && row.status.blocked > 0) {
+      contradictions.push(`${row.id} 里既有已收尾又有受阻：同一批活对「完成」的判断不一致`);
+    }
+    if (row.runsToday === 0 && row.enabled) {
+      contradictions.push(`${row.id} 说好要到点跑，今天一次都没跑起来`);
+    }
+    if (row.createdToday === 0 && row.runsToday > 0) {
+      contradictions.push(`${row.id} 跑了 ${row.runsToday} 轮，但没派出一条新活`);
+    }
+  }
+
+  // 建议：只针对算出来的障碍，每条都写清「做这件事能解开什么」。
+  // 顺序按「解开它能救回多少条」排：环境 > 空转 > 授权 > 其它 —— 环境不通时后面都是次要的。
+  const advice = [];
+  const rank = (reason) => (/环境：shell/.test(reason) ? 0 : /空转/.test(reason) ? 1 : /缺授权/.test(reason) ? 2 : 3);
+  for (const obstacle of [...obstacles].sort((a, b) => rank(a.reason) - rank(b.reason) || b.count - a.count)) {
+    if (/环境：shell/.test(obstacle.reason)) {
+      advice.push({
+        text: '把 workspace 根目录的属主改回你自己（管理员 PowerShell 跑一次 icacls /setowner），或给机器会话 danger-full-access',
+        why: `${obstacle.count} 条机机活卡在「shell 起不来」上（${obstacle.ids.join('、')}）；它们能读能改文件，但跑不了任何命令，等于没法自测`,
+      });
+      continue;
+    }
+    if (/空转/.test(obstacle.reason)) {
+      advice.push({
+        text: '给相关大方向的提示词加一句「做完就 focus close、做不动就把卡点写进 next」',
+        why: `${obstacle.count} 条被判定为空转（${obstacle.ids.join('、')}）：机器以为还在跑，其实那几轮已经没动静了`,
+      });
+      continue;
+    }
+    if (/缺授权/.test(obstacle.reason)) {
+      advice.push({
+        text: '在这些条目要动的那类授权上定个机制（always / timed / ask），别一直留在「总是询问」',
+        why: `${obstacle.count} 条缺授权（${obstacle.ids.join('、')}）：机器按规矩不能自己放开，只能等你`,
+      });
+      continue;
+    }
+    advice.push({
+      text: `看一眼 ${obstacle.ids.slice(0, 2).join('、')} 的「看全貌」，确认是不是同一处卡点`,
+      why: `${obstacle.count} 条停在同一个说法上：${obstacle.reason}`,
+    });
+  }
+  const blockedTotal = rows.reduce((sum, row) => sum + row.status.blocked, 0);
+  if (blockedTotal === 0 && rows.some((row) => row.runsToday > 0)) {
+    advice.push({ text: '今天没有受阻项，让它们自己跑就行', why: '所有机机条目都不在 blocked 状态' });
+  }
+  if (!dirs.some((dir) => dir.enabled)) {
+    advice.push({ text: '把所有大方向都打开了？现在一条都没启用', why: '一条启用的大方向都没有，到点不会有任何动作' });
+  }
+
+  const maxMachine = Number(pluginConfig().machineLanePerDirection) || AUTO_ITEMS_PER_DIRECTION;
+  return {
+    day,
+    at: now,
+    totals: {
+      directions: rows.length,
+      enabled: rows.filter((row) => row.enabled).length,
+      runsToday: rows.reduce((sum, row) => sum + row.runsToday, 0),
+      sent: rows.reduce((sum, row) => sum + row.sent, 0),
+      failed: rows.reduce((sum, row) => sum + row.failed, 0),
+      createdToday: rows.reduce((sum, row) => sum + row.createdToday, 0),
+      rounds: rows.reduce((sum, row) => sum + row.rounds, 0),
+      blocked: blockedTotal,
+      machineOpen: items.filter((item) => item.lane === 'auto' && isOpen(item)).length,
+    },
+    directions: rows,
+    obstacles,
+    contradictions: contradictions.slice(0, 4),
+    advice: advice.slice(0, 3),
+    limits: { perDirection: maxMachine, perDay: AUTO_PER_DAY },
+  };
+}
+
+
 function directionScheduleText(schedule) {
   const s = normalizeDirectionSchedule(schedule);
   if (s.type === 'interval') {
@@ -6221,6 +6389,11 @@ function schedTick(now = Date.now()) {
   }
 
   const saveSched = (extra) => {
+    // 跨天就重算一份大方向汇报，落盘给晨报和面板用（一天算一次，别每 tick 都算）。
+    if (board.dirBriefDay !== localDayKey(now)) {
+      board.dirBrief = directionReport(board, now);
+      board.dirBriefDay = localDayKey(now);
+    }
     board.sched = {
       ...cfg,
       seen,
