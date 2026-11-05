@@ -3244,6 +3244,54 @@ function boardUiRoute(req, res) {
   res.end(body);
 }
 
+/**
+ * 客户端插件为什么没加载？（v0.89 的诊断口）
+ * 宿主有 clientModules 服务（"web plugin table: dsh.client scan + wire composition + bundle route"），
+ * 它记着每个 entry 的最后一次 import 失败原因。这一条把「看不见的加载失败」摊成 JSON。
+ */
+function clientDiagRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  const svc = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('clientModules') : null;
+  if (!svc) return sendJson(res, 200, { ok: false, reason: '宿主里没有 clientModules 服务' });
+  const out = { ok: true, ids: {} };
+  for (const id of ['@local/dsh-focus-board', 'dsh-focus-board']) {
+    const row = { clientPath: '', baseline: null };
+    try {
+      row.clientPath = typeof svc.clientPath === 'function' ? textOf(svc.clientPath(id)) : '';
+    } catch (error) {
+      row.clientPath = `错误：${String((error && error.message) || error)}`;
+    }
+    try {
+      row.baseline = typeof svc.artifactBaseline === 'function' ? svc.artifactBaseline(id) || null : null;
+    } catch (error) {
+      row.baseline = `错误：${String((error && error.message) || error)}`;
+    }
+    out.ids[id] = row;
+  }
+  try {
+    const graph = typeof svc.graph === 'function' ? svc.graph() : null;
+    const text = JSON.stringify(graph || null);
+    out.graphChars = text.length;
+    out.graphKeys = graph && typeof graph === 'object' ? Object.keys(graph) : [];
+    // 只挑与 focus-board 有关的片段，避免把整张图回给她。
+    const slices = [];
+    const needle = 'focus-board';
+    let from = 0;
+    while (slices.length < 6) {
+      const at = text.indexOf(needle, from);
+      if (at < 0) break;
+      slices.push(text.slice(Math.max(0, at - 400), Math.min(text.length, at + 400)));
+      from = at + needle.length;
+    }
+    out.slices = slices;
+    if (!slices.length) out.graphHead = text.slice(0, 1200);
+  } catch (error) {
+    out.graphError = String((error && error.message) || error);
+  }
+  return sendJson(res, 200, out);
+}
+
+
 
 /* ------------------------------------------------------------------ */
 /* 部署子看板：人类交互（确认 → 执行 → 留痕）                          */
@@ -7810,6 +7858,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/board`, handler: boardRoute }));
     // 宿主自带面板：不依赖客户端插件注册（客户端那半边挂掉时的兜底入口）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/ui`, handler: boardUiRoute }));
+    // 诊断口：客户端插件为什么没加载（读宿主 clientModules 的 boot graph）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/clientdiag`, handler: clientDiagRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/item`, handler: itemRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/loop`, handler: loopRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grants`, handler: grantRoute }));
