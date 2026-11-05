@@ -1750,6 +1750,42 @@ function updateAction(board, args, now) {
   return { ok: true, id: item.id, text: `已更新 ${oneLine(item)}\n${table(board, open, open.length)}` };
 }
 
+/**
+ * 上游收尾 → 下游重判（2026-11-05 f-101 追问补齐）。
+ * 语义：X.links 里有 { to: Y, kind: 'blocks' } 表示「X 阻塞 Y」。X 收尾/搁置后 Y 的
+ * 前置没了，Y 必须重新判断一次（原来只画在拓扑图上，调度器从不看 links）。
+ * 只排 rejudge job、不直接改 Y 的状态：怎么变由 Y 那一轮自己判。
+ */
+function enqueueDownstreamRejudge(board, upstream, now) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const jobs = Array.isArray(sched.jobs) ? sched.jobs : [];
+  const targets = (Array.isArray(upstream.links) ? upstream.links : [])
+    .filter((link) => textOf(link && link.kind) === 'blocks' && textOf(link.to))
+    .map((link) => textOf(link.to));
+  const queued = [];
+  for (const targetId of targets) {
+    const target = findItem(board, targetId);
+    if (!target || !isOpen(target)) continue;
+    if (jobs.some((job) => job && job.itemId === targetId && job.kind === 'rejudge')) continue;
+    sched.seq = Number(sched.seq || 0) + 1;
+    jobs.push({
+      id: `j-${sched.seq}`,
+      itemId: targetId,
+      kind: 'rejudge',
+      at: now,
+      reason: `上游 ${upstream.id} 已收尾`,
+      executor: hostExecEnabled() ? 'host' : 'client',
+    });
+    queued.push(targetId);
+  }
+  if (queued.length) {
+    sched.jobs = jobs;
+    board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), jobs };
+    logAction(board, 'scheduler', 'downstream-rejudge', { from: upstream.id, targets: queued });
+  }
+  return queued;
+}
+
 function closeAction(board, args, now) {
   const item = findItem(board, args.id);
   if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
@@ -1760,12 +1796,16 @@ function closeAction(board, args, now) {
   const artifact = textOf(args.artifact);
   if (artifact) addArtifact(item, artifact);
   touch(item);
+  const woken = enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);
   const open = openItems(board);
   return {
     ok: true,
     id: item.id,
-    text: `已收尾 ${item.id}：${item.title}${item.conclusion ? `\n结论：${item.conclusion}` : ''}\n${table(board, open, open.length)}`,
+    woke: woken,
+    text: `已收尾 ${item.id}：${item.title}${item.conclusion ? `\n结论：${item.conclusion}` : ''}${
+      Array.isArray(woken) && woken.length ? `\n已排下游重判：${woken.join('、')}` : ''
+    }\n${table(board, open, open.length)}`,
   };
 }
 
@@ -1777,6 +1817,7 @@ function dropAction(board, args, now) {
   const reason = textOf(args.note) || textOf(args.conclusion);
   if (reason) item.conclusion = reason.slice(0, 800);
   touch(item);
+  enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);
   const open = openItems(board);
   return { ok: true, id: item.id, text: `已搁置 ${item.id}：${item.title}\n${table(board, open, open.length)}` };
