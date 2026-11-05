@@ -4444,7 +4444,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: { marginTop: 6 } },
-            '标着「🙋 人提的」是**你自己**写下的具体问题（在大方向卡片里填的，或你在对话里提到、被关键词识别后收进来的）。它们置顶显示、机器优先处理；做完了结论会写在卡片上。',
+            '标着「🙋 你提的」是**你自己**写下的具体问题（在大方向卡片里填的，或你在对话里提到、被关键词识别后收进来的）。它们放在「焦点」页、带徽章，机器同样优先推；不过它们不套机机这条「不许向人要东西」的规矩 —— 你随时可以直接改、叫停或自己接手。',
           ),
         ),
         humanItems.length
@@ -7174,6 +7174,24 @@ window.__ModuleLoader__.load({
                     },
                   },
                   'Gitee',
+                )
+              : null,
+            // 人提的方向内问题：标清「已被哪条方向收录、机器在推、你仍可直接插手」。
+            item.origin === 'human'
+              ? h(
+                  'span',
+                  {
+                    title:
+                      '这是你自己提的具体问题（在大方向卡片里填的，或被焦点台从对话里收进来的）。机器会优先推它，但你随时可以直接改、直接叫停、直接自己接手 —— 这类条目不套机机那条「不许向人要东西」的规矩。',
+                    style: {
+                      padding: '1px 7px',
+                      borderRadius: 999,
+                      border: '1px solid var(--dsw-alias-brand-primary)',
+                      color: 'var(--dsw-alias-brand-primary)',
+                      fontSize: 11,
+                    },
+                  },
+                  `🙋 你提的 · 已被 ${item.directionId || '大方向'} 收录 · 机机在推，你可插手`,
                 )
               : null,
             item.review && item.review !== 'fresh'

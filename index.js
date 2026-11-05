@@ -200,13 +200,16 @@ function openItems(board) {
 /**
  * 两条车道：human（人机协作，进「焦点」页）+ auto（机器自留地，进「机机」页）。
  * 机机条目由大方向驱动、不需要人介入，所以绝不能混进人的待办计数与晨报建议里。
+ *
+ * 例外：人提的方向内问题（lane:'auto' 但 origin:'human'）**进焦点页** ——
+ * 它是人自己写下的具体需求，必须被看见，而且允许人直接插手（不套机机那条紧箍咒）。
  */
 function humanOpen(board) {
-  return openItems(board).filter((item) => item.lane !== 'auto');
+  return openItems(board).filter((item) => item.lane !== 'auto' || item.origin === 'human');
 }
 
 function machineOpen(board) {
-  return openItems(board).filter((item) => item.lane === 'auto');
+  return openItems(board).filter((item) => item.lane === 'auto' && item.origin !== 'human');
 }
 
 function shortList(values) {
@@ -221,7 +224,14 @@ function oneLine(item) {
   const stage = progress.total > 0 ? ` (${progress.done}/${progress.total})` : '';
   const tail = next ? `下一步 ${next}` : conclusion ? `结论 ${conclusion}` : '';
   // 机器自留地的条目标一下：读 list 的时候一眼能分清「人的待办」和「机器在干的活」。
-  const lane = item.lane === 'auto' ? `[机机${item.directionId ? ` ${item.directionId}` : ''}] ` : '';
+  // 人提的方向内问题要标清「已被哪条方向收录、机器在推、你仍可直接插手」——不然它会看起来
+  // 像机器自己派的活，人就不敢动了。
+  const lane =
+    item.lane === 'auto' && item.origin === 'human'
+      ? `[🙋已被 ${item.directionId || '大方向'} 收录｜机机在推｜你可直接插手] `
+      : item.lane === 'auto'
+        ? `[机机${item.directionId ? ` ${item.directionId}` : ''}] `
+        : '';
   return `${lane}${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
 }
 
@@ -579,6 +589,9 @@ function linkGraph(open) {
  */
 function enforceMachineLane(item) {
   if (!item || item.lane !== 'auto') return false;
+  // 人提的方向内问题不套这套紧箍咒：它可以挂「等人」、可以是选择题、可以搁进待定 ——
+  // 人本来就要能干预它（2026-11-05 望月：这类条目不限制人类干预）。
+  if (item.origin === 'human') return false;
   let changed = false;
   const kind = item.kind || 'task';
   if (kind === 'choice' || kind === 'clarify') {
@@ -2678,6 +2691,11 @@ function panelPayload() {
         // 这条要动的权限项（显式声明优先，没声明就按措辞认）——卡片里按它渲染就地授权控件。
         grantCategories: grantCategoriesOf(item),
         source: item.source || '',
+        // 人提的方向内问题：在焦点页要标清「已被哪条方向收录、机器在推、你可直接插手」。
+        origin: textOf(item.origin) || 'machine',
+        directionId: textOf(item.directionId),
+        intakeVia: textOf(item.intakeVia),
+        humanAsk: textOf(item.humanAsk).slice(0, 600),
         // 会话变动检测（v0.61）：不再「对话动过就算」，只看最近一条 AI 回答是否命中本条。
         sessionChangedAt: Number((sessionIndex().get(textOf(item.sendSessionId || item.sessionId)) || 0)),
         lastJudgeAt: Number(item.lastJudgeAt || 0),
