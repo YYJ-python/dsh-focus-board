@@ -6922,7 +6922,10 @@ function scanAnswers(board, items, now = Date.now()) {
       // 6 小时：回答可能拖很久（实测一条重新判断过了 76 分钟才被回），窗口太窄会漏判。
       const byWindow =
         sentAt > 0 && Number(answer.at || 0) >= sentAt - 2000 && Number(answer.at || 0) <= sentAt + 6 * 60 * 60 * 1000;
-      if (answer.fromPlugin || (answer.unknown && byWindow)) {
+      // 2026-11-05：以前只有 `unknown`（解析不出归属）才套时间窗，于是「我们刚发过重新判断、
+      // 11 分钟后它回了」的那条被当成自然回答（f-6 就因此 score=3 落选、也看不出是插件催的）。
+      // 时间窗本来就是对「插件发问 → 回答」这一对的判据，跟能不能解析出归属无关。
+      if (answer.fromPlugin || byWindow) {
         seen[item.id] = { seq: answer.seq, at: answer.at, score: 0, hits: [], matched: false, why: '插件自己催出来的回答' };
         rows.push({ itemId: item.id, seq: answer.seq, score: 0, matched: false, why: 'plugin' });
         continue;
