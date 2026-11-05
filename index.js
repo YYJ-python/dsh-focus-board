@@ -1512,10 +1512,25 @@ async function hostDispatch() {
         schedReport(job.id, 'dropped', '账本里没有这条了');
         return { ok: true, ran: false };
       }
-      const sessionId = textOf(item.sessionId);
+      const sessionId0 = textOf(item.sessionId);
+      let sessionId = sessionId0;
       if (!sessionId) {
-        schedReport(job.id, 'skipped', '没有会话归属');
-        return { ok: true, ran: false };
+        // 没有会话归属：优先落到「这条大方向自己的会话」——那是机器车道，不是人的对话。
+        const dirs0 = normalizeDirections(board.directions);
+        const dir0 = dirs0.find((entry) => entry.id === textOf(item.directionId));
+        if (!dir0) {
+          schedReport(job.id, 'skipped', '没有会话归属，也没有归属的大方向');
+          return { ok: true, ran: false };
+        }
+        try {
+          sessionId = await ensureDirectionSession(controller, board, dir0);
+        } catch (error) {
+          schedReport(job.id, 'failed', `建会话失败：${String((error && error.message) || error)}`);
+          return { ok: false, reason: 'create-failed' };
+        }
+        item.sessionId = sessionId;
+        item.updatedAt = Date.now();
+        saveBoard(board);
       }
       const text = resumePromptOf(item);
       try {
@@ -2499,6 +2514,24 @@ function resumePromptOf(item) {
 function resumePromptBodyOf(item) {
   // Gitee 冲突判断这类条目自带整段任务书，直接用它，别套模板。
   if (textOf(item.promptOverride)) return textOf(item.promptOverride);
+  // 从对话截流来的人话：说明白「别再回答同一个问题」，而是把这件事落到方向里接着做。
+  // 这是截流与「重复」的分界线：人那边已经答过一轮，机器这边要做的是接手，不是复述。
+  if (item.origin === 'human' && textOf(item.humanAsk)) {
+    const from = textOf(item.fromSessionId);
+    return [
+      `这是人自己提的具体问题（原话）：${textOf(item.humanAsk)}`,
+      from && from !== textOf(item.sessionId)
+        ? `它最初是在会话 ${from} 里说的 —— 那边可能已经答过一轮了，**不要把同一个问题再回答一遍**。`
+        : '',
+      `你要做的是把它在「${textOf(item.directionId) || '这条大方向'}」里落实：`,
+      '1. 先按原话定位到具体页面 / 文件（别从零调查，省一轮）；',
+      '2. 判断现在做到哪一步 —— 读代码现状，不要重述对话；',
+      '3. 从当前进度接着做；做完把结论写进 conclusion，并 focus update 收敛这条；',
+      '4. 做不动就把卡点写进 next / stallNote 停下，不要建选择题、不要找我要授权。',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
   const kind = promptKindOf(item);
   if (kind === 'verify') return verifyPrompt(item);
   if (kind === 'authorize') return authorizePrompt(item);
@@ -6034,7 +6067,12 @@ function createIntakeItem(board, dir, text, via, now, sessionId) {
     title: ask.replace(/\s+/g, ' ').slice(0, 70),
     intent: ask,
     status: 'open',
-    sessionId: textOf(sessionId),
+    // 关键：**不把人自己的会话当成这条机机活的会话**。
+    // 以前这里填了会话 id，结果机器把「自动推进」又发回人的对话里 —— 原话刚答完一轮，
+    // 紧接着又收到同一件事的推进提示，等于把截流做成了重复（2026-11-05 望月指出）。
+    // 留空，由 hostDispatch 落到这条大方向自己的会话里。
+    sessionId: '',
+    fromSessionId: textOf(sessionId),
     createdAt: now,
     updatedAt: now,
     lane: 'auto',
@@ -6042,9 +6080,11 @@ function createIntakeItem(board, dir, text, via, now, sessionId) {
     origin: 'human',
     intakeVia: via,
     humanAsk: ask,
+    // 从对话截流来的先压 10 分钟：让人那边这一轮先跑完，机器再接手，避免同题两头发。
+    holdUntil: via === 'chat' ? now + 10 * 60 * 1000 : 0,
     stall: 'machine',
     stallNote: '人提的具体问题，等机器的一轮',
-    next: '先按这句原话把问题定位到具体页面/文件，再改、再验；做完把结论写进 conclusion（人会在机机页看这一条）',
+    next: '先按这句原话把问题定位到具体页面/文件（对话里可能已经做过一部分，别从头再来），再改、再验；做完把结论写进 conclusion（人会在焦点页看这一条）',
     plan: [
       { title: '按人这原话定位到具体页面 / 文件', state: 'todo' },
       { title: '改 + 只读自证（build / 单测 / 截图）', state: 'todo' },
@@ -6891,6 +6931,8 @@ function schedTick(now = Date.now()) {
     // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
     // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。
     if (item.status === 'blocked') continue;
+    // 从对话截流来的活先压一会儿：让人的那一轮先答完，机器再接手（同题两头发就是重复）。
+    if (Number(item.holdUntil || 0) > now) continue;
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
@@ -6915,7 +6957,19 @@ function schedTick(now = Date.now()) {
     }
     if (pending.has(`${item.id}:auto`)) continue;
     if (Number(run.autoNextAt || 0) > now) continue;
-    const state = loopState(item, now);
+    // 人提的条目可能还没有会话归属：先落到它那条大方向自己的会话（机器车道，不是人的对话）。
+    if (!textOf(item.sessionId) && textOf(item.directionId)) {
+      const ownerDir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
+      if (ownerDir && textOf(ownerDir.hostSessionId)) {
+        item.sessionId = textOf(ownerDir.hostSessionId);
+        item.updatedAt = now;
+      }
+    }
+    let state = loopState(item, now);
+    if (!state.ok && state.code === 'waiting' && !textOf(item.sessionId) && textOf(item.directionId)) {
+      // 还没建会话不算「卡住」：hostDispatch 会按这条大方向的工作空间给它建一个。
+      state = { ok: true, code: 'ok', why: '会话待创建（宿主会建）' };
+    }
     if (!state.ok) {
       // 卡在授权 / 拍板 / 复核：机器不硬发，但也不进人的待办 —— 在「机机」页写清为什么停。
       if (run.autoStuck !== state.code) {
