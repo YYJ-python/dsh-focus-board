@@ -614,8 +614,8 @@ window.__ModuleLoader__.load({
           return copy;
         });
 
-      const send = async (item) => {
-        const text = String(textFor(item)).trim();
+      const sendWith = async (item, rawText) => {
+        const text = String(rawText || '').trim();
         if (text === '') {
           say('提示词是空的，先写两句再发');
           return;
@@ -658,7 +658,97 @@ window.__ModuleLoader__.load({
         }
       };
 
-      return { sending, textFor, send, toggleEdit, changeDraft, resetDraft, isEditing: (item) => Boolean(opened[item.id]) };
+      // 大框发的是它自己的草稿；两个小框（我做完了 / 我另有想法）直接给文本。
+      const send = (item) => sendWith(item, textFor(item));
+
+      return {
+        sending,
+        textFor,
+        send,
+        sendWith,
+        toggleEdit,
+        changeDraft,
+        resetDraft,
+        isEditing: (item) => Boolean(opened[item.id]),
+      };
+    }
+
+    /**
+     * 人在等的那一步：两个现成的提示词框。
+     * 为什么要有：卡在「等你点一下 / 等你授权 / 等你线下确认」时，人最费劲的不是做事，
+     * 是不知道该回什么话才接得上。所以给两个形状 —— ① 我做完了；② 我另有想法 ——
+     * 补两句就能发回会话，机器照新说法接着干。
+     */
+    function HumanReply(props) {
+      const item = props.item || {};
+      const prompts = item.humanPrompts;
+      const [done, setDone] = React.useState('');
+      const [idea, setIdea] = React.useState('');
+      React.useEffect(() => {
+        setDone((prompts && prompts.done) || '');
+        setIdea((prompts && prompts.idea) || '');
+      }, [item.id, item.updatedAt]);
+      if (!prompts) return null;
+      const boxStyle = {
+        width: '100%',
+        padding: '6px 8px',
+        borderRadius: 6,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-base)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+        fontSize: 12,
+        lineHeight: 1.5,
+        resize: 'vertical',
+      };
+      const section = (key, label, value, setValue, hint) =>
+        h(
+          'div',
+          { key, style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+          h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, label),
+          h('textarea', { value, onChange: (event) => setValue(event.target.value), rows: 5, style: boxStyle }),
+          h(
+            'div',
+            { style: { display: 'flex', gap: 8, alignItems: 'center' } },
+            h(
+              'button',
+              {
+                type: 'button',
+                disabled: props.busy,
+                onClick: () => props.onSend && props.onSend(value),
+                style: { ...BUTTON_STYLE, fontWeight: 600 },
+              },
+              props.busy ? '发送中…' : '按这个发回',
+            ),
+            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, hint),
+          ),
+        );
+      return h(
+        'div',
+        {
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            padding: '8px 10px',
+            borderRadius: 8,
+            border: '1px solid var(--dsw-alias-state-warn-primary)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+          },
+        },
+        h(
+          'div',
+          { style: { fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-state-warn-primary)' } },
+          `这一步在等你：${prompts.ask}`,
+        ),
+        h(
+          'div',
+          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+          '挑一个框、补两句、点「按这个发回」—— 机器就接着干，不用你从零组织一句话。',
+        ),
+        section('done', '① 我已经做完了（结果）', done, setDone, '做了什么、结果如何，补在框里'),
+        section('idea', '② 我另有想法（不按原计划）', idea, setIdea, '写清改成什么，机器会先改写下一步'),
+      );
     }
 
     /* ---------------------------------------------------------------- */
@@ -6673,7 +6763,7 @@ window.__ModuleLoader__.load({
       };
 
       // 面板里点「▶ 发到这条会话」= 直接送达，发完停在本页。
-      const { sending, textFor, send, toggleEdit, changeDraft, resetDraft, isEditing } = useSender(
+      const { sending, textFor, send, sendWith, toggleEdit, changeDraft, resetDraft, isEditing } = useSender(
         props,
         setBoard,
         say,
@@ -7104,6 +7194,11 @@ window.__ModuleLoader__.load({
             );
           })(),
 
+          h(HumanReply, {
+            item,
+            busy: sending === item.id,
+            onSend: (text) => sendWith(item, text),
+          }),
           h(PromptSend, {
             text: textFor(item),
             editing: isEditing(item),

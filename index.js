@@ -2456,6 +2456,41 @@ function machinePrompt(item) {
   return lines.join('\n');
 }
 
+/**
+ * 人在等的那一步（要你点一下 / 要你授权 / 要你线下确认）别让人自己拼话术：
+ * 给两个现成的提示词框 —— ① 我做完了；② 我另有想法。选一个、补两句、发回会话，机器就能接着干。
+ * 只在真的在等人时生成（其余条目多了就是噪音，而且会把注入撑大）。
+ */
+function humanReplyPrompts(item) {
+  const owner = textOf(item.stall && item.stall.owner);
+  const verifyMode = textOf(item.verify && item.verify.mode);
+  const waiting =
+    item.status === 'blocked' || owner === 'human' || owner === 'authorization' || (verifyMode && verifyMode !== 'machine');
+  if (!waiting) return null;
+  const next = textOf(item.next) || '按账本上的下一步继续';
+  const ask = textOf(item.stall && item.stall.note) || next;
+  return {
+    ask,
+    done: [
+      '我操作完了，接着往下走：',
+      '',
+      `你等的那一步：${ask}`,
+      '我做的结果：',
+      '',
+      '（有出入就补一句；要贴证据、命令输出、截图路径就写在下面）',
+      '证据：',
+      '',
+      `下一步照账本走：先核对我做的结果（读文件 / 查状态 / 看日志），确认无误再执行 —— ${next}`,
+    ].join('\n'),
+    idea: [
+      '我另有想法，按这个来：',
+      '',
+      '',
+      '—— 先按这个新说法改写 next / plan（不要照旧往下做），再继续。',
+    ].join('\n'),
+  };
+}
+
 function resumePromptOf(item) {
   // 前缀是给「新增回答检测」看的标记：插件自己发的推进指令不算新的人类输入。
   return `${AUTO_PROMPT_MARK}${resumePromptBodyOf(item)}`;
@@ -2743,6 +2778,8 @@ function panelPayload() {
         ),
         // 面板可直接发出去的提示词：默认稿由 Host 生成，面板改了就按改后的发。
         resumePrompt: resumePromptOf(item),
+        // 在等人的条目：两个现成提示词框（我做完了 / 我另有想法），人挑一个填完发回。
+        humanPrompts: humanReplyPrompts(item),
         sent: item.sent
           ? {
               at: Number(item.sent.at || 0),
