@@ -87,7 +87,7 @@ const RULES = `## 焦点台（Focus Board）
 27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
 28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。
 29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。
-30. **别架空大方向**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验，然后只回一句「已收进 f-N，归 d-X 推进」。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在机机页会置顶显示，机器推进时要优先回它，做完写 conclusion（人靠它看进度）。`;
+30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -2523,6 +2523,9 @@ function resumePromptBodyOf(item) {
       from && from !== textOf(item.sessionId)
         ? `它最初是在会话 ${from} 里说的 —— 那边可能已经答过一轮了，**不要把同一个问题再回答一遍**。`
         : '',
+      textOf(item.conversationDigest)
+        ? `那边已经答到这里（原样摘要）：\n${textOf(item.conversationDigest)}\n—— 从这段接着往下做，不要重述、不要重新调查一遍。`
+        : '',
       `你要做的是把它在「${textOf(item.directionId) || '这条大方向'}」里落实：`,
       '1. 先按原话定位到具体页面 / 文件（别从零调查，省一轮）；',
       '2. 判断现在做到哪一步 —— 读代码现状，不要重述对话；',
@@ -2764,6 +2767,9 @@ function panelPayload() {
         directionId: textOf(item.directionId),
         intakeVia: textOf(item.intakeVia),
         humanAsk: textOf(item.humanAsk).slice(0, 600),
+        // 提炼出的那一段（一句话可能好几个需求，只有这段归这条方向）+ 对话那边已答到哪。
+        demand: textOf(item.demand).slice(0, 300),
+        conversationDigest: textOf(item.conversationDigest).slice(0, 400),
         // 会话变动检测（v0.61）：不再「对话动过就算」，只看最近一条 AI 回答是否命中本条。
         sessionChangedAt: Number((sessionIndex().get(textOf(item.sendSessionId || item.sessionId)) || 0)),
         lastJudgeAt: Number(item.lastJudgeAt || 0),
@@ -6032,9 +6038,25 @@ const INTAKE_SCAN_MS = 5 * 60 * 1000;
 const INTAKE_HASH_MAX = 120;
 const INTAKE_SESSION_MAX = 12;
 
+/**
+ * 一句人话里常有好几个需求，而且不一定每个都归同一方向。
+ * 按句读与常见连接词拆开，逐个判断归属 —— 只有命中的那几段才进方向，
+ * 剩下的既不收也不丢：记成「不归方向」放在截流日志里，面板能看出来。
+ */
+const DEMAND_SPLIT_RE = /[。！？!?\n]+|(?:另外|还有|顺便|同时|以及|并且|而且|其次|然后|再者|话说)[，,、]?/g;
+
+function splitDemands(text) {
+  const raw = textOf(text);
+  if (!raw) return [];
+  return raw
+    .split(DEMAND_SPLIT_RE)
+    .map((part) => part.trim().replace(/^[、，,;；:：\s]+/, '').replace(/[\s、，,;；:：]+$/, ''))
+    .filter((part) => part.length >= 6)
+    .slice(0, 6);
+}
+
 /** 方向的关键词：人类自己填的 tags；空了就只认「写了 d-X」或「标题整串」。 */
-function directionTags(dir) {
-  const own = Array.isArray(dir && dir.tags) ? dir.tags : [];
+function directionTags(dir) {  const own = Array.isArray(dir && dir.tags) ? dir.tags : [];
   return [...new Set(own.map((tag) => textOf(tag).toLowerCase()).filter((tag) => tag.length >= 2))].slice(0, 20);
 }
 
@@ -6058,14 +6080,20 @@ function matchDirection(dirs, text) {
 }
 
 /** 建一条「人提的」机机条目：它归机器推进，但在机机页按人的问题来呈现。 */
-function createIntakeItem(board, dir, text, via, now, sessionId) {
+function createIntakeItem(board, dir, text, via, now, sessionId, extra = {}) {
   const ask = textOf(text).trim().slice(0, 1200);
   if (!ask) return null;
+  const full = textOf(extra.fullText).slice(0, 1200);
+  const digest = textOf(extra.digest).slice(0, 600);
   board.seq = Number(board.seq || 0) + 1;
   const item = {
     id: `f-${board.seq}`,
     title: ask.replace(/\s+/g, ' ').slice(0, 70),
-    intent: ask,
+    // 「提炼出的这一段」是这次要做的事；整段原话留在 intent 里溯源 —— 人一句话常有多个需求，
+    // 只有命中的那一段才进这条方向，别的段不该跟着进来。
+    intent: full || ask,
+    demand: ask,
+    conversationDigest: digest,
     status: 'open',
     // 关键：**不把人自己的会话当成这条机机活的会话**。
     // 以前这里填了会话 id，结果机器把「自动推进」又发回人的对话里 —— 原话刚答完一轮，
@@ -6192,16 +6220,48 @@ function intakeScan(board, now = Date.now()) {
       if (!prompts.length) continue;
       cursor[entry.sid] = Math.max(since, ...prompts.map((prompt) => prompt.seq));
       for (const prompt of prompts) {
-        const hit = matchDirection(dirs, prompt.text);
-        if (!hit) continue;
-        if (Number(openByDirection.get(hit.dir.id) || 0) >= AUTO_ITEMS_PER_DIRECTION) continue;
-        const hash = `${hit.dir.id}:${prompt.text.replace(/\s+/g, '').slice(0, 80)}`;
-        if (hashes.includes(hash)) continue;
-        const item = createIntakeItem(board, hit.dir, prompt.text, 'chat', now, entry.sid);
-        if (!item) continue;
-        hashes = [...hashes, hash].slice(-INTAKE_HASH_MAX);
-        openByDirection.set(hit.dir.id, Number(openByDirection.get(hit.dir.id) || 0) + 1);
-        created.push({ itemId: item.id, directionId: hit.dir.id, why: hit.hits.slice(0, 3).join('、') || hit.dir.id });
+        // 一句话可能有好几个需求：拆开逐个判归属，只有命中的那几段进方向。
+        const segments = splitDemands(prompt.text);
+        if (!segments.length) continue;
+        // 对话那边这一轮已经答到哪 —— 机器接手时从这儿接着做，而不是从头重来。
+        let digest = '';
+        try {
+          const answers = transcriptAnswers(entry.sid).filter((answer) => Number(answer.seq || 0) > prompt.seq);
+          if (answers.length) digest = textOf(answers[answers.length - 1].text).slice(0, 500);
+        } catch (error) {
+          digest = '';
+        }
+        const unmatched = [];
+        let taken = 0;
+        for (const segment of segments) {
+          if (taken >= 3) break;
+          const hit = matchDirection(dirs, segment);
+          if (!hit) {
+            unmatched.push(segment.slice(0, 60));
+            continue;
+          }
+          if (Number(openByDirection.get(hit.dir.id) || 0) >= AUTO_ITEMS_PER_DIRECTION) break;
+          const hash = `${hit.dir.id}:${segment.replace(/\s+/g, '').slice(0, 80)}`;
+          if (hashes.includes(hash)) continue;
+          const item = createIntakeItem(board, hit.dir, segment, 'chat', now, entry.sid, {
+            fullText: prompt.text,
+            digest,
+          });
+          if (!item) continue;
+          hashes = [...hashes, hash].slice(-INTAKE_HASH_MAX);
+          openByDirection.set(hit.dir.id, Number(openByDirection.get(hit.dir.id) || 0) + 1);
+          created.push({
+            itemId: item.id,
+            directionId: hit.dir.id,
+            why: hit.hits.slice(0, 3).join('、') || hit.dir.id,
+            demand: segment.slice(0, 60),
+          });
+          taken += 1;
+        }
+        // 不归任何方向的那几段：不收，但记下来 —— 人得知道「这句里哪些被接管、哪些没被接管」。
+        if (unmatched.length) {
+          created.push({ skipped: unmatched.length, demands: unmatched, why: '不属于任何方向，没建条目' });
+        }
       }
     }
   }
