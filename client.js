@@ -6484,7 +6484,7 @@ function useBoard() {
               : h(
                   'span',
                   { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  dir.enabled ? `下次 ${untilText(dir.nextAt)}` : '已暂停',
+                  dir.status === 'proposed' ? '候选 · 还没采纳' : dir.enabled ? `下次 ${untilText(dir.nextAt)}` : '已暂停',
                 ),
             dir.lastRunAt
               ? h(
@@ -6633,10 +6633,12 @@ function useBoard() {
               {
                 type: 'button',
                 onClick: () =>
-                  act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
+                  dir.status === 'proposed'
+                    ? act({ action: 'accept', id: dir.id }, '已采纳')
+                    : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
                 style: BUTTON_STYLE,
               },
-              dir.enabled ? '⏸ 暂停' : '▶ 启用',
+              dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
             ),
             h(
               'button',
@@ -6762,6 +6764,95 @@ function useBoard() {
             '几条撞在同一时间也没关系：一次只放一条，两条之间至少隔 10 分钟（都设 0 点就是 0:00 / 0:10 / 0:20…），排队顺序按原定时间。',
           ),
         ),
+        (() => {
+          const proposed = list.filter((dir) => dir.status === 'proposed');
+          if (!proposed.length) return null;
+          return h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 10,
+                border: '1px dashed var(--dsw-alias-border-l2)',
+                background: 'var(--dsw-alias-bg-layer-1)',
+              },
+            },
+            [
+              h(
+                'div',
+                { style: { fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
+                `AI 从你最近的提示词里归纳出的候选方向（${proposed.length}）`,
+              ),
+              h(
+                'div',
+                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                '它们还没启用、不会派活。采纳后由宿主「自动化任务」按节奏唤醒；不认同就直接忽略。',
+              ),
+              ...proposed.map((dir) =>
+                h(
+                  'div',
+                  {
+                    key: dir.id,
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 4,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      background: 'var(--dsw-alias-bg-base)',
+                    },
+                  },
+                  [
+                    h(
+                      'div',
+                      { style: { fontSize: 12, fontWeight: 600 } },
+                      `${dir.id}　${dir.title}　· 置信度 ${Math.round(Number(dir.confidence || 0) * 100)}%`,
+                    ),
+                    h(
+                      'div',
+                      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                      String(dir.prompt || '').slice(0, 200),
+                    ),
+                    Array.isArray(dir.evidence) && dir.evidence.length
+                      ? h(
+                          'div',
+                          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                          `依据：${dir.evidence.slice(0, 3).join(' / ')}`,
+                        )
+                      : null,
+                    h('div', { style: { display: 'flex', gap: 8, marginTop: 2 } }, [
+                      h(
+                        'button',
+                        {
+                          key: 'accept',
+                          type: 'button',
+                          disabled: busy,
+                          onClick: () => act({ action: 'accept', id: dir.id }, `已采纳 ${dir.id}`),
+                          style: { ...BUTTON_STYLE, fontWeight: 600 },
+                        },
+                        '采纳',
+                      ),
+                      h(
+                        'button',
+                        {
+                          key: 'remove',
+                          type: 'button',
+                          disabled: busy,
+                          onClick: () => act({ action: 'remove', id: dir.id }, `已忽略 ${dir.id}`),
+                          style: BUTTON_STYLE,
+                        },
+                        '忽略',
+                      ),
+                    ]),
+                  ],
+                ),
+              ),
+            ],
+          );
+        })(),
         mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
         h(DirBriefCard, { brief: board && board.dirBrief }),
         list.length

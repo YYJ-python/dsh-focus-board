@@ -123,8 +123,8 @@ writeBoard(board);
 result = __report('j-11', 'failed', 'boom');
 ok((result.revived || []).length === 0 && readBoard().items.find((entry) => entry.id === 'f-100').status === 'blocked', '方向失败时不复活');
 
-// 4) 常量对齐：判死阈值必须和调度器用的是同一个
-ok(__idleStop === 2, `AUTO_IDLE_STOP 是 2（实际 ${__idleStop}）`);
+// 4) 常量对齐：判死阈值必须和调度器用的是同一个（2026-11-05 起是 5，旧断言写 2 已过期）
+ok(__idleStop === 5, `AUTO_IDLE_STOP 是 5（实际 ${__idleStop}）`);
 
 // 5) 没有匹配条目时安静返回空数组
 writeBoard({ version: 1, seq: 1, directions: [], items: [], sched: { jobs: [], runs: {} } });

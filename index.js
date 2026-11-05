@@ -96,6 +96,8 @@ const TOOL_DESCRIPTION = [
   '代码与文档会演进，旧条目会被间接覆盖：每条带过期计时与产物指纹，list 里标 ⟳过期Nd / ⚠依据已变 / ⚠依据丢失，',
   '核对仍成立后用 review 重建基线并重置计时。',
   '条目跨对话长期存在，是用户和你共用的待办真相；答复结尾不要写焦点台摘要（表和一行的都不要），清单在面板与注入里。',
+  '大方向也可以由 AI 生成：你从人最近的提示词里看出「反复出现的诉求」时，用 action=direction mode=propose 写候选（title / prompt / tags / evidence / confidence）；',
+  '候选默认不启用，置信度 >= 0.8 且工作空间可用会自动采纳。方向被采纳后由宿主原生「自动化任务」按节奏唤醒；一次性任务不要建方向。',
 ].join('');
 
 function textOf(value) {
@@ -1525,6 +1527,136 @@ async function fireViaSchedule(sessionId, title, prompt, afterSeconds = 5) {
   }
 }
 
+/**
+ * 把大方向的周期唤醒交给宿主自带的「自动化任务」（ctx.schedule）。
+ *
+ * 为什么：焦点台自己那套 directionDue 只有「宿主进程活着 + 调度 tick 在跑」才动；
+ * 原生 schedule 是 durable 的（重启不丢）、有投递历史、人在「自动化任务」面板里能看见。
+ * 契约：create(sessionId, {title,prompt,daily|weekly|every_seconds}) → ScheduleRecord{id}。
+ * 失败就退回焦点台自己的调度（directionDue 会为没有 nativeScheduleId 的方向继续排）。
+ */
+function nativeTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+  } catch {
+    return 'Asia/Shanghai';
+  }
+}
+
+function nativeTimingOf(schedule) {
+  const s = normalizeDirectionSchedule(schedule);
+  if (s.type === 'interval') return { every_seconds: Math.max(60, Math.round(s.intervalMin * 60)) };
+  const time = /^\d{2}:\d{2}$/.test(s.time) ? `${s.time}:00` : s.time;
+  if (s.type === 'weekly') return { weekly: { time, time_zone: nativeTimeZone(), weekdays: s.weekdays } };
+  return { daily: { time, time_zone: nativeTimeZone() } };
+}
+
+async function ensureNativeDirection(dirId) {
+  if (String(process.env.FB_USE_SCHEDULES || '') === '0') return { ok: false, reason: 'disabled-by-env' };
+  const svc = scheduleService();
+  if (!svc || typeof svc.create !== 'function') return { ok: false, reason: 'no-schedule-service' };
+  const initial = loadBoard();
+  const dir = normalizeDirections(initial.directions).find((entry) => entry.id === dirId);
+  if (!dir) return { ok: false, reason: 'unknown-direction' };
+  if (dir.status !== 'active' || !dir.enabled) return { ok: false, reason: 'direction-not-active' };
+  if (dir.nativeScheduleId) return { ok: true, skipped: 'already', id: dir.nativeScheduleId };
+  const check = workspaceCheck(dir.cwd);
+  if (!check.ok) return { ok: false, reason: `cwd:${check.reason}` };
+  let sessionId = textOf(dir.hostSessionId);
+  if (!sessionId) {
+    const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+    if (!controller || typeof controller.create !== 'function') return { ok: false, reason: 'no-controller' };
+    const created = await controller.create({ cwd: check.path });
+    sessionId = textOf(created && created.sessionId);
+    if (!sessionId) return { ok: false, reason: 'create-failed' };
+  }
+  const record = await svc.create(sessionId, {
+    title: `方向 ${dir.id}：${dir.title}`.slice(0, 80),
+    prompt: composeDirectionPrompt(dir, Date.now()),
+    ...nativeTimingOf(dir.schedule),
+  });
+  const board = loadBoard();
+  const fresh = normalizeDirections(board.directions);
+  const target = fresh.find((entry) => entry.id === dirId);
+  if (target) {
+    target.hostSessionId = sessionId;
+    target.hostSessionCwd = check.path;
+    target.nativeScheduleId = textOf(record && record.id);
+    target.updatedAt = Date.now();
+    board.directions = fresh;
+    saveBoard(board);
+  }
+  logAction(board, 'machine', 'direction-native-schedule', {
+    directionId: dirId,
+    scheduleId: textOf(record && record.id),
+    sessionId,
+  });
+  return { ok: true, id: textOf(record && record.id) };
+}
+
+/** 后台建原生任务，不阻塞工具调用；失败只记录，方向仍由 directionDue 兜底。 */
+function syncDirectionNative(dirId) {
+  Promise.resolve()
+    .then(() => ensureNativeDirection(dirId))
+    .catch((error) => {
+      const reason = String((error && (error.code || error.message)) || error).slice(0, 160);
+      const board = loadBoard();
+      const fresh = normalizeDirections(board.directions);
+      const target = fresh.find((entry) => entry.id === dirId);
+      if (target) {
+        target.lastResult = `原生任务没建成：${reason}`;
+        board.directions = fresh;
+        saveBoard(board);
+      }
+      logAction(board, 'machine', 'direction-native-failed', { directionId: dirId, reason });
+    });
+}
+
+/**
+ * 对账：人可能在「自动化任务」面板里把这条方向的原生任务删了。
+ * 每 10 分钟比一次 catalog，删了就把 nativeScheduleId 清空、回退到焦点台自己的调度，
+ * 否则那条方向会静默地再也不跑（比报错更糟）。
+ */
+async function reconcileNativeSchedules() {
+  const svc = scheduleService();
+  if (!svc || typeof svc.catalog !== 'function') return { ok: false, reason: 'no-schedule-service' };
+  const rows = await svc.catalog();
+  const alive = new Set((Array.isArray(rows) ? rows : []).map((row) => textOf(row && row.id)).filter(Boolean));
+  const board = loadBoard();
+  const dirs = normalizeDirections(board.directions);
+  const gone = [];
+  for (const dir of dirs) {
+    if (!dir.nativeScheduleId) continue;
+    if (alive.has(dir.nativeScheduleId)) continue;
+    gone.push(dir.id);
+    dir.nativeScheduleId = '';
+    dir.lastResult = '原生任务已不在（多半是人在面板里删了），回退到焦点台自己的调度';
+  }
+  if (gone.length) {
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
+  }
+  return { ok: true, gone };
+}
+
+/**
+ * 方向停用 / 删除时，把宿主那边对应的「自动化任务」也撤掉 —— 否则人关了方向，
+ * 原生任务仍会按点把它叫起来（比不跑更糟：人会以为已经关掉了）。
+ */
+async function dropNativeDirection(dir) {
+  const svc = scheduleService();
+  if (!svc || typeof svc.delete !== 'function' || !dir || !dir.nativeScheduleId) return { ok: false, reason: 'nothing-to-drop' };
+  const request = { sessionId: textOf(dir.hostSessionId), id: dir.nativeScheduleId };
+  if (!request.sessionId) return { ok: false, reason: 'no-session' };
+  try {
+    await svc.delete(request);
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, reason: String((error && (error.code || error.message)) || error).slice(0, 120) };
+  }
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -1540,7 +1672,8 @@ async function hostDispatch() {
     const job =
       cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host') ||
       cfg.jobs.find((entry) => entry.kind === 'auto' && entry.executor === 'host') ||
-      cfg.jobs.find((entry) => entry.kind === 'rejudge' && entry.executor === 'host');
+      cfg.jobs.find((entry) => entry.kind === 'rejudge' && entry.executor === 'host') ||
+      cfg.jobs.find((entry) => entry.kind === 'discover' && entry.executor === 'host');
     if (!job) return { ok: true, ran: false };
     if (job.kind === 'rejudge') {
       const item = board.items.find((entry) => entry.id === job.itemId);
@@ -1644,6 +1777,42 @@ async function hostDispatch() {
         return { ok: false, reason: 'auto-prompt-failed' };
       }
     }
+    if (job.kind === 'discover') {
+      const discoverSessionId = textOf(job.sessionId);
+      if (!discoverSessionId) {
+        schedReport(job.id, 'skipped', '没有会话归属');
+        return { ok: true, ran: false };
+      }
+      const discoverText = textOf(job.prompt);
+      if (!discoverText) {
+        schedReport(job.id, 'skipped', '没有归纳素材');
+        return { ok: true, ran: false };
+      }
+      const viaDiscover = await fireViaSchedule(discoverSessionId, '大方向发现：归纳最近的提示词', discoverText, 5);
+      if (viaDiscover.ok) {
+        schedReport(job.id, 'scheduled', `schedule:${viaDiscover.id}`);
+        logAction(loadBoard(), 'scheduler', 'discover-scheduled', { sessionId: discoverSessionId, scheduleId: viaDiscover.id });
+        return { ok: true, ran: true, sessionId: discoverSessionId, viaSchedule: viaDiscover.id };
+      }
+      try {
+        const result = await controller.prompt(
+          {
+            requestId: `fb-${job.id}-${Date.now()}`,
+            sessionId: discoverSessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text: discoverText }],
+          },
+          new AbortController().signal,
+        );
+        if (!result || result.accepted !== true) throw new Error('会话没有接收');
+        schedReport(job.id, 'done', `discover:${discoverSessionId}`);
+        logAction(loadBoard(), 'scheduler', 'discover', { sessionId: discoverSessionId });
+        return { ok: true, ran: true, sessionId: discoverSessionId };
+      } catch (error) {
+        schedReport(job.id, 'failed', `发现轮推不动：${String((error && error.message) || error)}`);
+        return { ok: false, reason: 'discover-prompt-failed' };
+      }
+    }
     const dirs = normalizeDirections(board.directions);
     const dir = dirs.find((entry) => entry.id === job.directionId);
     if (!dir) {
@@ -1658,6 +1827,18 @@ async function hostDispatch() {
       return { ok: false, reason: 'create-failed' };
     }
     const text = textOf(job.prompt) || composeDirectionPrompt(dir, Date.now());
+    // 与 auto / rejudge 同一条路：投递优先走宿主自带「自动化任务」（durable、重启不丢、面板可见）。
+    const viaSchedule = await fireViaSchedule(sessionId, `方向 ${dir.id}：${String(dir.title || '').slice(0, 50)}`, text, 5);
+    if (viaSchedule.ok) {
+      schedReport(job.id, 'scheduled', `schedule:${viaSchedule.id}`);
+      logAction(loadBoard(), 'scheduler', 'host-direction-scheduled', {
+        directionId: dir.id,
+        sessionId,
+        scheduleId: viaSchedule.id,
+      });
+      return { ok: true, ran: true, directionId: dir.id, sessionId, viaSchedule: viaSchedule.id };
+    }
+    logAction(loadBoard(), 'scheduler', 'host-direction-fallback', { directionId: dir.id, reason: viaSchedule.reason });
     try {
       // prompt 的第二个参数是必填的 AbortSignal：宿主这一发不设超时，给个不会中断的信号。
       const signal = new AbortController().signal;
@@ -2257,6 +2438,159 @@ function briefAction() {
   return { ok: true, text: outlineDigest(outline) };
 }
 
+/** 大方向的置信度到这条线、且工作空间可用，就自动采纳（人只做刹车）。 */
+const DIRECTION_CONFIDENCE_AUTO = 0.8;
+
+function normalizeDirectionTagInput(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[,，、;；\s]+/);
+  return list.map((tag) => textOf(tag).slice(0, 20)).filter(Boolean).slice(0, 20);
+}
+
+/**
+ * 大方向的人工之外那条路：AI 看完人最近的提示词，把反复出现的诉求归纳成候选方向。
+ *
+ * 为什么不是人先建方向：方向是「机器以后自己派活」的授权状，人没提过的事不该凭空长出来；
+ * 但人也确实想不起自己去建 —— 于是让 AI 从人的原话里找规律，写成候选，人只做刹车。
+ * 判据：候选默认不启用（status=proposed），置信度够高且工作空间可用才自动采纳。
+ */
+function directionAction(board, args, sessionId, now) {
+  const mode = textOf(args.mode) || 'list';
+  const dirs = normalizeDirections(board.directions);
+  if (mode === 'list') {
+    if (!dirs.length) return { ok: true, text: '还没有大方向。' };
+    return {
+      ok: true,
+      text: dirs
+        .map(
+          (dir) =>
+            `${dir.id}「${dir.title}」${dir.status === 'proposed' ? '候选·未启用' : dir.enabled ? '生效' : '停用'}${
+              dir.origin === 'ai' ? ' · AI 提议' : ''
+            }${dir.tags.length ? ` · 关键词 ${dir.tags.join('、')}` : ''}`,
+        )
+        .join('\n'),
+    };
+  }
+  if (mode === 'propose') {
+    const title = textOf(args.title).slice(0, 120);
+    const prompt = textOf(args.prompt) || textOf(args.intent);
+    if (!title || !prompt) {
+      return { ok: false, text: 'propose 需要 title（一句话方向名）和 prompt（一句话目标，用你自己的话写）。' };
+    }
+    // 去重：同一件事别开两条方向，否则机器会两路重复派活。
+    const dup = dirs.find(
+      (dir) =>
+        textOf(dir.title) === title ||
+        (title.length >= 4 && textOf(dir.title).includes(title)) ||
+        (textOf(dir.title).length >= 4 && title.includes(textOf(dir.title))),
+    );
+    if (dup) {
+      return {
+        ok: true,
+        id: dup.id,
+        text: `已有相近的大方向 ${dup.id}「${dup.title}」，没有重复建；如果它太宽，用 direction update 补关键词更合适。`,
+      };
+    }
+    if (dirs.length >= DIRECTION_MAX) {
+      return { ok: false, text: `最多留档 ${DIRECTION_MAX} 条大方向，先收掉不跑的。` };
+    }
+    const cwdCheck = workspaceCheck(textOf(args.cwd));
+    const cwd = cwdCheck.ok ? cwdCheck.path : textOf((candidateWorkspaces()[0] || {}).path);
+    if (!cwd) return { ok: false, text: '找不到可用的工作空间：先在面板上给一条方向指定目录。' };
+    board.dirSeq = Number(board.dirSeq || 0) + 1;
+    const dir = {
+      id: `d-${board.dirSeq}`,
+      title,
+      prompt: prompt.slice(0, 8000),
+      status: 'proposed',
+      origin: 'ai',
+      confidence: Math.max(0, Math.min(1, Number(args.confidence) || 0.6)),
+      evidence: (Array.isArray(args.evidence) ? args.evidence : [])
+        .map((line) => textOf(line).slice(0, 240))
+        .filter(Boolean)
+        .slice(0, 20),
+      tags: normalizeDirectionTagInput(args.tags),
+      cwd,
+      schedule: normalizeDirectionSchedule(args.schedule || { type: 'daily', time: '00:30' }),
+      sessionId: textOf(sessionId),
+      createdAt: now,
+      updatedAt: now,
+      proposedAt: now,
+      enabled: false,
+      lastRunAt: 0,
+      lastRunDay: '',
+      lastResult: '',
+      runs: [],
+      hostSessionId: '',
+      hostSessionCwd: '',
+      nativeScheduleId: '',
+    };
+    dirs.push(dir);
+    board.directions = dirs;
+    // 自动采纳默认开：置信度 >= 0.8 且工作空间真的可用才放行；否则留在候选区等人扫一眼。
+    const autoAccept = !(board.sched && board.sched.dirAutoAccept === false);
+    const accepted = autoAccept && dir.confidence >= DIRECTION_CONFIDENCE_AUTO && workspaceCheck(cwd).ok;
+    if (accepted) {
+      dir.status = 'active';
+      dir.enabled = true;
+      dir.acceptedAt = now;
+    }
+    saveBoard(board);
+    logAction(board, 'machine', 'direction-propose', { directionId: dir.id, confidence: dir.confidence, accepted });
+    if (accepted) syncDirectionNative(dir.id);
+    return {
+      ok: true,
+      id: dir.id,
+      text: accepted
+        ? `已提议并自动采纳 ${dir.id}「${dir.title}」（置信度 ${dir.confidence}）：从下一个调度点开始由宿主原生「自动化任务」唤醒。`
+        : `已提议 ${dir.id}「${dir.title}」（置信度 ${dir.confidence}，未启用）：它在面板的「AI 提议」里，等人扫一眼或下一次自动采纳。`,
+    };
+  }
+
+  const id = textOf(args.id) || textOf(args.direction);
+  const dir = dirs.find((entry) => entry.id === id);
+  if (!dir) return { ok: false, text: `账本里没有方向 ${id || '（空）'}。先 focus direction list 看一遍。` };
+
+  if (mode === 'accept') {
+    if (!dir.prompt) return { ok: false, text: `${dir.id} 没有提示词，派不了活。` };
+    const check = workspaceCheck(dir.cwd);
+    if (!check.ok) return { ok: false, text: `${dir.id} 的工作空间不可用：${check.reason}` };
+    dir.status = 'active';
+    dir.enabled = true;
+    dir.acceptedAt = now;
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'human', 'direction-accept', { directionId: dir.id, confidence: dir.confidence });
+    syncDirectionNative(dir.id);
+    return { ok: true, id: dir.id, text: `已采纳 ${dir.id}「${dir.title}」：从下一个调度点开始跑。` };
+  }
+
+  if (mode === 'update') {
+    // 只改 AI 提的：人写的方向由人在面板上编辑，AI 不越权改人的目标。
+    if (dir.origin !== 'ai') return { ok: false, text: '只改 AI 提的方向；人的方向请人在面板上编辑。' };
+    if (args.title !== undefined) dir.title = textOf(args.title).slice(0, 120) || dir.title;
+    if (args.prompt !== undefined) dir.prompt = textOf(args.prompt).slice(0, 8000) || dir.prompt;
+    if (args.tags !== undefined) dir.tags = normalizeDirectionTagInput(args.tags);
+    if (args.confidence !== undefined) dir.confidence = Math.max(0, Math.min(1, Number(args.confidence) || 0));
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    return { ok: true, id: dir.id, text: `已更新 ${dir.id}「${dir.title}」。` };
+  }
+
+  if (mode === 'remove') {
+    if (dir.origin !== 'ai' || dir.status === 'active') {
+      return { ok: false, text: '只删「AI 提、且还没采纳」的候选；已生效或人写的方向要在面板上删。' };
+    }
+    board.directions = dirs.filter((entry) => entry.id !== dir.id);
+    saveBoard(board);
+    logAction(board, 'machine', 'direction-remove', { directionId: dir.id, title: dir.title });
+    return { ok: true, id: dir.id, text: `已删掉候选 ${dir.id}「${dir.title}」。` };
+  }
+
+  return { ok: false, text: `direction 的 mode 不认识：${mode}。可选 list / propose / accept / update / remove。` };
+}
+
 function reviewAction(board, args, now) {
   const id = textOf(args.id);
   if (!id) return { ok: false, text: 'review 需要 id（形如 f-7）。先 focus list 看清单。' };
@@ -2303,8 +2637,10 @@ function runAction(args, sessionId) {
       return autoAction(board, now);
     case 'brief':
       return briefAction();
+    case 'direction':
+      return directionAction(board, args, sessionId, now);
     default:
-      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief。` };
+      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / direction。` };
   }
 }
 
@@ -2316,9 +2652,26 @@ const TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief'],
+        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'direction'],
         description:
-          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲。',
+          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）。',
+      },
+      mode: {
+        type: 'string',
+        enum: ['list', 'propose', 'accept', 'update', 'remove'],
+        description:
+          'direction 用：list=看现有方向；propose=把归纳出的候选方向写进账本（status=proposed，不启用）；accept=采纳候选（同时交给宿主原生「自动化任务」周期性唤醒）；update=改候选；remove=删掉 AI 提的候选。',
+      },
+      confidence: { type: 'number', description: 'direction propose：你对这条方向的置信度 0-1。>=0.8 且工作空间可用时自动采纳（可被 sched.dirAutoAccept=false 关掉）。' },
+      evidence: {
+        type: 'array',
+        description: 'direction propose：支撑它的用户原话片段（0-20 条）。这是「为什么觉得这是一条方向」的依据，会显示在面板上。',
+        items: { type: 'string' },
+      },
+      tags: {
+        type: 'array',
+        description: 'direction：关键词，人以后在对话里提到这些词时，那句话会被截流进这条方向。',
+        items: { type: 'string' },
       },
       id: { type: 'string', description: 'update / close / drop / review 必填，形如 f-3。' },
       title: { type: 'string', description: 'open 必填：一句话任务名，用户原话压缩。' },
@@ -7122,7 +7475,8 @@ function intakeScan(board, now = Date.now()) {
           if (taken >= 3) break;
           const hit = matchDirection(dirs, segment);
           if (!hit) {
-            unmatched.push(segment.slice(0, 60));
+            // 存长一点：方向 discovery 要让 AI 看懂诉求，60 字常把条件截掉。
+            unmatched.push(segment.slice(0, 240));
             continue;
           }
           if (Number(openByDirection.get(hit.dir.id) || 0) >= AUTO_ITEMS_PER_DIRECTION) break;
@@ -7145,7 +7499,15 @@ function intakeScan(board, now = Date.now()) {
         }
         // 不归任何方向的那几段：不收，但记下来 —— 人得知道「这句里哪些被接管、哪些没被接管」。
         if (unmatched.length) {
-          created.push({ skipped: unmatched.length, demands: unmatched, why: '不属于任何方向，没建条目' });
+          created.push({ skipped: unmatched.length, demands: unmatched.map((text) => text.slice(0, 60)), why: '不属于任何方向，没建条目' });
+          // 这些是「该归纳成新大方向」的原始素材：人提的诉求没被任何方向接住。
+          // 只记原话（不推断），留给方向发现那一轮去做归纳 —— 由 AI 总结规律，而不是人手工建。
+          const raw = board.sched && typeof board.sched === 'object' ? board.sched : {};
+          const kept = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(
+            (row) => now - Number(row.at || 0) < 14 * 24 * 60 * 60 * 1000,
+          );
+          const fresh = unmatched.map((text) => ({ at: now, text: textOf(text).slice(0, 240), sessionId: textOf(entry.sid) }));
+          board.sched = { ...raw, unmatched: [...kept, ...fresh].slice(-200) };
         }
       }
     }
@@ -7169,7 +7531,21 @@ function normalizeDirections(raw) {
       id: entry.id,
       title: textOf(entry.title).slice(0, 120),
       prompt: textOf(entry.prompt).slice(0, 8000),
-      enabled: entry.enabled !== false,
+      // 状态：proposed=AI 归纳出来的候选（不启用、不派活，等人一键采纳或自动采纳）；
+      // active=生效；paused=人手动暂停。老数据没有 status，一律当 active，行为不变。
+      status: ['proposed', 'paused'].includes(textOf(entry.status)) ? textOf(entry.status) : 'active',
+      // 来源：human=人写的；ai=AI 从人的提示词里归纳出来的。
+      origin: textOf(entry.origin) === 'ai' ? 'ai' : 'human',
+      confidence: Math.max(0, Math.min(1, Number(entry.confidence) || 0)),
+      evidence: (Array.isArray(entry.evidence) ? entry.evidence : [])
+        .map((line) => textOf(line).slice(0, 240))
+        .filter(Boolean)
+        .slice(0, 20),
+      proposedAt: Number(entry.proposedAt || 0),
+      acceptedAt: Number(entry.acceptedAt || 0),
+      // 原生「自动化任务」的 id：有它就说明这条方向的周期唤醒交给宿主了（焦点台不再自己排）。
+      nativeScheduleId: textOf(entry.nativeScheduleId),
+      enabled: entry.enabled !== false && textOf(entry.status) !== 'proposed',
       schedule: normalizeDirectionSchedule(entry.schedule),
       // 工作空间（必填）：机器会话的 cwd。hostSessionCwd 记录「建会话时用的是哪个目录」，
       // 两者不一致就说明换过目录，旧会话不能复用（会话的 cwd 建的时候就定死了）。
@@ -7453,6 +7829,8 @@ function composeDirectionPrompt(dir, now) {
     '6. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
     '7. **全程不要申请提权**：不要传 sandbox_permissions、不要 runas / UAC / 提权脚本。机器会话等不到人点「批准」，一轮会整轮卡死在那儿（2026-11-05 就这么卡了一轮）。真需要更高权限，就换一条不需要的做法，或者把卡点写进条目后停下。',
     '8. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
+    '9. 如果这一轮不是一轮能做完的，用 create_goal 建一个原生「目的」（objective 写这一轮要交付什么，maxGoalRounds 建议 6-12），' +
+      '让这个会话自己接着往下跑到完成或明确受阻 —— 这就是 DSH 原生的长线开发；做到就 update_goal complete，绕不过就 update_goal blocked 并写清原因。',
   ].join('\n');
 }
 
@@ -7464,6 +7842,11 @@ function publicDirections(board, now = Date.now()) {
       id: dir.id,
       title: dir.title,
       prompt: dir.prompt,
+      status: dir.status,
+      origin: dir.origin,
+      confidence: dir.confidence,
+      evidence: dir.evidence,
+      nativeScheduleId: dir.nativeScheduleId,
       enabled: dir.enabled,
       schedule: dir.schedule,
       scheduleLabel: directionScheduleText(dir.schedule),
@@ -7484,6 +7867,80 @@ function publicDirections(board, now = Date.now()) {
       runs: dir.runs.slice(-8).reverse(),
     }))
     .sort((a, b) => Number(a.nextAt || 0) - Number(b.nextAt || 0));
+}
+
+const DISCOVER_MIN_FRAGMENTS = 3;
+const DISCOVER_GAP_MS = 24 * 60 * 60 * 1000;
+const DISCOVER_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+
+/**
+ * 方向发现那一轮的提示词：把「人提了、但没被任何方向接住」的原话摊给 AI 看，
+ * 让它归纳成 0-3 条候选方向。这一步只归纳与提议，不改代码 —— 和方向自己的那一轮同构。
+ */
+function composeDiscoverPrompt(fragments, now) {
+  const rows = fragments
+    .slice(-40)
+    .map((entry) => `- ${localDayKey(entry.at)} ${entry.text}`)
+    .join('\n');
+  return [
+    '【大方向发现】这一轮不是干活，是归纳。',
+    '',
+    `最近这些事是人在对话里提的、但没被任何一条大方向接住（${fragments.length} 条原话）：`,
+    rows,
+    '',
+    '请判断：这里面有没有反复出现的诉求，足以成为一条新的「大方向」（一个会持续演进的方向，而不是一次性任务）？',
+    '',
+    '做法：',
+    '1. 先 focus direction list 看现有方向，别重复。',
+    '2. 把能归成一类的诉求归纳成 0-3 条候选方向；每条用 focus direction propose 写入，必须给：',
+    '   - title：一句话方向名（≤20 字，像「品牌推广-小红书」那样是持续演进的事）；',
+    '   - prompt：一句话目标，用人的原话复述，不要自己发挥；',
+    '   - tags：2-5 个关键词（人以后提到它们时，同类问题会自动截流进这条方向）；',
+    '   - evidence：支撑它的用户原话片段（原样引用，不要改写）；',
+    '   - confidence：0-1，你有多大把握这是「反复出现的规律」而不是一次性任务。',
+    '3. 找不到规律就直说「这轮没有值得建的方向」，不要硬造。',
+    '4. 只做归纳与提议：不改代码、不 push、不部署、不花钱。',
+    '',
+    `今天是 ${localDayKey(now)}。`,
+  ].join('\n');
+}
+
+/**
+ * 方向发现：人提的诉求连续几次没被任何方向接住，就该让 AI 归纳出一条新方向。
+ * 不为此新建会话：借一条已经在跑的、有宿主会话的方向，把素材塞给它（省一次冷启动）。
+ * 门：至少 3 条新素材、距上一次 ≥24h、队列里没有同类任务。
+ */
+function directionDiscovery(board, cfg, now = Date.now()) {
+  const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const pool = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter(
+    (entry) => entry && now - Number(entry.at || 0) < DISCOVER_WINDOW_MS && textOf(entry.text),
+  );
+  const empty = { jobs: [], pool };
+  if ((cfg && Array.isArray(cfg.jobs) ? cfg.jobs : []).some((job) => job && job.kind === 'discover')) return empty;
+  const lastAt = Number(raw.lastDiscoverAt || 0);
+  if (lastAt && now - lastAt < DISCOVER_GAP_MS) return empty;
+  const cursor = Number(raw.discoverCursor || 0);
+  const fresh = pool.filter((entry) => Number(entry.at || 0) > cursor);
+  if (fresh.length < DISCOVER_MIN_FRAGMENTS) return empty;
+  const target = normalizeDirections(board.directions)
+    .filter((dir) => dir.enabled && dir.status === 'active' && dir.hostSessionId)
+    .sort((a, b) => Number(b.lastRunAt || 0) - Number(a.lastRunAt || 0))[0];
+  if (!target) return empty;
+  const job = {
+    id: `j-${Number((cfg && cfg.seq) || 0) + 1}`,
+    kind: 'discover',
+    at: now,
+    directionId: target.id,
+    sessionId: target.hostSessionId,
+    executor: 'host',
+    prompt: composeDiscoverPrompt(fresh, now),
+  };
+  board.sched = {
+    ...raw,
+    discoverCursor: Math.max(...fresh.map((entry) => Number(entry.at || 0))),
+    lastDiscoverAt: now,
+  };
+  return { jobs: [job], pool };
 }
 
 /**
@@ -7510,7 +7967,8 @@ function directionDue(board, cfg, now = Date.now()) {
   // 排队顺序：先按「原定几点」（早的优先），同一时刻的按创建顺序 —— 每天轮到的次序都是可预期的。
   const clockOf = (dir) => (dir.schedule.type === 'interval' ? 24 * 60 : clockMinutes(dir.schedule.time));
   const due = dirs
-    .filter((dir) => dir.enabled && dir.prompt && !pendingIds.has(dir.id) && directionIsDue(dir, now))
+    // 已经交给宿主原生「自动化任务」的方向，焦点台不再自己排 —— 否则会一天跑两遍。
+    .filter((dir) => dir.enabled && dir.prompt && !dir.nativeScheduleId && !pendingIds.has(dir.id) && directionIsDue(dir, now))
     .filter((dir) => Number(openByDirection.get(dir.id) || 0) < AUTO_ITEMS_PER_DIRECTION)
     .sort((a, b) => clockOf(a) - clockOf(b) || Number(a.createdAt || 0) - Number(b.createdAt || 0));
   for (const dir of due) {
@@ -7629,6 +8087,31 @@ async function directionRoute(req, res) {
   const dir = dirs.find((entry) => entry.id === textOf(body.id));
   if (!dir) return sendJson(res, 404, { error: 'unknown direction' });
 
+  if (action === 'accept') {
+    if (!dir.prompt) return sendJson(res, 400, { error: '这条方向还没有提示词' });
+    const check = workspaceCheck(dir.cwd);
+    if (!check.ok) return sendJson(res, 400, { error: `工作空间不可用：${check.reason}` });
+    dir.status = 'active';
+    dir.enabled = true;
+    dir.acceptedAt = now;
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'human', 'direction-accept', { directionId: dir.id, confidence: dir.confidence });
+    syncDirectionNative(dir.id);
+    return reply({ id: dir.id, accepted: true });
+  }
+
+  if (action === 'remove') {
+    if (dir.origin !== 'ai' || dir.status === 'active') {
+      return sendJson(res, 400, { error: '只删 AI 提、还没采纳的候选；已生效的方向用「删除」' });
+    }
+    board.directions = dirs.filter((entry) => entry.id !== dir.id);
+    saveBoard(board);
+    logAction(board, 'human', 'direction-remove', { directionId: dir.id, title: dir.title });
+    return reply({ removed: dir.id });
+  }
+
   if (action === 'intake') {
     // 人在卡片里填「我有个具体问题」：直接收成这条方向的机机条目，不走对话。
     const ask = textOf(body.text).trim().slice(0, 1200);
@@ -7687,6 +8170,11 @@ async function directionRoute(req, res) {
 
   if (action === 'toggle') {
     dir.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
+    if (!dir.enabled && dir.nativeScheduleId) {
+      // 关了就把原生任务撤掉，别让它继续按点唤醒一个「已停用」的方向。
+      Promise.resolve().then(() => dropNativeDirection(dir)).catch(() => {});
+      dir.nativeScheduleId = '';
+    }
     dir.updatedAt = now;
     board.directions = dirs;
     saveBoard(board);
@@ -7694,6 +8182,7 @@ async function directionRoute(req, res) {
   }
 
   if (action === 'delete') {
+    if (dir.nativeScheduleId) Promise.resolve().then(() => dropNativeDirection(dir)).catch(() => {});
     board.directions = dirs.filter((entry) => entry.id !== dir.id);
     // 就地删掉，别让下面 reply() 里闭包捕获的 dirs 还带着它。
     const at = dirs.indexOf(dir);
@@ -7921,6 +8410,27 @@ function schedTick(now = Date.now()) {
     });
   }
 
+  // ── 方向发现：人提的诉求连续几次没被任何方向接住 → 让 AI 归纳出候选方向。
+  // 这不是「人忘了建方向」的补丁，而是把「方向该长什么样」交给看过全部原话的 AI 去总结。
+  const discover = directionDiscovery(board, cfg, now);
+  if (discover.jobs.length) {
+    cfg.seq = Number(cfg.seq || 0) + discover.jobs.length;
+    cfg.jobs = [...cfg.jobs, ...discover.jobs];
+    logAction(board, 'scheduler', 'direction-discover-queued', {
+      jobId: discover.jobs[0].id,
+      fragments: discover.pool.length,
+    });
+  }
+
+  // ── 原生「自动化任务」对账（10 分钟一次）：人可能在面板里删了某条方向的任务。
+  const nativeAt = Number((board.sched && board.sched.nativeCheckAt) || 0);
+  if (now - nativeAt >= 10 * 60 * 1000) {
+    board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeCheckAt: now };
+    Promise.resolve()
+      .then(() => reconcileNativeSchedules())
+      .catch(() => {});
+  }
+
   // ── 机机车道：大方向派出来的活自己往下跑。
   // 判据不是「人回没回话」，而是「上一轮有没有带来新回答」；每轮是一条独立任务，
   // 所以多条大方向可以交替推进，不抢客户端那个单例连发。
@@ -8068,6 +8578,8 @@ function schedTick(now = Date.now()) {
     }
     // f-60：整份覆盖前先跟磁盘对一次「只增不减」的计数，别把别人刚写的代次/预算盖回旧值。
     const merged = mergeSchedFromDisk({ seen, autoDay, lastDirectionAt });
+    // 方向发现 / 原生任务对账这几个键不在 schedCfg 里，必须显式带过去，否则 every tick 被 {...cfg} 抹掉。
+    const live = board.sched && typeof board.sched === 'object' ? board.sched : {};
     board.sched = {
       ...cfg,
       seen: merged.seen,
@@ -8078,6 +8590,11 @@ function schedTick(now = Date.now()) {
       autoDay: merged.autoDay,
       autoAt: autoReport ? now : autoAt,
       lastDirectionAt: merged.lastDirectionAt,
+      unmatched: Array.isArray(live.unmatched) ? live.unmatched : [],
+      discoverCursor: Number(live.discoverCursor || 0),
+      lastDiscoverAt: Number(live.lastDiscoverAt || 0),
+      nativeCheckAt: Number(live.nativeCheckAt || 0),
+      dirAutoAccept: live.dirAutoAccept !== false,
       // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
       intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
       ...extra,
@@ -8183,6 +8700,21 @@ function schedTick(now = Date.now()) {
 }
 
 /** 客户端执行完回报：清掉 job，记一次 run（含代次，供去重）。 */
+/**
+ * 调度账本里那几个「不在 schedCfg 里」的顶层键（方向发现素材、原生任务对账计时、自动采纳开关）。
+ * 每次 `board.sched = {...cfg}` 都要带上，否则会被静默抹掉 —— 和 f-60 那个坑同形。
+ */
+function schedExtras(board) {
+  const live = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  return {
+    unmatched: Array.isArray(live.unmatched) ? live.unmatched : [],
+    discoverCursor: Number(live.discoverCursor || 0),
+    lastDiscoverAt: Number(live.lastDiscoverAt || 0),
+    nativeCheckAt: Number(live.nativeCheckAt || 0),
+    dirAutoAccept: live.dirAutoAccept !== false,
+  };
+}
+
 function schedReport(jobId, result, note) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -8216,7 +8748,7 @@ function schedReport(jobId, result, note) {
       tagged += 1;
     }
     if (tagged) logAction(board, 'scheduler', 'auto-tag', { directionId: job.directionId, count: tagged });
-    board.sched = { ...cfg, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+    board.sched = { ...cfg, ...schedExtras(board), jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
     logAction(board, 'scheduler', `direction-${textOf(result) || 'done'}`, {
       directionId: job.directionId,
       note: textOf(note).slice(0, 120),
@@ -8227,6 +8759,13 @@ function schedReport(jobId, result, note) {
       textOf(result) === 'done' ? reviveIdleStoppedItems(board, job.directionId || (dir && dir.id) || '', now) : [];
     saveBoard(board);
     return { ok: true, direction: dir || null, tagged, revived, mode: cfg.mode };
+  }
+  // 方向发现那一轮：没有 item，也没有方向运行记录，只需清掉 job 并留一条动作日志。
+  if (job.kind === 'discover') {
+    board.sched = { ...cfg, ...schedExtras(board), jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+    logAction(board, 'scheduler', `discover-${textOf(result) || 'done'}`, { note: textOf(note).slice(0, 120) });
+    saveBoard(board);
+    return { ok: true, mode: cfg.mode };
   }
   // 机机：一轮发完只记「发了第几轮」，不动 autoRounds / autoNextAt（那些是调度器排的）。
   if (job.kind === 'auto') {
@@ -8266,7 +8805,7 @@ function schedReport(jobId, result, note) {
       round: Number(job.round || 0),
       note: textOf(note).slice(0, 120),
     });
-    board.sched = { ...cfg, runs: runsAuto, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+    board.sched = { ...cfg, ...schedExtras(board), runs: runsAuto, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
     saveBoard(board);
     return { ok: true, runs: runsAuto[job.itemId], mode: cfg.mode };
   }
@@ -8280,7 +8819,7 @@ function schedReport(jobId, result, note) {
     nextAt: Number(run.nextAt || 0),
   };
   logAction(board, 'scheduler', job.kind, { itemId: job.itemId, result: textOf(result), note: textOf(note).slice(0, 120) });
-  board.sched = { ...cfg, runs, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
+  board.sched = { ...cfg, ...schedExtras(board), runs, jobs: cfg.jobs.filter((entry) => entry.id !== jobId) };
   saveBoard(board);
   return { ok: true, runs: runs[job.itemId], mode: cfg.mode };
 }

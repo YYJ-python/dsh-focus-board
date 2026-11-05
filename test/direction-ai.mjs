@@ -1,0 +1,155 @@
+/**
+ * f-113 单测：AI 从人的提示词里归纳大方向（候选 / 自动采纳 / 去重 / 发现轮）。
+ *
+ * 跑法：node test/direction-ai.mjs
+ * 约定（经验 l-2 / skill dsh-plugin-testing）：进程级 DSH_HOME 先指向临时目录，
+ * 账本全落在里面，跑完即弃，一个字节都不碰真 board.json。
+ * 内部函数没有导出，所以把 index.js 复制到 test/.tmp/ 再在末尾追加导出。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-dir-'));
+process.env.DSH_HOME = home;
+// 别让后台的原生任务创建真的跑起来（这里没有 pluginCtx，建也建不成）。
+process.env.FB_USE_SCHEDULES = '0';
+fs.mkdirSync(path.join(home, 'focus-board'), { recursive: true });
+
+const srcPath = new URL('../index.js', import.meta.url);
+const tmpDir = new URL('./.tmp/', import.meta.url);
+fs.mkdirSync(tmpDir, { recursive: true });
+const copyPath = new URL(`./index-copy-${Date.now()}.mjs`, tmpDir);
+fs.writeFileSync(
+  copyPath,
+  `${fs.readFileSync(srcPath, 'utf8')}
+export {
+  directionAction as __direction,
+  directionDiscovery as __discover,
+  normalizeDirections as __norm,
+  nativeTimingOf as __timing,
+};
+`,
+  'utf8',
+);
+const { __direction, __discover, __norm, __timing } = await import(copyPath.href);
+
+let pass = 0;
+const ok = (cond, name) => {
+  if (!cond) {
+    console.error(`FAIL ${name}`);
+    process.exitCode = 1;
+  } else {
+    pass += 1;
+    console.log(`ok   ${name}`);
+  }
+};
+
+const now = Date.now();
+const cwd = process.cwd();
+const emptyBoard = () => ({ seq: 0, dirSeq: 0, items: [], directions: [], sched: {}, actions: [] });
+
+// 1) propose：低置信度 → 候选、未启用、来源是 ai
+const board = emptyBoard();
+const r1 = __direction(
+  board,
+  { action: 'direction', mode: 'propose', title: '测试方向A', prompt: '把 A 这件事持续做好', tags: ['aaa', '测试A'], confidence: 0.5, cwd },
+  'session-x',
+  now,
+);
+ok(r1.ok && r1.id === 'd-1', 'propose 建出 d-1');
+const d1 = board.directions[0];
+ok(d1 && d1.status === 'proposed' && d1.enabled === false && d1.origin === 'ai', '低置信度留在候选且未启用');
+ok(Array.isArray(d1.tags) && d1.tags.includes('aaa'), '关键词落库');
+ok(d1.confidence === 0.5, '置信度落库');
+
+// 2) 去重：同标题不再开第二条
+const r2 = __direction(
+  board,
+  { action: 'direction', mode: 'propose', title: '测试方向A', prompt: '重复的', cwd },
+  'session-x',
+  now,
+);
+ok(r2.ok && r2.id === 'd-1' && board.directions.length === 1, '同标题不重复建');
+
+// 3) accept：候选 → 生效
+const r3 = __direction(board, { action: 'direction', mode: 'accept', id: 'd-1' }, 'session-x', now);
+ok(r3.ok && board.directions[0].status === 'active' && board.directions[0].enabled === true, 'accept 后生效');
+
+// 4) 高置信度 → 自动采纳（人只做刹车）
+const board2 = emptyBoard();
+const r4 = __direction(
+  board2,
+  { action: 'direction', mode: 'propose', title: '测试方向B', prompt: '把 B 这件事持续做好', tags: ['bbb'], confidence: 0.92, cwd },
+  'session-x',
+  now,
+);
+ok(r4.ok && board2.directions[0].status === 'active' && board2.directions[0].enabled === true, '置信度 >=0.8 自动采纳');
+
+// 5) 自动采纳可以被关掉
+const board2b = emptyBoard();
+board2b.sched = { dirAutoAccept: false };
+const r4b = __direction(
+  board2b,
+  { action: 'direction', mode: 'propose', title: '测试方向C', prompt: '把 C 做好', confidence: 0.99, cwd },
+  'session-x',
+  now,
+);
+ok(r4b.ok && board2b.directions[0].status === 'proposed', 'sched.dirAutoAccept=false 时不自动采纳');
+
+// 6) remove 只删 AI 提且没采纳的候选
+const r5 = __direction(board2b, { action: 'direction', mode: 'remove', id: 'd-1' }, 'session-x', now);
+ok(r5.ok && board2b.directions.length === 0, 'remove 删掉候选');
+const r5b = __direction(board2, { action: 'direction', mode: 'remove', id: 'd-1' }, 'session-x', now);
+ok(!r5b.ok, '已生的方向不许 remove');
+
+// 7) 发现轮：>=3 条未命中素材 → 产出 discover job，且同日不再产出
+const board3 = emptyBoard();
+board3.directions = [
+  {
+    id: 'd-9',
+    title: '在跑的方向',
+    prompt: '持续推进',
+    enabled: true,
+    status: 'active',
+    cwd,
+    hostSessionId: 'session-target',
+    schedule: { type: 'daily', time: '00:00', weekdays: [1], intervalMin: 180 },
+    tags: [],
+    runs: [],
+  },
+];
+board3.sched = {
+  unmatched: [
+    { at: now - 3000, text: '希望把周报也自动汇总', sessionId: 's1' },
+    { at: now - 2000, text: '周报能不能按门店拆', sessionId: 's2' },
+    { at: now - 1000, text: '周报图表太旧了', sessionId: 's3' },
+  ],
+};
+const found = __discover(board3, { jobs: [], seq: 0 }, now);
+ok(found.jobs.length === 1 && found.jobs[0].kind === 'discover', '3 条未命中素材产出发现轮');
+ok(found.jobs[0].sessionId === 'session-target', '发现轮借在跑方向的宿主会话');
+ok(/周报/.test(found.jobs[0].prompt), '提示词里带原话素材');
+const again = __discover(board3, { jobs: [], seq: 0 }, now + 60 * 1000);
+ok(again.jobs.length === 0, '24h 内不重复发现');
+
+// 8) 素材不够不发现
+const board4 = emptyBoard();
+board4.directions = board3.directions;
+board4.sched = { unmatched: [{ at: now - 1000, text: '只有一条', sessionId: 's' }] };
+ok(__discover(board4, { jobs: [], seq: 0 }, now).jobs.length === 0, '素材不足 3 条不发现');
+
+// 9) 原生任务的时间换算
+const t1 = __timing({ type: 'daily', time: '00:30', weekdays: [1], intervalMin: 180 });
+ok(t1.daily && t1.daily.time === '00:30:00' && t1.daily.time_zone, 'daily 补秒并带时区');
+const t2 = __timing({ type: 'weekly', time: '08:00', weekdays: [1, 3], intervalMin: 180 });
+ok(t2.weekly && t2.weekly.weekdays.length === 2 && t2.weekly.time === '08:00:00', 'weekly 带星期');
+const t3 = __timing({ type: 'interval', intervalMin: 180, time: '00:00', weekdays: [1] });
+ok(t3.every_seconds === 10800, 'interval 转 every_seconds');
+
+// 10) 老数据兼容：没有 status/origin 的方向仍是 active + human
+const legacy = __norm([{ id: 'd-1', title: '老方向', prompt: 'p', enabled: true }]);
+ok(legacy[0].status === 'active' && legacy[0].origin === 'human' && legacy[0].enabled === true, '老数据默认 active/human');
+
+fs.rmSync(tmpDir, { recursive: true, force: true });
+console.log(`\n${pass} passed`);
