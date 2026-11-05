@@ -2525,6 +2525,8 @@ function machinePrompt(item) {
   }
   const stallNote = item.stall && textOf(item.stall.note);
   if (stallNote) lines.push(`已知卡点：${stallNote}`);
+  // 依赖项的真实状态：过期结论最大的来源
+  for (const row of dependencyLinesOf(item, board)) lines.push(row);
   const next = textOf(item.next);
   lines.push(next ? `下一步：${next}` : '下一步：先 focus list 核对账本，再决定下一步。');
   if (Number(item.rounds || 0) > 0) lines.push(`这是自动持续推进的第 ${Number(item.rounds) + 1} 轮。`);
@@ -2611,7 +2613,30 @@ function resumePromptBodyOf(item) {
  * 共同点：拿它的初衷 + 过程 + 结论，去对当下的代码与文档重新判一遍，不原地复用。
  * 差别：未收尾三选一（仍按原样 / 收尾搁置 / 改写或另开）；已收尾二选一（新开 / 承认无需激活）。
  */
-function rejudgePromptOf(item) {
+/**
+ * 把「这条依赖的别的条目现在是什么状态」写成提示词的一段。
+ * 2026-11-05 f-6 的教训：它写「等 f-101」，可 f-101 已经被空转判停（blocked），
+ * 重新判断却还是照着旧文本说「在等它」—— 结论过期，人一看就觉得不合理。
+ */
+function dependencyLinesOf(item, board) {
+  const links = Array.isArray(item && item.links) ? item.links : [];
+  if (!links.length || !board) return [];
+  const rows = [];
+  for (const link of links) {
+    const target = (board.items || []).find((row) => row.id === textOf(link && link.to));
+    if (!target) continue;
+    const kind = textOf(link.kind) || 'relates';
+    const state = textOf(target.status) || 'open';
+    const dead = state === 'done' || state === 'dropped';
+    let verdict = '';
+    if (kind === 'blocks' && dead) verdict = '（它已经收尾/搁置 → 不再是你的卡点，别再说「在等它」）';
+    else if (kind === 'blocks' && state === 'blocked') verdict = '（它自己已受阻 → 你等的是一个停住的条目，要如实写「它受阻」或换路子）';
+    rows.push(`${link.to}「${textOf(target.title).slice(0, 40)}」现在 ${state} · 关系 ${kind}${verdict}`);
+  }
+  return rows.length ? [`依赖项实时状态（刚读的账本，以此为准，别用旧印象）：${rows.join('；')}`] : [];
+}
+
+function rejudgePromptOf(item, board) {
   const closed = item.status === 'done' || item.status === 'dropped';
   const notes = (Array.isArray(item.notes) ? item.notes : []).slice(-3).map((note) => textOf(note.text));
   const doneSteps = (Array.isArray(item.plan) ? item.plan : [])
@@ -2808,7 +2833,7 @@ function panelPayload() {
       updatedAt: Number(item.updatedAt || 0),
       sessionId: item.sessionId || '',
       // 收尾的东西不"重开"，要"重新判断"：拿当初的初衷/过程/结论去对现在的代码与文档。
-      rejudgePrompt: rejudgePromptOf(item),
+      rejudgePrompt: rejudgePromptOf(item, board),
     })),
     // 待定：人类的不确定想法 / 需求 / 搁置的焦点 —— 不参与自动调度，也不算收尾。
     pending: pendingItems.map((item) => ({
@@ -2918,7 +2943,7 @@ function panelPayload() {
             Number(board.sched.seen[item.id].at || 0) > Number(item.lastJudgeAt || 0),
         ),
         // 未收尾的条目也能「重新判断」（对当下的代码与文档再判一次）。
-        rejudgePrompt: rejudgePromptOf(item),
+        rejudgePrompt: rejudgePromptOf(item, board),
         childCount: children.length,
         children: children
           .slice()
@@ -3178,7 +3203,7 @@ async function itemRoute(req, res) {
           requestId: `fb-nudge-${item.id}-${Date.now()}`,
           sessionId: sid,
           mode: 'queue',
-          content: [{ type: 'text', text: rejudgePromptOf(item) }],
+          content: [{ type: 'text', text: rejudgePromptOf(item, board) }],
         },
         new AbortController().signal,
       );
