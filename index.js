@@ -1698,6 +1698,17 @@ function updateAction(board, args, now) {
   if (artifact) addArtifact(item, artifact);
   if (Array.isArray(args.plan)) item.plan = normalizePlan(args.plan);
   if (Array.isArray(args.links)) item.links = normalizeLinks(args.links, item.id);
+  // 换车道（f-101 教训：创建时漏了 lane=auto 之后没有入口能改，机机车道永远不碰它）。
+  if (textOf(args.lane) === 'auto') {
+    item.lane = 'auto';
+    if (args.fast !== false) item.fast = true;
+    enforceMachineLane(item);
+  } else if (textOf(args.lane) === 'human') {
+    item.lane = 'human';
+    item.fast = false;
+  }
+  if (args.fast === true) item.fast = true;
+  if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
   if (textOf(args.kind)) item.kind = normalizeKind(args.kind);
   if (textOf(args.stall)) {
     const stall = normalizeStall(args.stall, args.stallNote);
@@ -7761,6 +7772,21 @@ function schedTick(now = Date.now()) {
   const gapOf = (item) => (isFastAuto(item) ? 3 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机车道：多条大方向派出来的活轮着来 —— 上一次推进得最早的先排，别让一条霸占预算。
+  // 「被需要」就该跑：别的未收尾条目用 links kind=blocks 指着它，说明下游在等它。
+  // 这类条目自动 fast=true（3 分钟一轮），不用人点，也不用等它自己撞上节奏。
+  const stillNeeded = new Set();
+  for (const owner of open) {
+    for (const link of Array.isArray(owner.links) ? owner.links : []) {
+      if (textOf(link && link.kind) === 'blocks' && textOf(link.to)) stillNeeded.add(textOf(link.to));
+    }
+  }
+  for (const item of board.items) {
+    if (item.lane !== 'auto' || item.status !== 'open') continue;
+    if (stillNeeded.has(item.id) && item.fast !== true) {
+      item.fast = true;
+      logAction(board, 'scheduler', 'dependency-boost', { itemId: item.id });
+    }
+  }
   const machineQueue = open
     .filter((item) => item.lane === 'auto')
     .sort(
