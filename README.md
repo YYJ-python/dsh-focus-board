@@ -136,6 +136,24 @@ Early software (0.x). It has been used daily for real work, but expect rough edg
 some copy is Chinese-only, and the optional integrations assume a Unix-ish remote host. Issues and
 PRs are welcome.
 
+### One action per card, and cards that are busy get out of your way
+
+Every card in the focus sub-board carries several buttons that either write the ledger or send a
+prompt (decide / backfill / close / park / review / re-judge / send / loop). Pressing one of them
+locks the whole card for the round trip: the other buttons are disabled, the card cannot be expanded,
+the header says which action is running and why the rest are locked. The lock is kept in a
+synchronous `Map`, so a double click cannot slip through; it clears when the write returns (20 s
+timeout unlocks and asks you to refresh to see whether the ledger landed), and checkboxes, evidence
+inputs, prompt drafts and inline grant controls lock with it.
+
+A card that is currently being advanced — a write in flight, the loop pinned to it, a re-judge in
+flight, or the host reporting its session moved within 5 minutes (`item.live`) — is rendered
+**dimmed, desaturated, auto-collapsed and not expandable**, with a spinning micro-icon and a line
+saying it will reopen by itself. Cards waiting on you are exempt: they stay readable and expandable
+even if their session just moved.
+
+Test: `node test/ui-lock.mjs` (26 assertions, stubbed renderer, no host, no real ledger).
+
 ## Security
 
 Installing a DSH plugin runs third-party code with your own permissions. This one can, **if you
