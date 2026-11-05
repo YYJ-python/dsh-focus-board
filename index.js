@@ -2796,6 +2796,19 @@ function panelPayload() {
         progress: planProgress(item.plan),
         links: Array.isArray(item.links) ? item.links : [],
         inbound: graph.inbound[item.id] || [],
+        // 调度刻度：这条是不是正在队列里、等了多久、下一轮什么时候（f-97）。
+        sched: (() => {
+          const cfgSched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+          const job = (Array.isArray(cfgSched.jobs) ? cfgSched.jobs : []).find((row) => row && row.itemId === item.id);
+          const run = (cfgSched.runs && cfgSched.runs[item.id]) || null;
+          const nextAt = Number((run && run.autoNextAt) || 0);
+          return {
+            queued: Boolean(job),
+            priority: Boolean(job && job.priority),
+            waitedSec: job && job.at ? Math.max(0, Math.round((now - Number(job.at)) / 1000)) : 0,
+            nextRoundInSec: nextAt ? Math.max(0, Math.round((nextAt - now) / 1000)) : 0,
+          };
+        })(),
         kind: item.kind || 'task',
         // 澄清题：逐条列出「哪句话有问题 / 和什么冲突 / 要他答什么」。
         issues: (Array.isArray(item.issues) ? item.issues : []).map((issue) => ({
@@ -3270,6 +3283,19 @@ function boardUiHtml() {
     "    var st=el('span','muted',it.status+' · '+(it.directionId||'—'));row.appendChild(st);",
     '    c.appendChild(row);',
     "    if(it.next)c.appendChild(el('div','next','下一步：'+it.next));",
+    '    var sc = it.sched;',
+    '    if (sc) {',
+    '      var bits = [];',
+    '      if (sc.queued) bits.push("已排队 " + fmtSec(sc.waitedSec));',
+    '      if (sc.nextRoundInSec > 0) bits.push("下一轮 " + fmtSec(sc.nextRoundInSec) + "后");',
+    '      if (sc.queued && sc.priority) bits.push("优先");',
+    '      if (bits.length) c.appendChild(el("div", "muted", "调度：" + bits.join(" · ")));',
+    '    }',
+    '  function fmtSec(sec) {',
+    '    var n = Number(sec || 0);',
+    '    if (n < 60) return n + " 秒";',
+    '    return Math.floor(n / 60) + " 分 " + (n % 60) + " 秒";',
+    '  }',
     "    var acts=el('div','row');",
     "    var b1=el('button',null,'重新判断');",
     "    b1.onclick=function(){b1.disabled=true;b1.textContent='已发…';",
