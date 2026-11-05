@@ -5164,14 +5164,19 @@ if (!window.__dshFocusBoardBooted) {
                 )
               : null,
             h(
-              'button',
+              'span',
               {
-                type: 'button',
-                disabled: busy !== '',
-                onClick: () => send({ action: 'retire', id: entry.id }, `已退役 ${entry.name}`),
-                style: BUTTON_STYLE,
+                title:
+                  '退役由宿主自己判：不在 PATH 连续 3 次自动退役，60 天没人查的自动收的也退役；这里只显示结果',
+                style: {
+                  fontSize: 11,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                },
               },
-              '退役',
+              '机器维护：异常自动退役',
             ),
           ),
         ),
@@ -5473,47 +5478,34 @@ if (!window.__dshFocusBoardBooted) {
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
             h('button', { type: 'button', onClick: () => startEdit(lesson), style: BUTTON_STYLE }, '编辑'),
             h(
-              'button',
+              'span',
               {
-                type: 'button',
-                disabled: busy,
-                onClick: () =>
-                  send(
-                    lesson.status === 'active'
-                      ? { action: 'retire', id: lesson.id }
-                      : { action: 'update', id: lesson.id, status: 'active' },
-                    lesson.status === 'active' ? '已退役（还查得到）' : '已恢复',
-                  ),
-                style: BUTTON_STYLE,
+                title:
+                  '退役/恢复由宿主按判据自己决定（依据丢失、被取代、长期没用上），这里只显示结果，不再要人拍板',
+                style: {
+                  fontSize: 11,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                },
               },
-              lesson.status === 'active' ? '退役' : '恢复',
+              lesson.status === 'active' ? '机器判定：在用' : '机器判定：低置信·不进注入',
             ),
             h(
-              'button',
+              'span',
               {
-                type: 'button',
-                disabled: busy || lesson.status !== 'active',
-                onClick: async () => {
-                  setBusy(true);
-                  let data = null;
-                  try {
-                    const response = await fetch(`${API}lesson`, {
-                      method: 'POST',
-                      headers: { 'content-type': 'application/json' },
-                      body: JSON.stringify({ action: 'promote', id: lesson.id }),
-                    });
-                    if (response.ok) data = await response.json();
-                  } catch {
-                    data = null;
-                  }
-                  setBusy(false);
-                  say((data && data.text) || '升级失败');
-                  refresh();
+                title:
+                  '宿主每轮自动做：被查过 3 次且正文够长 → 自动写成 ~/.dsh/skills/<name>/SKILL.md；不需要你点',
+                style: {
+                  fontSize: 11,
+                  padding: '2px 8px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  color: 'var(--dsw-alias-label-secondary)',
                 },
-                style: { ...BUTTON_STYLE, fontWeight: 600 },
-                title: '写成 ~/.dsh/skills/<name>/SKILL.md，下个会话就能被选中',
               },
-              promoted ? '重新生成 skill' : '升级成 skill',
+              promoted ? `机器已升级：${promoted}` : '机器判定：暂不升级（用满 3 次自动升）',
             ),
             promoted
               ? h(
@@ -5554,7 +5546,7 @@ if (!window.__dshFocusBoardBooted) {
             { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
             `经验库 · ${rows.filter((lesson) => lesson.status === 'active').length} 条在用`,
           ),
-          '这页是给机器用的，不是给你审批的：收尾焦点的结论由宿主自动收成经验（够扎实的直接进注入，不够的标「低置信」不进），被查过 3 次的经验会自动升级成真正的 SKILL.md。你偶尔翻一眼就行 —— 看到不对的删/退役，看到好的不用点任何东西。',
+          '这页是给机器用的，没有任何需要你拍板的按钮：收尾结论由宿主自动收成经验（够扎实的直接进注入，不够的标「低置信」不进）、被查过 3 次的自动升级成真正的 SKILL.md、依据丢失或被取代的自动退役。你翻一眼看结果就行；真要改正文可以用「编辑」。',
         ),
         h(
           'div',
