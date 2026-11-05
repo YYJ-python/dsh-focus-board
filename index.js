@@ -6068,14 +6068,27 @@ function createGiteeJudgeItem(repo, mainBranch, row, sessionId) {
 /**
  * 本地未提交改动也值得一条焦点：它往往就是某个正在进行的工作（可能已经和某条焦点相关），
  * 至少要让它在账本里可见、带 gitee 标志，而不是只在 Gitee 页里安静地"跳过"。
+ *
+ * 2026-11-06（f-133）：这类条目以前是 human 车道 + 「要不要提交得你点头」——错的。
+ * commit 不在 C 类（只有 push 才要授权），改动又基本都是某条在办工作的产物，
+ * 机器完全能按文件路径/内容判归属。所以现在建成机机条目：机器自己映射、自己收口，
+ * 映射不到才独立 commit；push 仍按发版仪式走。
  */
 function ensureDirtyItem(project, dirtyCount, mainBranch) {
   const board = loadBoard();
-  const title = `${project} 有未提交改动（${dirtyCount} 处）`;
-  const existing = board.items.find((item) => isOpen(item) && item.title === title);
+  // 同一个 repo 的未提交改动只留一条：以前标题里带 dirtyCount，数量一变就又造一条。
+  const existing = board.items.find(
+    (item) =>
+      isOpen(item) &&
+      item.source === 'gitee' &&
+      item.gitee &&
+      !item.gitee.branch &&
+      textOf(item.gitee.repo) === project,
+  );
   if (existing) {
     existing.updatedAt = Date.now();
     existing.noteDirtyCount = dirtyCount;
+    existing.title = `${project} 有未提交改动（${dirtyCount} 处）`.slice(0, 160);
     saveBoard(board);
     return { ok: true, id: existing.id, reused: true };
   }
@@ -6083,21 +6096,28 @@ function ensureDirtyItem(project, dirtyCount, mainBranch) {
   const now = Date.now();
   const item = {
     id: `f-${board.seq}`,
-    title: title.slice(0, 160),
-    intent: `Gitee 盘查发现 ${project} 工作区有 ${dirtyCount} 处未提交改动；可能是某条在进行的工作，也可能需要独立收尾。`,
+    title: `${project} 有未提交改动（${dirtyCount} 处）`.slice(0, 160),
+    intent: `Gitee 盘查发现 ${project} 工作区有 ${dirtyCount} 处未提交改动。commit 不在 C 类（只有 push 才要授权），所以这条归机器自己判：先按文件路径/内容映射到在办条目，映射不到再独立收口。`,
     status: 'open',
     sessionId: '',
     createdAt: now,
     updatedAt: now,
     notes: [],
-    next: '判断这些改动属于哪条焦点：属于某条就并进去（note 记一句），不属于就作为独立工作提交或丢弃',
+    next: '按未提交文件的路径与内容映射到在办条目（对着账本里在办条目的 next/artifacts 核）：映射得到就写进该条 note，不代替它提交；映射不到、且是文档/验收脚本，才独立 commit（push 仍走发版仪式）。',
     artifacts: [],
-    plan: [],
+    plan: [
+      { title: '列出未提交文件并归类', state: 'todo' },
+      { title: '映射到在办条目（有就并进去，只写 note）', state: 'todo' },
+      { title: '无归属的独立 commit（不 push）', state: 'todo' },
+    ],
     links: [],
     kind: 'task',
     options: [],
     issues: [],
-    stall: { owner: 'human', note: '要不要提交这些改动得你点头' },
+    lane: 'auto',
+    directionId: 'd-8',
+    origin: 'machine',
+    stall: { owner: 'machine', note: '机器自判归属并收口；commit 不需要人点头，push 才要' },
     verify: { mode: 'machine', checklist: [], result: null },
     decision: null,
     conclusion: '',
