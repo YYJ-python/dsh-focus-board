@@ -2474,7 +2474,12 @@ function autoAction(board, now) {
 }
 
 /** 项目大纲：比条目更稳的决策依据（目标/原则/禁区/阶段）。 */
-const OUTLINE_CANDIDATES = ['docs/项目大纲.md', 'docs/project-outline.md', 'AI_GUARD.md', 'docs/AI_GUARD.md'];
+// 大纲是焦点台自己的、**跨工作空间**的：它服务整个 DSH，不属于某一个阵列。
+// 所以它落在一个机器级的文件里（~/.dsh/focus-board/outline.md），
+// 既不去读工作区的 docs/项目大纲.md，也不拿 AI_GUARD 顶替（2026-11-06 望月明确要脱钩）。
+const OUTLINE_GLOBAL = () => path.join(homeDir(), 'focus-board', 'outline.md');
+// 只在「全局大纲还没建」时，用来导入一次历史内容（读得到就导入，读不到就算了）。
+const OUTLINE_LEGACY = ['docs/项目大纲.md', 'docs/project-outline.md'];
 const OUTLINE_KEYS = /铁律|禁区|红线|永不|禁止|门禁|必须|DoD|约定/;
 
 function outlineBases() {
@@ -2494,27 +2499,47 @@ function outlineBases() {
   return bases;
 }
 
+function outlineDigestOf(raw, label) {
+  const headings = [];
+  const keyLines = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^#{1,3}\s+/.test(trimmed)) headings.push(trimmed.replace(/^#+\s+/, '').slice(0, 40));
+    else if (OUTLINE_KEYS.test(trimmed) && keyLines.length < 12) keyLines.push(trimmed.replace(/^[-*>\s]+/, '').slice(0, 110));
+  }
+  return { path: label, base: '', chars: raw.length, headings: headings.slice(0, 16), keyLines, raw };
+}
+
+/**
+ * 焦点台大纲：**机器级、跨工作空间**的一份文件（~/.dsh/focus-board/outline.md）。
+ * 它服务于整个 DSH，不绑定任何阵列，也不依赖 AI_GUARD —— 换工作区照样是同一份大纲。
+ * 老位置（工作区 docs/项目大纲.md）只在全局大纲不存在时导入一次，导入后不再回读。
+ */
 function loadOutline() {
+  const globalPath = OUTLINE_GLOBAL();
+  try {
+    const raw = fs.readFileSync(globalPath, 'utf8');
+    return outlineDigestOf(raw, '~/.dsh/focus-board/outline.md（DSH 级）');
+  } catch {
+    /* 还没建：下面尝试导入一次老位置 */
+  }
   for (const base of outlineBases()) {
-    for (const rel of OUTLINE_CANDIDATES) {
+    for (const rel of OUTLINE_LEGACY) {
       let raw;
       try {
         raw = fs.readFileSync(path.join(base, rel), 'utf8');
       } catch {
         continue;
       }
-      const headings = [];
-      const keyLines = [];
-      for (const line of raw.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        if (/^#{1,3}\s+/.test(trimmed)) {
-          headings.push(trimmed.replace(/^#+\s+/, '').slice(0, 40));
-        } else if (OUTLINE_KEYS.test(trimmed) && keyLines.length < 12) {
-          keyLines.push(trimmed.replace(/^[-*>\s]+/, '').slice(0, 110));
-        }
+      try {
+        fs.mkdirSync(path.dirname(globalPath), { recursive: true });
+        fs.writeFileSync(globalPath, raw, 'utf8');
+        logAction(loadBoard(), 'machine', 'outline-imported-to-global', { from: rel, to: globalPath });
+      } catch {
+        /* 写不进去就只读展示 */
       }
-      return { path: rel, base, chars: raw.length, headings: headings.slice(0, 16), keyLines };
+      return outlineDigestOf(raw, '~/.dsh/focus-board/outline.md（从 ' + rel + ' 导入）');
     }
   }
   return null;
@@ -5506,25 +5531,24 @@ async function habitRoute(req, res) {
 
 /** 大纲：内置机制，可在面板里直接改；AI_GUARD 只作为「还没建自己的大纲」时的兼容来源。 */
 function outlinePayload() {
-  const found = loadOutline();
-  const base = found ? found.base : outlineBases()[0] || process.cwd();
-  const rel = found ? found.path : 'docs/项目大纲.md';
+  const globalPath = OUTLINE_GLOBAL();
   let text = '';
   try {
-    text = fs.readFileSync(path.join(base, rel), 'utf8');
+    text = fs.readFileSync(globalPath, 'utf8');
   } catch {
     text = '';
   }
-  const isGuard = /ai_guard/i.test(rel);
   return {
-    base,
-    path: rel,
+    base: homeDir(),
+    path: '~/.dsh/focus-board/outline.md',
+    absPath: globalPath,
     chars: text.length,
     text,
-    editable: rel === 'docs/项目大纲.md' || /项目大纲/.test(rel),
+    // 机器级的文件，永远可编辑：换工作区也是同一份。
+    editable: true,
     // 焦点台的灵魂：前端在大纲面板顶部渲染这三条，机器提示词里也会带上。
     creed: CREED,
-    source: isGuard ? 'AI_GUARD 兼容（建议改成自己的 docs/项目大纲.md）' : '内置大纲',
+    source: '焦点台大纲（DSH 级 · 跨工作空间 · 不依赖 AI_GUARD）',
   };
 }
 
@@ -5539,9 +5563,8 @@ async function outlineRoute(req, res) {
     return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
   }
   const text = textOf(body && body.text);
-  const current = outlinePayload();
-  const rel = current.editable ? current.path : 'docs/项目大纲.md';
-  const full = path.join(current.base, rel);
+  // 永远写机器级那一份（~/.dsh/focus-board/outline.md），不再落到某个工作区里。
+  const full = OUTLINE_GLOBAL();
   try {
     fs.mkdirSync(path.dirname(full), { recursive: true });
     fs.writeFileSync(full, text, 'utf8');
