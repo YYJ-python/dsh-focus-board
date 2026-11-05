@@ -3900,7 +3900,21 @@ function statusRoute(req, res) {
       enabled: Boolean(cfg.enabled),
       mode: cfg.mode,
       queued: (cfg.jobs || []).length,
-      jobs: (cfg.jobs || []).slice(0, 5).map((job) => ({ id: job.id, itemId: job.itemId, kind: job.kind })),
+      jobs: (cfg.jobs || []).slice(0, 5).map((job) => {
+      const at = Number(job.at || 0);
+      const run = (cfg.runs && cfg.runs[job.itemId]) || {};
+      const nextAt = Number(run.autoNextAt || 0);
+      return {
+        id: job.id,
+        itemId: job.itemId,
+        kind: job.kind,
+        priority: Boolean(job.priority),
+        // 在队列里已经等了多久（秒）：> 客户端的 maxPerTick 就说明它被卡住了
+        waitedSec: at ? Math.max(0, Math.round((Date.now() - at) / 1000)) : 0,
+        // 这一条下一轮预计还要多久（秒）：0 = 已到期，会自动进队
+        nextRoundInSec: nextAt ? Math.max(0, Math.round((nextAt - Date.now()) / 1000)) : 0,
+      };
+    }),
       lastTickAt: Number(cfg.lastTick || 0),
     };
   } catch {
@@ -7530,6 +7544,9 @@ function schedTick(now = Date.now()) {
   }
   // 机机不看人机节奏（夜里 minGap 是 60 分钟，那会把机器活拖成一天两轮）。
   const autoGap = AUTO_GAP_MIN * 60 * 1000;
+  // 人提的机机条目（origin=human）用短间隔：让「我接下来会做什么」更快看到行动，
+  // 其余机机活保持 8 分钟，避免 token 全面变大。
+  const gapOf = (item) => (item && item.origin === 'human' ? 3 : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机车道：多条大方向派出来的活轮着来 —— 上一次推进得最早的先排，别让一条霸占预算。
   const machineQueue = open
@@ -7558,7 +7575,7 @@ function schedTick(now = Date.now()) {
       const sentAt = Number(run.autoSentAt || 0);
       if (!sentAt || now - sentAt <= 25 * 60 * 1000) continue;
       const idle = Number(run.autoIdle || 0) + 1;
-      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + autoGap };
+      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
       if (idle >= AUTO_IDLE_STOP) {
         item.status = 'blocked';
         item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答）。可能是它认为做完了但没 focus close —— 去「看全貌」核一下再决定收尾还是继续。`;
@@ -7601,6 +7618,7 @@ function schedTick(now = Date.now()) {
       title: item.title,
       // 机机也走宿主：浏览器关着同样能推（宿主直接往它那条会话里发下一轮）。
       executor: hostExecEnabled() ? 'host' : 'client',
+      priority: item.origin === 'human',
     });
     autoQueued += 1;
     runs[item.id] = {
@@ -7608,7 +7626,7 @@ function schedTick(now = Date.now()) {
       autoRounds: rounds + 1,
       autoGeneration: generation,
       autoSentAt: now,
-      autoNextAt: now + autoGap,
+      autoNextAt: now + gapOf(item),
       autoStuck: '',
       lastKind: 'auto',
     };
