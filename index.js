@@ -2618,6 +2618,19 @@ function resumePromptBodyOf(item) {
  * 2026-11-05 f-6 的教训：它写「等 f-101」，可 f-101 已经被空转判停（blocked），
  * 重新判断却还是照着旧文本说「在等它」—— 结论过期，人一看就觉得不合理。
  */
+/** 组装失败也不能让面板塌掉：退回不带依赖状态的老版本。 */
+function safeRejudgePrompt(item, board) {
+  try {
+    return rejudgePromptOf(item, board);
+  } catch (error) {
+    try {
+      return rejudgePromptOf(item);
+    } catch {
+      return `【重新判断】${item && item.id ? item.id : ''} ${(item && item.title) || ''}`;
+    }
+  }
+}
+
 function dependencyLinesOf(item, board) {
   const links = Array.isArray(item && item.links) ? item.links : [];
   if (!links.length || !board) return [];
@@ -2833,7 +2846,7 @@ function panelPayload() {
       updatedAt: Number(item.updatedAt || 0),
       sessionId: item.sessionId || '',
       // 收尾的东西不"重开"，要"重新判断"：拿当初的初衷/过程/结论去对现在的代码与文档。
-      rejudgePrompt: rejudgePromptOf(item, board),
+      rejudgePrompt: safeRejudgePrompt(item, board),
     })),
     // 待定：人类的不确定想法 / 需求 / 搁置的焦点 —— 不参与自动调度，也不算收尾。
     pending: pendingItems.map((item) => ({
@@ -2943,7 +2956,7 @@ function panelPayload() {
             Number(board.sched.seen[item.id].at || 0) > Number(item.lastJudgeAt || 0),
         ),
         // 未收尾的条目也能「重新判断」（对当下的代码与文档再判一次）。
-        rejudgePrompt: rejudgePromptOf(item, board),
+        rejudgePrompt: safeRejudgePrompt(item, board),
         childCount: children.length,
         children: children
           .slice()
@@ -3203,7 +3216,7 @@ async function itemRoute(req, res) {
           requestId: `fb-nudge-${item.id}-${Date.now()}`,
           sessionId: sid,
           mode: 'queue',
-          content: [{ type: 'text', text: rejudgePromptOf(item, board) }],
+          content: [{ type: 'text', text: safeRejudgePrompt(item, board) }],
         },
         new AbortController().signal,
       );
