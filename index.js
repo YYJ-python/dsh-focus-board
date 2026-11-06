@@ -11118,7 +11118,8 @@ function schedTick(now = Date.now()) {
       discoverCursor: Number(live.discoverCursor || 0),
       lastDiscoverAt: Number(live.lastDiscoverAt || 0),
       nativeCheckAt: Number(live.nativeCheckAt || 0),
-      machineSent: Array.isArray(live.machineSent) ? live.machineSent : [],
+      // 用本轮循环里的本地数组，别读 live.machineSent（那是进循环前的老快照，push 进去的不在里面）
+      machineSent: machineSent.slice(-200),
       dirAutoAccept: live.dirAutoAccept !== false,
       // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
       intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
