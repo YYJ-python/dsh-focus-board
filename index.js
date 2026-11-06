@@ -1940,6 +1940,44 @@ async function dropNativeSchedulesOfDirection(dir) {
   return { ok: true, deleted, found: hits.length };
 }
 
+/**
+ * 机机会话也要在「对话」里看得见（2026-11-06 望月：后台运作缺乏监控，最想看到对话里的动态）。
+ *
+ * 做法：机器每条会话第一次开跑前，把它**重命名**成一眼能认出来的名字
+ * （`🤖 机机 · d-9 焦点台灵魂与大纲自治`）。之后机器每一轮的提示词都发进这条会话，
+ * 望月在会话列表里点开就能看到它这一轮干了什么 —— 和人的对话长得一样，只是标题带前缀。
+ *
+ * 只命名一次（sched.sessionLabels 记着），避免每轮改名把列表刷成噪音；
+ * 想改名字就改这里的前缀规则，旧条目重新命名需要清掉 sessionLabels 里对应键。
+ */
+function machineSessionTitle(board, job) {
+  const dirs = normalizeDirections(board && board.directions);
+  const dir = dirs.find((entry) => entry.id === textOf(job && job.directionId));
+  if (dir) return `🤖 机机 · ${dir.id} ${textOf(dir.title)}`.slice(0, 80);
+  const item = (board && board.items ? board.items : []).find((entry) => entry.id === textOf(job && job.itemId));
+  if (item) return `🤖 机机 · ${item.id} ${textOf(item.title)}`.slice(0, 80);
+  return '';
+}
+
+async function labelMachineSession(controller, sessionId, title) {
+  if (!controller || typeof controller.rename !== 'function') return false;
+  if (!textOf(sessionId) || !textOf(title)) return false;
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const labels = sched.sessionLabels && typeof sched.sessionLabels === 'object' ? sched.sessionLabels : {};
+  if (textOf(labels[sessionId]) === title) return false;
+  try {
+    await controller.rename({ sessionId, title });
+  } catch {
+    return false;
+  }
+  labels[sessionId] = title;
+  board.sched = { ...sched, sessionLabels: labels };
+  saveBoard(board);
+  logAction(loadBoard(), 'machine', 'machine-session-labeled', { sessionId, title });
+  return true;
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -1965,6 +2003,7 @@ async function hostDispatch() {
         return { ok: true, ran: false };
       }
       const sessionId = textOf(item.sessionId) || textOf(item.fromSessionId);
+      await labelMachineSession(controller, sessionId, machineSessionTitle(loadBoard(), job));
       if (!sessionId) {
         schedReport(job.id, 'skipped', '没有会话归属');
         return { ok: true, ran: false };
@@ -2009,6 +2048,7 @@ async function hostDispatch() {
       // 坏了就当没有会话归属，重新落到大方向当前健康的宿主会话上（f-129/f-130 的根因）。
       const staleSession = Boolean(sessionId0) && isBadSandboxMode(sessionSandboxMode(sessionId0));
       let sessionId = staleSession ? '' : sessionId0;
+      await labelMachineSession(controller, sessionId, machineSessionTitle(loadBoard(), job));
       if (!sessionId) {
         // 没有会话归属：优先落到「这条大方向自己的会话」——那是机器车道，不是人的对话。
         const dirs0 = normalizeDirections(board.directions);
@@ -2129,6 +2169,7 @@ async function hostDispatch() {
       return { ok: false, reason: 'create-failed' };
     }
     const text = textOf(job.prompt) || composeDirectionPrompt(dir, Date.now());
+    await labelMachineSession(controller, sessionId, `🤖 机机 · ${dir.id} ${textOf(dir.title)}`.slice(0, 80));
     // 与 auto / rejudge 同一条路：投递优先走宿主自带「自动化任务」（durable、重启不丢、面板可见）。
     const viaSchedule = await fireViaSchedule(sessionId, `方向 ${dir.id}：${String(dir.title || '').slice(0, 50)}`, text, 5);
     if (viaSchedule.ok) {
