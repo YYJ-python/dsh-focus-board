@@ -10358,6 +10358,82 @@ function resumeDirectionsForHumanWork(board, now = Date.now()) {
   return resumed;
 }
 
+/**
+ * f-313：停等理由与授权台账对账。
+ *
+ * 实测背景（2026-11-07 00:08）：13 条 blocked 里，f-285/f-300 写着「等望月在生产库建资源」，
+ * 但授权台账 g-3（db-write-prod）是**永久授权** —— 这些活机器本来能做，却按「等人」的形状停着；
+ * 而 f-161/f-162/f-284 卡的是 g-23（db-migrate-prod，ASK），那几条停下是对的。
+ * 机器没有区分两者，结果是整批一起停。这里把它变成判据：一条 blocked 若「卡点文案指向某类动作」
+ * 且「该类授权是 always」，就记一条 stall-grant-mismatch，提示「这条其实机器能做」。
+ */
+// 「等人」的措辞：没有它就不是误判（等窗口/等数据/等重载都是机器自己的节奏）。
+const PERSON_WAIT_RE = /等望月|等人|待授权|需要授权|需授权|人工|由望月|须望月/;
+// 明确不是等人的形状：命中就放过（避免把「等到 09:05」「等 0–9 点窗口」判成等人）。
+const NON_PERSON_WAIT_RE = /等(到)?\s*\d|等.{0,4}(窗口|重载|数据|批次|定时|上游|首次|次日)/;
+
+const STALL_GRANT_RULES = [
+  { category: 'db-write-prod', re: /生产库|写库|落库|补建|建.{0,12}资源|授组|改库/i },
+  { category: 'db-migrate-prod', re: /迁移|migration|migrate/i },
+  { category: 'git-push', re: /push|推送/i },
+  { category: 'deploy', re: /部署|deploy|发版/i },
+  { category: 'api-spend', re: /花钱|付费|采购|投放/i },
+];
+
+function grantModeOf(grants, category) {
+  const rows = Array.isArray(grants) ? grants : [];
+  const hit = rows.find((g) => g && g.category === category);
+  if (!hit) return 'none';
+  const mode = textOf(hit.mode) || 'ask';
+  if (mode === 'timed') {
+    const until = Number(hit.until || 0) || (Number(hit.days || 0) ? Number(hit.updatedAt || 0) + Number(hit.days) * 86400000 : 0);
+    return until && until < Date.now() ? 'ask' : 'always';
+  }
+  return mode;
+}
+
+/** 一条 blocked 条目「卡在哪类动作上」；判不出来返回空串（不强判）。 */
+function stallGrantCategory(item) {
+  const stall = item && item.stall && typeof item.stall === 'object' ? item.stall : {};
+  const blob = `${textOf(stall.note)} ${textOf(item.next)}`;
+  if (!blob.trim()) return '';
+  // 只处理「等人/等授权」这种形状：等窗口、等重载、等数据、等定时都不是误判，放过。
+  if (!PERSON_WAIT_RE.test(blob)) return '';
+  if (NON_PERSON_WAIT_RE.test(blob)) return '';
+  for (const rule of STALL_GRANT_RULES) {
+    if (rule.re.test(blob)) return rule.category;
+  }
+  return '';
+}
+
+/** 停等与授权不一致的条目：卡在某类动作、而该类是 always 授权。 */
+function findStallGrantMismatch(board, grants) {
+  const out = [];
+  for (const item of Array.isArray(board && board.items) ? board.items : []) {
+    if (!item || item.status !== 'blocked') continue;
+    if (item.lane !== 'auto' && item.origin !== 'human') continue;
+    const category = stallGrantCategory(item);
+    if (!category) continue;
+    if (grantModeOf(grants, category) !== 'always') continue;
+    out.push({ id: item.id, category, title: textOf(item.title).slice(0, 40) });
+  }
+  return out;
+}
+
+/**
+ * 读授权台账（只读；没有就返回空数组 —— 判不出来时不报警，避免误报）。
+ */
+function readGrantsForStallCheck() {
+  try {
+    const file = path.join(path.dirname(boardPath()), 'grants.json');
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const rows = data && Array.isArray(data.grants) ? data.grants : [];
+    return rows.map((g) => ({ category: textOf(g && g.category), mode: textOf(g && g.mode), days: g && g.days, updatedAt: g && g.updatedAt }));
+  } catch {
+    return [];
+  }
+}
+
 function directionDue(board, cfg, now = Date.now()) {
   const dirs = normalizeDirections(board && board.directions);
   const jobs = [];
@@ -11448,6 +11524,21 @@ function schedTick(now = Date.now()) {
     /* 判据失败不妨碍调度 */
   }
   if (directionAutoTune(board, now)) saveBoard(board);
+
+  // f-313：停等理由与授权台账对账（同一批 10 分钟只记一条，避免刷日志）。
+  try {
+    const mismatch = findStallGrantMismatch(board, readGrantsForStallCheck());
+    if (mismatch.length) {
+      const last = Number((board.sched && board.sched.stallGrantLoggedAt) || 0);
+      if (!last || now - last >= 10 * 60 * 1000) {
+        board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), stallGrantLoggedAt: now };
+        logAction(board, 'scheduler', 'stall-grant-mismatch', { count: mismatch.length, sample: mismatch.slice(0, 6) });
+        saveBoard(board);
+      }
+    }
+  } catch {
+    /* 对账失败不影响调度 */
+  }
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
     const known = new Set(board.items.map((item) => item.id));
