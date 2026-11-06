@@ -2013,8 +2013,40 @@ async function ensureNativeDirection(dirId) {
   // 时间表变了就得让原生任务跟着变：以前只要 nativeScheduleId 在就直接 return，
   // 于是「每天 00:30」被改成「每 90 分钟」后，面板上还是每天一次（2026-11-05 d-8 实测踩到）。
   const timingKey = JSON.stringify(nativeTimingOf(dir.schedule));
+  // f-277：原生任务一律用 compact 版（它是重复轮）；保存上下文供下面的新建分支复用。
+  const wantPrompt = composeDirectionPrompt(dir, Date.now(), { compact: true });
   if (dir.nativeScheduleId && textOf(dir.nativeTiming) === timingKey) {
-    return { ok: true, skipped: 'already', id: dir.nativeScheduleId };
+    // f-277：节奏没变也要看 prompt 有没有过期 —— 以前这里直接 return，于是 prompt 冻结在
+    // 「创建那一刻」，改守则 / 改文案都不会刷新（2026-11-06 实测 d-13 / d-14 仍是 15 条全文）。
+    let refreshed = { ok: true, skipped: 'same', chars: wantPrompt.length };
+    try {
+      refreshed = await refreshNativePrompt(svc, dir, wantPrompt);
+    } catch (error) {
+      refreshed = { ok: false, reason: errorText(error, 120) };
+    }
+    if (refreshed && refreshed.refreshed) {
+      const board0 = loadBoard();
+      const fresh0 = normalizeDirections(board0.directions);
+      const target0 = fresh0.find((entry) => entry.id === dirId);
+      if (target0) {
+        target0.nativePromptChars = refreshed.chars;
+        target0.updatedAt = Date.now();
+        board0.directions = fresh0;
+        saveBoard(board0);
+      }
+      logAction(loadBoard(), 'scheduler', 'direction-native-prompt-refresh', {
+        directionId: dirId,
+        from: refreshed.from,
+        chars: refreshed.chars,
+        via: refreshed.via,
+      });
+    } else if (refreshed && refreshed.ok === false) {
+      logAction(loadBoard(), 'scheduler', 'direction-native-prompt-refresh-failed', {
+        directionId: dirId,
+        reason: textOf(refreshed.reason).slice(0, 160),
+      });
+    }
+    return { ok: true, skipped: 'already', id: dir.nativeScheduleId, prompt: refreshed };
   }
   // 旧任务先记下、**不要先删**：2026-11-06 实测「先删后建、建失败（invalid_rule）」会把方向的
   // 原生任务直接弄丢（d-9 就这么丢的），之后只能退回进程内调度 —— 应用一关就再也不跑。
@@ -2043,7 +2075,7 @@ async function ensureNativeDirection(dirId) {
   const created = await scheduleCreateCompat(svc, {
     sessionId,
     title: `方向 ${dir.id}：${dir.title}`.slice(0, 80),
-    prompt: composeDirectionPrompt(dir, Date.now()),
+    prompt: wantPrompt,
     timing: scheduleTimingOf(dir.schedule),
     legacy: nativeTimingOf(dir.schedule),
   });
@@ -2057,6 +2089,7 @@ async function ensureNativeDirection(dirId) {
     target.hostSessionCwd = check.path;
     target.nativeScheduleId = textOf(record && record.id);
     target.nativeTiming = timingKey;
+    target.nativePromptChars = wantPrompt.length;
     target.updatedAt = Date.now();
     board.directions = fresh;
     saveBoard(board);
@@ -2354,6 +2387,7 @@ async function reconcileNativeSchedules() {
   const rows = await svc.catalog();
   const alive = new Set((Array.isArray(rows) ? rows : []).map((row) => textOf(row && row.id)).filter(Boolean));
   const board = loadBoard();
+  const now = Date.now();
   const dirs = normalizeDirections(board.directions);
   const gone = [];
   for (const dir of dirs) {
@@ -2419,6 +2453,44 @@ async function reconcileNativeSchedules() {
         });
       }
     }
+  }
+  // f-277：prompt 也会过期（信条/步骤/方向原话变了），对账时顺带刷 —— 一次只刷一条，
+  // 别在同一轮里打爆 schedule 服务（与节奏重排同一个节奏）。刷成功才记 nativePromptChars。
+  const promptStale = [];
+  for (const dir of dirs) {
+    if (!dir.nativeScheduleId || !alive.has(dir.nativeScheduleId)) continue;
+    if (dir.status !== 'active' || !dir.enabled) continue;
+    const row = (Array.isArray(rows) ? rows : []).find((entry) => textOf(entry && entry.id) === dir.nativeScheduleId);
+    if (!row) continue;
+    const want = composeDirectionPrompt(dir, now, { compact: true });
+    if (nativePromptNeedsRefresh(dir, row, want)) promptStale.push({ dir, want });
+  }
+  if (promptStale.length) {
+    const target = promptStale[0];
+    let result = null;
+    try {
+      result = await refreshNativePrompt(svc, target.dir, target.want);
+    } catch (error) {
+      result = { ok: false, reason: errorText(error, 160) };
+    }
+    const after = loadBoard();
+    const fresh = normalizeDirections(after.directions);
+    const one = fresh.find((entry) => entry.id === target.dir.id);
+    if (one && result && result.ok && result.refreshed) {
+      one.nativePromptChars = result.chars;
+      one.updatedAt = Date.now();
+      after.directions = fresh;
+    }
+    logAction(after, 'scheduler', 'direction-native-prompt-refresh', {
+      directionId: target.dir.id,
+      ok: Boolean(result && result.ok),
+      from: result && result.from,
+      chars: result && result.chars,
+      via: result && result.via,
+      reason: textOf(result && result.reason).slice(0, 160),
+      pending: Math.max(0, promptStale.length - 1),
+    });
+    saveBoard(after);
   }
   // 节奏对账：一次只重排一条，别在同一轮里打爆 schedule 服务；剩下的下一轮继续。
   const drift = nativeCadenceDrift(dirs, alive);
@@ -9866,42 +9938,97 @@ function directionIsDue(dir, now) {
  * 计划列表不在这里硬性解析：agent 有 focus 工具，直接让它把计划落成焦点条目，
  * 这样计划自然带 id / stall / next / plan，和账本其余部分同构。
  */
-function composeDirectionPrompt(dir, now) {
+function composeDirectionPrompt(dir, now, opts = {}) {
   const day = localDayKey(now);
   const brief = dir.prompt.replace(/\s+/g, ' ').trim();
   const ws = directionWorkspace(dir);
   // f-236：同一条方向今天已经跑过，就换紧凑守则（全文 1293 字，每天重复十几次纯属烧钱）。
   // 首轮仍给全文——新一天的第一轮最需要完整判据。
-  const ranToday = (Array.isArray(dir.runs) ? dir.runs : []).some(
-    (run) => run && run.at && localDayKey(Number(run.at)) === day,
-  );
+  // f-277：原生定时任务每 30 分钟投递一次，本质就是重复轮 —— 一律 compact。
+  // （原来靠 dir.runs 判断，但原生投递不写 runs，于是恒为全文；opts.compact 显式压过它。）
+  const ranToday =
+    opts.compact === true ||
+    (Array.isArray(dir.runs) ? dir.runs : []).some(
+      (run) => run && run.at && localDayKey(Number(run.at)) === day,
+    );
   return [
     creedBlock(undefined, { compact: ranToday }),
     '',
     `【大方向 ${dir.id}】${dir.title}`,
     '',
-    `这是我给你留档的大方向（${day} 这一轮）：${brief}`,
+    `留档原话（${day}）：${brief}`,
     '',
-    '它可能只有几个字。具体指什么，你自己去查出来（项目文档与代码、DSH 记忆、网络资料都算依据），不要拿这句话回来问我「你指的是哪个页面 / 哪一块」——',
-    '先把这方向对应的范围定位清楚，再往下走。',
+    '具体指什么自己查（代码 / 文档 / 记忆 / 网络，给 file:line 或链接），别回来问我点哪一块；先定位范围再往下走。',
     '',
-    `工作空间：${ws}`,
-    '——这一轮就在这个目录里干活：读文件、改文件、跑命令（node / npm / git / build）都在它下面。别跑到它的上级目录去：那里属主不是我自己，shell 会直接起不来（报 workspace preparation failed / WRITE_OWNER），你只能读写文件、跑不了任何命令，等于没法自测。确实要一个新目录，就在它下面新建，别往上走。',
+    `工作空间：${ws}（只在这里干活；别去上级目录，那里 shell 起不来。要新目录就在它下面建。）`,
     '',
-    '——',
-    '本轮按这个顺序做，别跳步：',
-    '0. 先看机机页里有没有标着「人提的」条目（origin:\'human\'）：那是人自己写下的具体问题，优先于你自己新派的活。做完必须写 conclusion —— 他就靠这一条看进度。',
-    '1. 先调查，不要先动手 —— 依据来源自己挑，别只翻代码：① 项目本身（glob / grep / read 定位相关代码与文档，列出看过的 file:line）；② DSH 记忆（hindsight 知识页 / engram 记忆 / 历史会话 / 焦点台账）看这件事以前怎么定的、踩过什么坑；③ 最近提交与账本里相关条目，判断现在到哪一步、哪里最欠；④ 需要外部信息就查网络（web_search / web_fetch），给出链接。哪个来源拿到证据就算数，别硬套顺序。',
-    '2. 把调查压成一份计划列表：每项写「现状 / 缺口 / 这一轮做什么 / 会改哪些文件 / 怎么验」。判断依据要具体，别写「优化体验」这种空话。',
-    `3. 按计划落成「机器自留地」条目：用 focus open 建焦点，每条都写 lane:'auto'、direction:'${dir.id}'、stall:'machine'，next 写清下一步、plan 写清步骤链。这些条目由机器自己往下推进，**不需要人拍板，也不许向人要东西** —— 不要建 kind:'choice' / 'clarify'，不要在条目里写「等你授权」。碰到必须授权的动作（push / 生产库写 / 花钱）就绕开：换一条不需要授权的实现路径；绕不过就把这条标成停下并写清「绕不过什么」，然后去做别的。别来问我。先 focus list 看已有的，别重复建；一次最多 3 条，宁少勿多。`,
-    '4. 如果这一轮确实没有值得做的事（已经很完善 / 没有新证据），就直说「这轮不用动」并给出理由 —— 不要为了交差硬造任务。',
-    '5. 派出去的活要收口：后面几轮里，**做完了就 focus close 写结论；做不动就 focus update 把卡点写进 stallNote 与 next**。别把已完成的条目挂着 —— 机器会以为它还在跑，最后按「没进展」把它停掉，人就只能看到一条 blocked。',
-    '6. 这一轮只做调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱。真正的改动由这些 auto 条目在后面的轮次里做，那时你会被自动叫起来继续。',
-    '7. **全程不要申请提权**：不要传 sandbox_permissions、不要 runas / UAC / 提权脚本。机器会话等不到人点「批准」，一轮会整轮卡死在那儿（2026-11-05 就这么卡了一轮）。真需要更高权限，就换一条不需要的做法，或者把卡点写进条目后停下。',
-    '8. 最后回一句：这轮看到什么、建了哪几条焦点（带 id）。',
-    '9. 如果这一轮不是一轮能做完的，用 create_goal 建一个原生「目的」（objective 写这一轮要交付什么，maxGoalRounds 建议 6-12），' +
-      '让这个会话自己接着往下跑到完成或明确受阻 —— 这就是 DSH 原生的长线开发；做到就 update_goal complete，绕不过就 update_goal blocked 并写清原因。',
+    '本轮按序做：',
+    '0. 先看机机页 origin=\'human\' 的条目（人写下的具体问题优先），做完写 conclusion。',
+    '1. 先调查再动手：项目代码与文档（给 file:line）、DSH 记忆（hindsight / engram / 历史会话 / 账本）、最近提交与相关条目；需要外部信息就查网络并给链接。',
+    '2. 压成计划清单：每项写「现状 / 缺口 / 这轮做什么 / 改哪些文件 / 怎么验」，判据要具体，别写空话。',
+    `3. 落成机机条目：focus open lane:'auto' direction:'${dir.id}' stall:'machine'，next / plan 写清；一次 ≤3 条，先 focus list 别重复建。不建 choice / clarify、不向人要东西（守则 26 / 30）；必须授权的动作就绕开，绕不过就停下写清。`,
+    '4. 确实没有值得做的，直说「这轮不用动」并给理由，别硬造。',
+    '5. 收口（守则 3 / 5）：继续 → 只追加 note；停下 → status=blocked + stallNote / next；收尾 → close + conclusion + artifact。只写 note 不改状态 = 空转。',
+    '6. 本轮只调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱；改动交给 auto 条目。',
+    '7. 不提权（不传 sandbox_permissions / 不 runas / 不 UAC）；绕不过就写进条目停下。',
+    '8. 回一句：这轮看到什么、建了哪几条（带 id）。',
+    '9. 一轮做不完用 create_goal 建原生目的（maxGoalRounds 6-12）；做到 update_goal complete，绕不过 blocked 写原因。',
   ].join('\n');
+}
+
+/**
+ * f-277：原生任务 prompt 的刷新判据。
+ *
+ * 宿主的 schedule 是「创建时把 prompt 存下来」的；插件以前只在时间表变化时重建
+ * （2026-11-06 实测 d-13 / d-14 的 prompt 里还是 15 条信条全文）。所以改守则、改文案
+ * 都不影响已建的任务 —— 优化永远看不出生效。
+ *
+ * 判据：catalog 行带 prompt → 与期望文本逐字比；不带 prompt（旧宿主）→ 只按我们记下的
+ * 字数判断（刷过一次就不再重复刷）。纯函数，便于单测。
+ */
+function nativePromptNeedsRefresh(dir, row, wantPrompt) {
+  const have = textOf(row && row.prompt);
+  const want = textOf(wantPrompt);
+  if (!want) return false;
+  if (have) return have !== want;
+  return Number((dir && dir.nativePromptChars) || 0) !== want.length;
+}
+
+/** f-277：把原生任务的 prompt 改成期望版本（只改 prompt，不动节奏）。 */
+async function refreshNativePrompt(svc, dir, wantPrompt) {
+  const id = textOf(dir && dir.nativeScheduleId);
+  const want = textOf(wantPrompt);
+  if (!id) return { ok: false, reason: 'no-native-schedule' };
+  if (!want) return { ok: false, reason: 'empty-prompt' };
+  if (!svc || typeof svc.catalog !== 'function') return { ok: false, reason: 'no-catalog-api' };
+  let row = null;
+  try {
+    const rows = await svc.catalog();
+    row = (Array.isArray(rows) ? rows : []).find((entry) => textOf(entry && entry.id) === id) || null;
+  } catch (error) {
+    return { ok: false, reason: `catalog:${errorText(error, 90)}` };
+  }
+  if (!row) return { ok: false, reason: 'schedule-gone' };
+  const have = textOf(row.prompt);
+  if (have === want) return { ok: true, skipped: 'same', chars: want.length };
+  if (typeof svc.edit !== 'function') return { ok: false, reason: 'no-edit-api' };
+  const actor = textOf(dir.hostSessionId);
+  // 宿主契约（dsh-schedule/lib/index.js edit）：{ id, action:'update', patch:{…} }；
+  // 老宿主是平铺字段。两种都试，都失败就保留旧 prompt（绝不动节奏）。
+  const attempts = [
+    { via: 'v2', call: () => svc.edit({ id, action: 'update', patch: { prompt: want } }, actor) },
+    { via: 'v1', call: () => svc.edit({ id, prompt: want }, actor) },
+  ];
+  const errors = [];
+  for (const attempt of attempts) {
+    try {
+      await attempt.call();
+      return { ok: true, refreshed: true, chars: want.length, from: have.length, via: attempt.via };
+    } catch (error) {
+      errors.push(`${attempt.via}:${errorText(error, 80)}`);
+    }
+  }
+  return { ok: false, reason: errors.join(' | ').slice(0, 220) };
 }
 
 function publicDirections(board, now = Date.now()) {
