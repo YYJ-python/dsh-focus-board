@@ -1623,6 +1623,13 @@ function autoMaintain(board, now = Date.now()) {
       });
   }
 
+  // 5) 大方向「评」：退役候选每小时留一次痕（10 分钟去重），只提示不自动退役（f-334）。
+  const retireLogged = logDirectionRetireCandidates(board, now);
+  if (retireLogged.length) {
+    report.retireCandidates = retireLogged.length;
+    report.changed = true;
+  }
+
   if (report.changed) {
     logAction(board, 'scheduler', 'auto-maintain', {
       secrets: report.secrets,
@@ -3987,9 +3994,18 @@ function setDirectionRetired(board, dir, wantRetired, now, actor = 'machine') {
       (it) => it.directionId === dir.id && ['open', 'doing', 'blocked'].includes(it.status),
     );
     if (openItems.length) {
+      // 交接清单要能直接照着做：id + 它自己写的下一步（没有就只给 id），最多列 8 条。
+      const detail = openItems
+        .slice(0, 8)
+        .map((it) => {
+          const hint = textOf(it.next);
+          return hint ? `${it.id}（${hint.slice(0, 40)}）` : it.id;
+        })
+        .join(' / ');
+      const more = openItems.length > 8 ? ` 等 ${openItems.length} 条` : '';
       return {
         ok: false,
-        text: `${dir.id} 还有 ${openItems.length} 条未收尾（${openItems.map((it) => it.id).join(' / ')}）：先 close / drop，或 focus update <id> direction=<另一条方向> 转交，再退役。`,
+        text: `${dir.id} 还有 ${openItems.length} 条未收尾：${detail}${more}。先 close / drop，或 focus update <id> direction=<另一条方向> 转交，再退役。`,
       };
     }
   }
@@ -9981,6 +9997,39 @@ function directionRetireSignal(dir, items, now = Date.now(), opts = {}) {
   };
 }
 
+// 退役候选留痕的去重窗口：同一条方向 10 分钟内只记一次，避免每小时维护刷出一堆重复动作。
+const RETIRE_CANDIDATE_LOG_GAP_MS = 10 * 60 * 1000;
+
+/**
+ * 每小时维护时把退役候选写进动作日志（f-334）——只提示，不自动退役。
+ *
+ * 去重靠 actions 里已有的记录，不往 board 上加新键：账本顶层新键不加进 saveSched 就会
+ * 读盘即丢（l-395 同一个坑）。纯函数，便于单测。
+ */
+function logDirectionRetireCandidates(board, now = Date.now()) {
+  const dirs = normalizeDirections(board && board.directions);
+  const items = board && Array.isArray(board.items) ? board.items : [];
+  const recent = ((board && board.actions) || []).filter(
+    (entry) => entry && entry.type === 'direction-retire-candidate' && now - Number(entry.at || 0) < RETIRE_CANDIDATE_LOG_GAP_MS,
+  );
+  const seen = new Set(recent.map((entry) => textOf(entry.directionId)));
+  const logged = [];
+  for (const dir of dirs) {
+    if (seen.has(dir.id)) continue;
+    const signal = directionRetireSignal(dir, items, now);
+    if (!signal.candidate) continue;
+    logAction(board, 'scheduler', 'direction-retire-candidate', {
+      directionId: dir.id,
+      title: dir.title,
+      idleDays: signal.idleDays,
+      closed: signal.closed,
+      reasons: signal.reasons.slice(0, 4).join(' / ').slice(0, 200),
+    });
+    logged.push(dir.id);
+  }
+  return logged;
+}
+
 /**
  * 大方向的每日汇报：成功/失败/受阻各多少、障碍点与矛盾点排前几、建议人做什么。
  * 全部从账本事实里算，不编数；没有的就不写。
@@ -10239,6 +10288,7 @@ function composeDirectionPrompt(dir, now, opts = {}) {
     '0. 先看机机页 origin=\'human\' 的条目（人写下的具体问题优先），做完写 conclusion。',
     '1. 先调查再动手：项目代码与文档（给 file:line）、DSH 记忆（hindsight / engram / 历史会话 / 账本）、最近提交与相关条目；需要外部信息就查网络并给链接。',
     '2. 压成计划清单：每项写「现状 / 缺口 / 这轮做什么 / 改哪些文件 / 怎么验」，判据要具体，别写空话。',
+    `2.5 自评：direction list 标可退役就先 close/drop 未收尾或转交（focus update <id> direction=<另一条>），再 focus direction mode=retire id=${dir.id}。`,
     `3. 落成机机条目：focus open lane:'auto' direction:'${dir.id}' stall:'machine'，next / plan 写清；一次 ≤3 条，先 focus list 别重复建。不建 choice / clarify、不向人要东西（守则 26 / 30）；必须授权的动作就绕开，绕不过就停下写清。`,
     '4. 确实没有值得做的，直说「这轮不用动」并给理由，别硬造。',
     '5. 收口（守则 3 / 5）：继续 → 只追加 note；停下 → status=blocked + stallNote / next；收尾 → close + conclusion + artifact。只写 note 不改状态 = 空转。',
