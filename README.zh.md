@@ -97,8 +97,12 @@ dsh plugin --profile web add dsh-focus-board
 
 | 工具 | 用途 |
 | --- | --- |
-| `focus` | `open` / `update` / `close` / `drop` / `list` / `review` / `decide` / `auto` / `brief` |
+| `focus` | `open` / `update` / `close` / `drop` / `list` / `review` / `decide` / `auto` / `brief` / `outline` |
 | `grant` | `list` / `check` / `upsert` / `remove` —— 回答「这类动作我可以做吗」 |
+
+「加到大纲 / 加一句语录」不走改代码：`focus action=outline sub=append`（等价 `POST /focus-board/outline/append`）
+把一条写进 `~/.dsh/focus-board/outline.md` 的 `## 灵魂` 或 `## 格言` 小节 —— 同名（去空白标点后）已存在就返回
+`existed` 不重复写，写前留 `.bak-<ts>`，`board.actions` 记 `outline-appended`。注入与面板读同一份文件。
 
 `grant` 只记凭据**在哪**（`env:NAME`、`file:/path#KEY`、`conv:SESSION`、`mem:ID`、
 `keychain:NAME`），不记值 —— 台账本身会被注入到每一次提示里。

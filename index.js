@@ -1891,9 +1891,35 @@ function syncDirectionNative(dirId) {
 }
 
 /**
- * 对账：人可能在「自动化任务」面板里把这条方向的原生任务删了。
- * 每 10 分钟比一次 catalog，删了就把 nativeScheduleId 清空、回退到焦点台自己的调度，
- * 否则那条方向会静默地再也不跑（比报错更糟）。
+ * 「原生任务的节奏」和「方向自己的时间表」是不是一致（f-145，2026-11-06）。
+ *
+ * 为什么需要：原生任务建好就固定节奏。方向后来改了时间表（或历史数据根本没有
+ * nativeTiming）时，`ensureNativeDirection` 不会自己跑 —— 只有「人保存一次时间表」
+ * 才会重排。于是 d-9 的原生任务停在「每天 00:30」，而方向写的是「每 60 分钟」，
+ * 一天只被叫醒一次（望月原话：「花儿都谢啦」）。
+ *
+ * 判据：active + enabled + 原生任务还在，但 `nativeTiming` 与当前 schedule 算出来的
+ * 节奏不一致 → 需要重排。纯函数（timingOf 可注入）便于单测。
+ */
+function nativeCadenceDrift(dirs, aliveIds, timingOf = nativeTimingOf) {
+  const alive = aliveIds instanceof Set ? aliveIds : new Set(Array.isArray(aliveIds) ? aliveIds : []);
+  const out = [];
+  for (const dir of Array.isArray(dirs) ? dirs : []) {
+    if (!dir || !dir.nativeScheduleId) continue;
+    if (!alive.has(dir.nativeScheduleId)) continue; // 任务已不在：走 gone 分支，不在这里重排
+    if (dir.status !== 'active' || !dir.enabled) continue;
+    const want = JSON.stringify(timingOf(dir.schedule));
+    if (textOf(dir.nativeTiming) === want) continue;
+    out.push({ id: dir.id, from: textOf(dir.nativeTiming) || '(空)', want });
+  }
+  return out;
+}
+
+/**
+ * 对账（每 10 分钟一次，读宿主那边的 schedule catalog）：
+ *   1) 人可能在「自动化任务」面板里把这条方向的原生任务删了 → 清掉 nativeScheduleId、
+ *      回退到焦点台自己的调度，否则那条方向会静默地再也不跑（比报错更糟）；
+ *   2) 「原生任务的节奏」和「方向自己的时间表」不一致 → 重排（见 nativeCadenceDrift）。
  */
 async function reconcileNativeSchedules() {
   const svc = scheduleService();
@@ -1915,7 +1941,29 @@ async function reconcileNativeSchedules() {
     saveBoard(board);
     logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
   }
-  return { ok: true, gone };
+  // 节奏对账：一次只重排一条，别在同一轮里打爆 schedule 服务；剩下的下一轮继续。
+  const drift = nativeCadenceDrift(dirs, alive);
+  if (drift.length) {
+    const target = drift[0];
+    let result = null;
+    try {
+      result = await ensureNativeDirection(target.id);
+    } catch (error) {
+      result = { ok: false, reason: String((error && error.message) || error) };
+    }
+    const after = loadBoard();
+    logAction(after, 'scheduler', 'direction-native-reschedule', {
+      directionId: target.id,
+      reason: '原生任务节奏与方向时间表不一致',
+      from: target.from,
+      want: target.want,
+      ok: Boolean(result && result.ok),
+      detail: textOf(result && (result.skipped || result.reason)).slice(0, 120),
+      pending: Math.max(0, drift.length - 1),
+    });
+    saveBoard(after);
+  }
+  return { ok: true, gone, drift };
 }
 
 /**
@@ -2949,6 +2997,150 @@ function sectionsOfOutline(outline) {
   };
 }
 
+/**
+ * 「加到大纲 / 加一句语录」的落地动作：往 outline.md 对应小节追加一条。
+ * 幂等（同名归一后已存在 → existed，不重复写）、写前留 .bak、留痕到 board.actions。
+ */
+const OUTLINE_SECTION_HEADINGS = {
+  creed: '## 灵魂（三条哲理，驱动每一条判断）',
+  maxim: '## 格言（随身带着的心态，判断歪了就看一眼）',
+};
+
+/** 名字比较用：去掉空白与常见标点，避免「物以类聚，人以群分」与「物以类聚人以群分」算两条。 */
+function outlineNameKey(text) {
+  return textOf(text).replace(/[\s，,。.、；;：:！!？?"'“”‘’「」『』（）()【】\-—_]/g, '');
+}
+
+/** 文件还没建时先落一份完整大纲（内容取当前代码里的兜底常量），再从它往后追加。 */
+function outlineSeedText() {
+  const creed = CREED.map((entry) => `**${entry.name}。** ${entry.line}\n判据：${entry.judge}`);
+  const maxims = MAXIMS.map((entry) => `- **${entry.name}。** ${entry.line}`);
+  return [
+    '# 焦点台大纲（DSH 级 · 跨工作空间）',
+    '',
+    '> 这份大纲服务整个 DSH，不属于任何一个阵列；换工作区也是同一份。与各仓的 AI_GUARD 无关。',
+    '',
+    OUTLINE_SECTION_HEADINGS.creed,
+    '',
+    creed.join('\n\n'),
+    '',
+    OUTLINE_SECTION_HEADINGS.maxim,
+    '',
+    maxims.join('\n'),
+    '',
+  ].join('\n');
+}
+
+function appendOutlineEntry(input = {}) {
+  const section = textOf(input.section) === 'creed' ? 'creed' : 'maxim';
+  const name = textOf(input.name).slice(0, 200);
+  const line = textOf(input.line).slice(0, 4000);
+  const judge = textOf(input.judge).slice(0, 4000);
+  const source = textOf(input.source).slice(0, 400);
+  if (!name) return { ok: false, error: '缺少 name：追加一条至少要给它一个名字' };
+  const full = OUTLINE_GLOBAL();
+  let original = '';
+  try {
+    original = fs.readFileSync(full, 'utf8');
+  } catch {
+    original = '';
+  }
+  let text = original.trim() ? original : outlineSeedText();
+  const key = outlineNameKey(name);
+  const parsedNow = parseOutlineSections(text);
+  const existing = section === 'creed' ? parsedNow.creed : parsedNow.maxims;
+  if (existing.some((entry) => outlineNameKey(entry.name) === key)) {
+    return { ok: true, existed: true, section, name, path: '~/.dsh/focus-board/outline.md' };
+  }
+  const lines = text.split(/\r?\n/);
+  const heading = section === 'creed' ? /^##\s*灵魂/ : /^##\s*格言/;
+  let start = lines.findIndex((ln) => heading.test(ln.trim()));
+  if (start < 0) {
+    lines.push('', OUTLINE_SECTION_HEADINGS[section], '');
+    start = lines.length - 2;
+  }
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i].trim())) {
+      end = i;
+      break;
+    }
+  }
+  // 插到该小节最后一个非空行之后：先回退掉尾部空行，避免在节尾堆出一串空白。
+  let insertAt = end;
+  while (insertAt > start + 1 && !lines[insertAt - 1].trim()) insertAt -= 1;
+  const block =
+    section === 'creed'
+      ? [`**${name}。** ${line}`.trimEnd(), `判据：${judge}`]
+      : [`- **${name}。** ${line}`.trimEnd()];
+  const head = lines.slice(0, insertAt);
+  const tail = lines.slice(end);
+  const nextText = [...head, '', ...block, ...(tail.length ? ['', ...tail] : [])].join('\n');
+  try {
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    if (original.trim()) fs.copyFileSync(full, `${full}.bak-${Date.now()}`);
+    fs.writeFileSync(full, nextText.endsWith('\n') ? nextText : `${nextText}\n`, 'utf8');
+  } catch (error) {
+    return { ok: false, error: String((error && error.message) || error) };
+  }
+  try {
+    const board = loadBoard();
+    logAction(board, 'machine', 'outline-appended', { section, name, source });
+    saveBoard(board);
+  } catch {
+    /* 留痕失败不影响落库本身 */
+  }
+  return { ok: true, existed: false, section, name, path: '~/.dsh/focus-board/outline.md' };
+}
+
+/** focus action=outline：sub=append 追加一句；其余等同 brief。 */
+function outlineAction(args) {
+  const sub = textOf(args && (args.sub || args.mode)) || 'brief';
+  if (sub !== 'append') return briefAction();
+  const res = appendOutlineEntry(args);
+  if (!res.ok) return { ok: false, text: `追加失败：${res.error}` };
+  const label = res.section === 'creed' ? '灵魂' : '格言';
+  if (res.existed) return { ok: true, text: `${label}里已经有「${res.name}」（归一后同名），没有重复写。` };
+  return { ok: true, text: `已追加到${label}：「${res.name}」（写前留了 .bak，留痕 outline-appended）` };
+}
+
+/**
+ * 文件 vs 注入的漂移：面板顶部与 focus brief 共用一份判据（f-156）。
+ * - fallbackSections：这一节文件里没有，注入用的是代码兜底；
+ * - missingInFile：代码兜底里有、文件里找不到（文件被删了半节时，这些条目会从注入里消失）。
+ */
+function outlineDriftOf(text) {
+  const parsed = parseOutlineSections(text || '');
+  const missingInFile = [
+    ...CREED.filter((c) => !parsed.creed.some((e) => outlineNameKey(e.name) === outlineNameKey(c.name))).map(
+      (c) => `灵魂：${c.name}`,
+    ),
+    ...MAXIMS.filter((m) => !parsed.maxims.some((e) => outlineNameKey(e.name) === outlineNameKey(m.name))).map(
+      (m) => `格言：${m.name}`,
+    ),
+  ];
+  const fallbackSections = [];
+  if (!parsed.creed.length) fallbackSections.push('creed');
+  if (!parsed.maxims.length) fallbackSections.push('maxims');
+  return {
+    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    fallbackSections,
+    missingInFile,
+    counts: { creed: parsed.creed.length || CREED.length, maxims: parsed.maxims.length || MAXIMS.length },
+  };
+}
+
+/** brief 尾部的漂移提示：只有真漂移才写，正常时一个字都不加。 */
+function driftNoteOf(outline) {
+  if (!outline) return '';
+  const drift = outlineDriftOf(outline.raw || '');
+  if (drift.fromFile && !drift.missingInFile.length) return '';
+  const parts = [];
+  if (drift.fallbackSections.length) parts.push(`文件缺节（${drift.fallbackSections.join('/')}），注入用的是代码兜底`);
+  if (drift.missingInFile.length) parts.push(`文件里找不到这些旧条目：${drift.missingInFile.slice(0, 6).join('、')}`);
+  return `\n[大纲漂移] ${parts.join('；')}。改大纲请走 focus action=outline sub=append 或面板「追加一句」。`;
+}
+
 /** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
 function creedBlock(sections) {
   const entries = sections || outlineSectionEntries();
@@ -2984,7 +3176,7 @@ function briefAction() {
       text: '没有找到项目大纲。建议让望月建 docs/项目大纲.md（五段：目标 / 原则 / 禁区 / 当前阶段 / 成功标准），或直接用 AI_GUARD.md 充当；建好我再读。',
     };
   }
-  return { ok: true, text: outlineDigest(outline) };
+  return { ok: true, text: outlineDigest(outline) + driftNoteOf(outline) };
 }
 
 /** 大方向的置信度到这条线、且工作空间可用，就自动采纳（人只做刹车）。 */
@@ -3187,10 +3379,12 @@ function runAction(args, sessionId) {
       return autoAction(board, now);
     case 'brief':
       return briefAction();
+    case 'outline':
+      return outlineAction(args);
     case 'direction':
       return directionAction(board, args, sessionId, now);
     default:
-      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / direction。` };
+      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / outline / direction。` };
   }
 }
 
@@ -3202,7 +3396,7 @@ const TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'direction'],
+        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction'],
         description:
           'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）。',
       },
@@ -5956,6 +6150,7 @@ function outlinePayload() {
     creed,
     maxims,
     sectionsFromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    drift: outlineDriftOf(text),
     source: '焦点台大纲（DSH 级 · 跨工作空间 · 不依赖 AI_GUARD）',
   };
 }
@@ -5980,6 +6175,21 @@ async function outlineRoute(req, res) {
     return sendJson(res, 500, { error: String((error && error.message) || error) });
   }
   return sendJson(res, 200, outlinePayload());
+}
+
+/** POST /focus-board/outline/append：追加一句（幂等、写前备份、留痕）。 */
+async function outlineAppendRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const out = appendOutlineEntry(body || {});
+  if (!out.ok) return sendJson(res, 400, { error: out.error || 'append failed' });
+  return sendJson(res, 200, { ...outlinePayload(), append: out });
 }
 
 /* ------------------------------------------------------------------ */
@@ -8154,6 +8364,14 @@ function isSystemishText(text) {
   );
 }
 
+/**
+ * 「加到大纲 / 加一句语录 / 大纲里再加一条」——这类话的目标不是业务改动，而是落一条到
+ * DSH 级大纲（d-9）。命中它时条目 next 直接指向幂等的 outline append，机器不用每轮重新推导。
+ * 故意只收明确的说法，避免把「再加一条规则」这类普通需求劫走。
+ */
+const OUTLINE_APPEND_RE =
+  /加到大纲|加入大纲|进大纲|写进大纲|记进大纲|大纲(里|中)(再)?(加|新增)|加一句语录|加条语录|再加一条[^\n。]{0,12}(格言|语录|哲理|灵魂)/;
+
 /** 一条会话尾部里「人自己发的」提示词（带 seq 与时间）。 */
 function humanPromptsOf(sessionId, sinceSeq) {
   const file = sessionFiles().get(sessionId);
@@ -8257,6 +8475,16 @@ function intakeScan(board, now = Date.now()) {
             digest,
           });
           if (!item) continue;
+          if (OUTLINE_APPEND_RE.test(segment)) {
+            // 不做「猜名字」：保留原话，让机器轮按口径解析后走 append（幂等，重复说也不会写两遍）。
+            item.outlineAppend = { raw: textOf(prompt.text).slice(0, 2000) };
+            item.next = '从原话解析出 {section, name, line, judge}（带「判据/因为」进灵魂，否则格言），调用 focus action=outline sub=append；同名归一后已存在会返回 existed 且不写；落库后回读 outline.md 与 /focus-board/outline 的条数。';
+            item.plan = [
+              { title: '从原话解析条目（灵魂 vs 格言）', state: 'todo' },
+              { title: 'focus action=outline sub=append（幂等+留痕）', state: 'todo' },
+              { title: '回读文件与 payload 条数', state: 'todo' },
+            ];
+          }
           hashes = [...hashes, hash].slice(-INTAKE_HASH_MAX);
           openByDirection.set(hit.dir.id, Number(openByDirection.get(hit.dir.id) || 0) + 1);
           created.push({
@@ -8324,6 +8552,10 @@ function normalizeDirections(raw) {
       acceptedAt: Number(entry.acceptedAt || 0),
       // 原生「自动化任务」的 id：有它就说明这条方向的周期唤醒交给宿主了（焦点台不再自己排）。
       nativeScheduleId: textOf(entry.nativeScheduleId),
+      // 建原生任务时用的时间表指纹（f-145）：**必须落盘再读回来**。以前这里没保留它，
+      // loadBoard 每次都把它丢掉，于是对账永远看到「空」：既判不出节奏漂移，也会让
+      // 每次保存时间表都删旧建新（d-9 就停在 daily 00:30 一天只跑一次）。
+      nativeTiming: textOf(entry.nativeTiming).slice(0, 200),
       enabled: entry.enabled !== false && textOf(entry.status) !== 'proposed',
       schedule: normalizeDirectionSchedule(entry.schedule),
       // 工作空间（必填）：机器会话的 cwd。hostSessionCwd 记录「建会话时用的是哪个目录」，
@@ -9999,6 +10231,7 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/grant`, handler: grantRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/habit`, handler: habitRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/outline`, handler: outlineRoute }));
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/outline/append`, handler: outlineAppendRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee`, handler: giteeRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/secrets`, handler: secretsRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));

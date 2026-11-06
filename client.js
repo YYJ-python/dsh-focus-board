@@ -229,6 +229,21 @@ if (!window.__dshFocusBoardBooted) {
       }
     }
 
+    /** 一句追加：幂等（同名不重复写）、写前备份、留痕 —— 口径在后端 appendOutlineEntry。 */
+    async function postOutlineAppend(payload) {
+      try {
+        const response = await fetch(`${API}outline/append`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!response.ok) return null;
+        return await response.json();
+      } catch {
+        return null;
+      }
+    }
+
     /** The prompt handed to the user: no auto-submit, they press Enter. */
     function continuePrompt(item) {
       const next = item.next || item.conclusion || '先 focus list 核对账本，再决定下一步';
@@ -3109,6 +3124,11 @@ function useBoard() {
       const [data, setData] = React.useState(null);
       const [text, setText] = React.useState(null);
       const [notice, setNotice] = React.useState('');
+      const [appendSection, setAppendSection] = React.useState('maxim');
+      const [appendName, setAppendName] = React.useState('');
+      const [appendLine, setAppendLine] = React.useState('');
+      const [appendJudge, setAppendJudge] = React.useState('');
+      const [appendBusy, setAppendBusy] = React.useState(false);
       const timerRef = React.useRef(null);
       const say = (t) => {
         setNotice(t);
@@ -3129,6 +3149,40 @@ function useBoard() {
         const next = await postOutline(text == null ? '' : text);
         if (next) { setData(next); setText(next.text || ''); say(`已保存到 ${next.path}（${next.chars} 字）`); }
         else say('保存失败');
+      };
+
+      const pickStyle = {
+        padding: '6px 8px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        borderRadius: 8,
+        background: 'var(--dsw-alias-bg-base)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontFamily: 'inherit',
+        fontSize: 12,
+        boxSizing: 'border-box',
+      };
+
+      /** 一句追加：同名幂等、写前备份由后端保证；成功后直接用返回的整篇刷新面板。 */
+      const submitAppend = async () => {
+        const name = appendName.trim();
+        if (!name) { say('先填一个名字（一句语录的正文或标题）'); return; }
+        setAppendBusy(true);
+        const next = await postOutlineAppend({
+          section: appendSection,
+          name,
+          line: appendLine.trim(),
+          judge: appendJudge.trim(),
+          source: 'panel',
+        });
+        setAppendBusy(false);
+        if (!next) { say('追加失败：宿主可能还没载入新路由（需要一次重载）'); return; }
+        const existed = next.append && next.append.existed;
+        say(existed ? '这句已经在里面了，没有重复写' : '已追加（写前留了 .bak，留痕 outline-appended）');
+        setAppendName('');
+        setAppendLine('');
+        setAppendJudge('');
+        setData(next);
+        setText(next.text || '');
       };
 
       const creed = (data && Array.isArray(data.creed) ? data.creed : []);
@@ -3199,6 +3253,22 @@ function useBoard() {
               ),
             )
           : null,
+        data && data.drift && (!data.drift.fromFile || (data.drift.missingInFile || []).length)
+          ? h(
+              'div',
+              {
+                style: {
+                  padding: '8px 10px',
+                  borderRadius: 8,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                  fontSize: 12,
+                  lineHeight: '18px',
+                },
+              },
+              `⚠ 大纲漂移：${(data.drift.fallbackSections || []).length ? `文件缺节（${data.drift.fallbackSections.join(' / ')}），注入用的是代码兜底；` : ''}${(data.drift.missingInFile || []).length ? `文件里找不到这些旧条目：${data.drift.missingInFile.slice(0, 6).join('、')}。` : ''}`,
+            )
+          : null,
         h(
           'div',
           { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' } },
@@ -3212,6 +3282,51 @@ function useBoard() {
             : '读取中…',
         ),
         notice !== '' ? h('div', { style: { color: 'var(--dsw-alias-brand-primary)' } }, notice) : null,
+        h(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+          h(
+            'span',
+            { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12, fontWeight: 600 } },
+            '追加一句',
+          ),
+          h(
+            'select',
+            { value: appendSection, onChange: (event) => setAppendSection(event.target.value), style: pickStyle },
+            h('option', { value: 'maxim' }, '格言'),
+            h('option', { value: 'creed' }, '灵魂'),
+          ),
+          h('input', {
+            value: appendName,
+            onChange: (event) => setAppendName(event.target.value),
+            placeholder: '名字（如 欲速则不达）',
+            style: { ...pickStyle, width: 170 },
+          }),
+          h('input', {
+            value: appendLine,
+            onChange: (event) => setAppendLine(event.target.value),
+            placeholder: '一句说明（可空）',
+            style: { ...pickStyle, flex: '1 1 200px' },
+          }),
+          appendSection === 'creed'
+            ? h('input', {
+                value: appendJudge,
+                onChange: (event) => setAppendJudge(event.target.value),
+                placeholder: '判据（灵魂用）',
+                style: { ...pickStyle, flex: '1 1 180px' },
+              })
+            : null,
+          h(
+            'button',
+            {
+              type: 'button',
+              disabled: appendBusy,
+              onClick: submitAppend,
+              style: { ...BUTTON_STYLE, border: '1px solid var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-brand-primary)', fontWeight: 600 },
+            },
+            appendBusy ? '写入中…' : '追加',
+          ),
+        ),
         h('textarea', {
           value: text == null ? '' : text,
           rows: 18,
@@ -6182,10 +6297,10 @@ function useBoard() {
       // 工作空间：机器的会话就在这个目录里跑命令，必填。
       const [cwd, setCwd] = React.useState('');
       const [workspaces, setWorkspaces] = React.useState([]);
-      const [type, setType] = React.useState('daily');
+      const [type, setType] = React.useState('interval');
       const [time, setTime] = React.useState('00:00');
       const [weekdays, setWeekdays] = React.useState([1]);
-      const [intervalMin, setIntervalMin] = React.useState(180);
+      const [intervalMin, setIntervalMin] = React.useState(60);
       const [busy, setBusy] = React.useState(false);
       const [runsOf, setRunsOf] = React.useState('');
       const [traceOf, setTraceOf] = React.useState('');
@@ -6234,10 +6349,10 @@ function useBoard() {
         // 默认就给第一个候选（阵列工作区）：它的属主是我自己，shell 起得来。
         setCwd((workspaces[0] && workspaces[0].path) || '');
         setTags('');
-        setType('daily');
+        setType('interval');
         setTime('00:00');
         setWeekdays([1]);
-        setIntervalMin(180);
+        setIntervalMin(60);
       };
       const startEdit = (dir) => {
         setMode(dir.id);
@@ -6245,10 +6360,10 @@ function useBoard() {
         setPrompt(dir.prompt || '');
         setCwd(dir.cwd || '');
         setTags(Array.isArray(dir.tags) ? dir.tags.join('，') : '');
-        setType((dir.schedule && dir.schedule.type) || 'daily');
+        setType((dir.schedule && dir.schedule.type) || 'interval');
         setTime((dir.schedule && dir.schedule.time) || '00:00');
         setWeekdays((dir.schedule && dir.schedule.weekdays) || [1]);
-        setIntervalMin((dir.schedule && dir.schedule.intervalMin) || 180);
+        setIntervalMin((dir.schedule && dir.schedule.intervalMin) || 60);
       };
 
       const save = async () => {
@@ -6458,7 +6573,7 @@ function useBoard() {
                 min: 30,
                 max: 1440,
                 value: intervalMin,
-                onChange: (event) => setIntervalMin(Number(event.target.value) || 180),
+                onChange: (event) => setIntervalMin(Number(event.target.value) || 60),
                 style: {
                   width: 90,
                   padding: '4px 6px',
@@ -6931,7 +7046,7 @@ function useBoard() {
         h(DirBriefCard, { brief: board && board.dirBrief }),
         list.length
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
-          : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，设成每天 00:00。'),
+          : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，默认每 60 分钟（可改；机器车道要一天醒 24 次，不是醒一次）。'),
       );
     }
 
