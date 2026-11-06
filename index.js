@@ -3605,7 +3605,7 @@ function driftNoteOf(outline) {
 }
 
 /** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
-function creedBlock(sections) {
+function creedBlock(sections, opts = {}) {
   const entries = sections || outlineSectionEntries();
   // 一份扁平清单：不再有「灵魂 = 高级、格言 = 心态」这种机器自己编的等级。
   // 顺序 = 文件里的顺序 = 加入顺序，谁都能再来一条。
@@ -3626,12 +3626,28 @@ function creedBlock(sections) {
     (entry, index) => `${index + 1}. ${entry.name}${entry.line ? `：${entry.line}` : ''}`,
   );
   const mottos = (entries.mottos || []).map((entry) => `【${entry.name}】\n${entry.body}`).join('\n\n');
+  const auth = [
+    '【授权现状（2026-11-06 望月放开）】生产部署已从「必须人发话」移出：可核对、可回滚、可追责三条齐，就直接部署并自己回读结果；',
+    '生产库写 / push·tag / 花钱 仍然只按授权台账走，别越界。',
+  ];
+  // 紧凑版（f-223）：第 2 轮以后只留「必须每次都看见的那几条」+ 授权现状，15 条全文与引文
+  // 留在 outline.md 里按需查。实测：全文 1293 字，占一条机器轮次提示词 82% —— 每 3 分钟
+  // 一轮、每条都带一遍，成本高而边际收益低；但授权现状与「机不找人」必须每轮可见。
+  if (opts && opts.compact) {
+    return [
+      `【焦点台守则（共 ${all.length} 条，全文见 ~/.dsh/focus-board/outline.md）】本轮只需守这几条：`,
+      '① 机不找人：不请示、不建选择题、不把「等人回话」当推进条件；',
+      '② 不猜凭据值、不回显密钥、不把密钥写进任何文件；',
+      '③ 写操作走有审计的通道；生产库写 / push·tag / 花钱按授权台账，能绕就绕；',
+      '④ 交付必须带证据（文件:行 / 命令输出 / SQL 结果）；同一个坑第二次出现要沉淀成机制。',
+      ...auth,
+    ].join('\n');
+  }
   return [
     `【焦点台信条（共 ${all.length} 条 · 一次性全给，不分等级）】交付与收尾前逐条过；任何一条过不去就不算干完：`,
     ...rows,
     '',
-    '【授权现状（2026-11-06 望月放开）】生产部署已从「必须人发话」移出：可核对、可回滚、可追责三条齐，就直接部署并自己回读结果；',
-    '生产库写 / push·tag / 花钱 仍然只按授权台账走，别越界。',
+    ...auth,
     ...(mottos ? ['', '【整段引文（当判断变形时看这一段）】', mottos] : []),
   ].join('\n');
 }
@@ -4173,14 +4189,17 @@ function clarifyPrompt(item) {
 /** 机器干的活才需要那份说明书：现状、步骤、卡点、本轮交付要求。 */
 function machinePrompt(item) {
   const steps = Array.isArray(item.plan) ? item.plan : [];
+  const round = Number(item.rounds || 0) + 1;
+  // 首轮给信条全文（第一次接手最需要），后续轮次用紧凑守则：实测全文占提示词 82%，
+  // 而每轮都重述一遍的边际收益很低（f-223 望月问「必须每次带吗」）。
+  const lines = [creedBlock(undefined, { compact: round > 1 }), ``];
+  lines.push(`继续推进焦点台条目 ${item.id}「${item.title}」。`);
+  const intent = textOf(item.intent);
+  if (intent) lines.push(`初衷：${intent}`);
   const current =
     steps.find((step) => step.state === 'doing') ||
     steps.find((step) => step.state === 'blocked') ||
     steps.find((step) => step.state === 'todo');
-  const lines = [creedBlock(), ``];
-  lines.push(`继续推进焦点台条目 ${item.id}「${item.title}」。`);
-  const intent = textOf(item.intent);
-  if (intent) lines.push(`初衷：${intent}`);
   if (current) {
     const progress = planProgress(item.plan);
     if (progress.total > 0) lines.push(`步骤：${progress.done}/${progress.total} 已完成，当前「${current.title}」`);
@@ -8782,6 +8801,10 @@ function matchDirection(dirs, text) {
 function createIntakeItem(board, dir, text, via, now, sessionId, extra = {}) {
   const ask = textOf(text).trim().slice(0, 1200);
   if (!ask) return null;
+  // 最后一道闸：机器会话（方向会话 / 载体 / 子代理）里的话永远不是人的诉求。
+  // 放在**建条目这一处**，不管来的哪条扫描路径都拦得住（2026-11-06：扫描循环里拦过一次，
+  // 但子代理那两句还是漏成了 f-224/f-227/f-230/f-231）。
+  if (isMachineSession(sessionId)) return null;
   const full = textOf(extra.fullText).slice(0, 1200);
   const digest = textOf(extra.digest).slice(0, 600);
   board.seq = Number(board.seq || 0) + 1;
@@ -8880,6 +8903,25 @@ function isBackgroundJobNotice(text) {
   return BACKGROUND_JOB_NOTICE_RES.some((re) => re.test(t));
 }
 
+/**
+ * 子代理（subagent）的完成通知也不是人的诉求（f-224/f-227 实测被收成机机条目）：
+ *   Agent 1789284b-… sent a message: … 结果 JSON 已写入 …/focus-board/subagents/s-f-201-4.json（status=done）
+ *   产物：C:/Users/…/focus-board/subagents/s-f-221-1.json（status=done）
+ * 判据收窄到「开头就是通知形状」或「开头是产物/结果 + 里面是 subagents 路径」，
+ * 人在讨论这些文件（例如「这个产物是什么意思」）不会被吞。
+ */
+const SUBAGENT_NOTICE_RES = [
+  /^Agent\s+[0-9a-f][0-9a-f-]{15,}\s+sent a message:/i,
+  /^(结果 JSON 已写入|结果已写入|产物：|output:)\s*[^\n]*focus-board[\/\\]subagents[\/\\]/i,
+  /^s-f-[0-9a-z-]+\s+(完成|done)/i,
+];
+
+function isSubagentNotice(text) {
+  const t = stripSystemEnvelope(text);
+  if (!t) return false;
+  return SUBAGENT_NOTICE_RES.some((re) => re.test(t));
+}
+
 /** 是不是「人自己说的那句」：插件注入、运行时上下文、系统提示都不算。 */
 function isHumanPromptText(text) {
   const t = stripSystemEnvelope(text);
@@ -8888,6 +8930,7 @@ function isHumanPromptText(text) {
   if (/^【(大方向|焦点台|机机|人工)/.test(t)) return false;
   if (/^The working directory changed/.test(t)) return false;
   if (isBackgroundJobNotice(t)) return false;
+  if (isSubagentNotice(t)) return false;
   if (t.includes('## 焦点台') || t.includes('协作偏好')) return false;
   // DSH 原生「自动化任务」投递过来的提醒，长这样（f-113 实测被当成人的原话收进 unmatched，
   // 结果是 AI 拿自己发出的提醒当素材去归纳，越归纳越像自己）：
@@ -8909,7 +8952,8 @@ function isSystemishText(text) {
     PLUGIN_MARKS.some((mark) => t.includes(mark)) ||
     /^\[(SCHEDULE REMINDER|自动推进)[^\]\n]*\]/i.test(t) ||
     /^The working directory changed/.test(t) ||
-    isBackgroundJobNotice(t)
+    isBackgroundJobNotice(t) ||
+    isSubagentNotice(t)
   );
 }
 
@@ -11123,7 +11167,16 @@ async function schedRoute(req, res) {
     const item = boardNow.items.find((entry) => entry.id === textOf(request.itemId));
     if (!item) return sendJson(res, 400, { error: 'unknown item', itemId: textOf(request.itemId) });
     const fanout = await dispatchItemFanout(boardNow, item);
-    return sendJson(res, 200, { fanoutAuto: { itemId: item.id, okCount: fanout.okCount, dispatched: fanout.dispatched } });
+    return sendJson(res, 200, {
+      fanoutAuto: {
+        itemId: item.id,
+        okCount: fanout.okCount,
+        reason: fanout.reason || '',
+        conflicts: fanout.conflicts || [],
+        undeclared: fanout.undeclared || [],
+        dispatched: fanout.dispatched,
+      },
+    });
   }
   if (body && body.setFanout) {
     const request = body.setFanout && typeof body.setFanout === 'object' ? body.setFanout : {};
