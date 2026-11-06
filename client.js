@@ -1557,10 +1557,19 @@ function useBoard() {
     function useJobRunner(props, items, setBoard, say) {
       const itemsRef = React.useRef(items);
       itemsRef.current = items;
+      // 回调一律走 ref：面板每 5 秒轮询一次会重渲染，若把 props / say 放进 effect deps，
+      // 15 秒定时器会被反复重置、永远轮不到触发（2026-11-06 抽共享执行器时查到）。
+      const propsRef = React.useRef(props);
+      propsRef.current = props;
+      const setBoardRef = React.useRef(setBoard);
+      setBoardRef.current = setBoard;
+      const sayRef = React.useRef(say);
+      sayRef.current = say;
       React.useEffect(() => {
         const timer = setInterval(async () => {
           if (RUNNER_BUSY) return;
           RUNNER_BUSY = true;
+          const props = propsRef.current;
           try {
             const response = await fetch(`${API}sched`);
             if (!response.ok) return;
@@ -1609,7 +1618,7 @@ function useBoard() {
               diag({ event: 'runner-direction', job: job.id, direction: job.directionId, target });
               await sendIntoSession(props, { sendSessionId: target }, text);
               await report('done', 'direction');
-              say(`大方向已发起：「${(dir && dir.title) || job.directionId}」`);
+              sayRef.current(`大方向已发起：「${(dir && dir.title) || job.directionId}」`);
               return;
             }
             // 机机：大方向派出来的活。条目在 board.machine（人的 open 里没有它），
@@ -1625,7 +1634,7 @@ function useBoard() {
               diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round });
               await sendIntoSession(props, { sendSessionId: target.sessionId }, text);
               await report('done', 'auto');
-              say(`机机推进：${target.id}「${target.title}」第 ${job.round || 1} 轮`);
+              sayRef.current(`机机推进：${target.id}「${target.title}」第 ${job.round || 1} 轮`);
               return;
             }
             const item = itemsRef.current.find((row) => row.id === job.itemId);
@@ -1642,9 +1651,9 @@ function useBoard() {
               diag({ event: 'runner-rejudge', job: job.id, item: item.id });
               await sendIntoSession(props, item, text);
               const next = await postItem({ id: item.id, lastJudgeAt: Date.now() });
-              if (next) setBoard(next);
+              if (next) setBoardRef.current(next);
               await report('done', 'rejudge');
-              say(`自动重新判断已发出：「${item.id}」`);
+              sayRef.current(`自动重新判断已发出：「${item.id}」`);
               return;
             }
             if (job.kind === 'send') {
@@ -1659,7 +1668,7 @@ function useBoard() {
           }
         }, 15000);
         return () => clearInterval(timer);
-      }, [props, setBoard, say]);
+      }, []);
     }
 
     function FocusStrip(props) {
@@ -7135,6 +7144,10 @@ function useBoard() {
         }
       }
       const items = ordered.map((row) => row.item);
+      // f-52：面板不再自带第二条执行器 —— 与条带共用同一个（模块级 busy + 过滤 executor==='host'
+      // + stale 出队）。否则两处各拿 cfg.jobs[0]：会双发同一条提示词，还会把宿主的 auto 任务
+      // 误报 dropped，把机机条目一路判死（2026-11-06 抽查确认第二条还在）。
+      useJobRunner(props, items, setBoard, say);
       const depthOf = (id) => {
         const row = ordered.find((entry) => entry.item.id === id);
         return row ? row.depth : 0;
@@ -7241,7 +7254,6 @@ function useBoard() {
        * 客户端不自己判断要不要触发 —— 这样既不会自激循环，也能一眼看清队列。
        */
       const [sched, setSched] = React.useState(null);
-      const schedBusyRef = React.useRef(false);
 
       const loadSched = async () => {
         try {
@@ -7272,53 +7284,6 @@ function useBoard() {
         }
       };
 
-      const reportJob = async (jobId, result, note) => {
-        try {
-          await fetch(`${API}sched`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ report: true, jobId, result, note }),
-          });
-        } catch {
-          /* 回报失败下一轮会重来 */
-        }
-      };
-
-      // 每 15 秒取一次队列，一轮只执行 1 条，执行完必须回报（否则宿主会一直挂着它）
-      React.useEffect(() => {
-        const timer = setInterval(async () => {
-          if (schedBusyRef.current) return;
-          schedBusyRef.current = true;
-          try {
-            const response = await fetch(`${API}sched`);
-            if (!response.ok) return;
-            const data = await response.json();
-            const cfg = (data && data.cfg) || {};
-            setSched(cfg);
-            const job = (cfg.jobs || [])[0];
-            if (!job || !cfg.enabled) return;
-            const item = items.find((row) => row.id === job.itemId);
-            if (!item) { await reportJob(job.id, 'dropped', '账本里没这条了'); return; }
-            const target = sessionOf(item);
-            if (!target) { await reportJob(job.id, 'skipped', '没有会话归属'); return; }
-            if (target === props.sessionId) { await reportJob(job.id, 'skipped', '目标是当前会话（防自激）'); return; }
-            if (job.kind === 'rejudge') {
-              diag({ event: 'sched-rejudge', id: item.id, job: job.id });
-              await rejudge(item);
-              await reportJob(job.id, 'done', 'rejudge');
-            } else if (job.kind === 'send') {
-              diag({ event: 'sched-send', id: item.id, job: job.id });
-              startLoopFor(props, item, say);
-              await reportJob(job.id, 'done', 'send');
-            } else {
-              await reportJob(job.id, 'skipped', `未知动作 ${job.kind}`);
-            }
-          } finally {
-            schedBusyRef.current = false;
-          }
-        }, 15000);
-        return () => clearInterval(timer);
-      }, [items, props.sessionId]);
 
       const rejudge = (entry) =>
         runOp(entry, '重新判断', async () => {
