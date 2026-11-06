@@ -11899,9 +11899,12 @@ async function schedRoute(req, res) {
     // 客户端执行 direction 任务时要用到这里的目标会话与标题，所以随队列一起下发。
     const cfgNow = schedCfg(board);
     const pending = Array.isArray(board.sched && board.sched.jobs) ? board.sched.jobs.length : 0;
+    // f-262：把「方向是否被全关」摊到 /sched 上，面板与 curl 都能一眼看到。
+    const dirStall = directionsStalled(board, Date.now());
     return sendJson(res, 200, {
       cfg: cfgNow,
       directions: publicDirections(board),
+      directionStall: { paused: dirStall.stalled, active: dirStall.active, enabled: dirStall.enabled },
       // f-250：关门判据——暂停后队列清空才算 drain 完，此时重启/关机不会丢活。
       queue: { pending, drainReady: cfgNow.enabled === false && pending === 0 },
       // f-251：机器车道窗口（默认全天）与「此刻是否在窗口内」，面板与 curl 共用。
