@@ -1968,7 +1968,13 @@ async function labelMachineSession(controller, sessionId, title) {
   if (textOf(labels[sessionId]) === title) return false;
   try {
     await controller.rename({ sessionId, title });
-  } catch {
+  } catch (error) {
+    // 失败要留痕：静默吞掉会让人以为「名字没生效」是玄学（rename 要求会话能被 resume）。
+    logAction(loadBoard(), 'machine', 'machine-session-label-failed', {
+      sessionId,
+      title,
+      error: String((error && (error.message || error.code)) || error).slice(0, 160),
+    });
     return false;
   }
   labels[sessionId] = title;
