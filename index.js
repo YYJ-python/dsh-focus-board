@@ -8576,10 +8576,19 @@ const AUTO_PER_DAY = 60;
 // 一条大方向手头积压太多活就不再派新的：不然每 6 小时一轮、每轮 3 条，
 // 队列会越堆越长，机器反而哪条都推不动（背压）。
 const AUTO_ITEMS_PER_DIRECTION = 6;
+// f-225/f-236：机机车道每小时最多发 12 轮（跨条目合计）。原来只有「每 tick 最多 2 条」+
+// 「每日 240」，等于每小时能发 240；用户实测体感是「太多太频繁」。
+const MACHINE_PER_HOUR = 12;
 const AUTO_GAP_MIN = 8;
 // f-147：快车道的间隔（人提的 / dependency-boost 的条目）。设计与注释都写「3 分钟一轮」，
 // 代码里曾写成 0.5 分钟 → 同一焦点 1 分钟被派两轮，白烧一个 agent turn。
 const AUTO_FAST_GAP_MIN = 3;
+
+/** 机机小时窗：最近一小时的发送时刻里已满 cap 条就 true（纯函数，便于单测）。 */
+function machineHourFull(list, now, cap = MACHINE_PER_HOUR) {
+  const recent = (Array.isArray(list) ? list : []).filter((t) => now - Number(t || 0) < 60 * 60 * 1000);
+  return recent.length >= cap;
+}
 const SCAN_EVERY_MS = 5 * 60 * 1000;
 // 机机复活（f-61）：条目因 idle 停住后，方向新一轮把它重新武装，最多 2 次。
 const AUTO_REVIVE_MAX = 2;
@@ -10094,6 +10103,13 @@ function schedCfg(board) {
         : ov.directionWindow && typeof ov.directionWindow === 'object'
           ? ov.directionWindow
           : undefined,
+    // 部署窗口（f-237）：默认 18–24 点，避开夜里数据活与白天业务。
+    deployWindow:
+      raw.deployWindow && typeof raw.deployWindow === 'object'
+        ? raw.deployWindow
+        : ov.deployWindow && typeof ov.deployWindow === 'object'
+          ? ov.deployWindow
+          : undefined,
     jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
     runs: normalizeRuns(raw.runs),
     lastTick: Number(raw.lastTick || 0),
@@ -10657,6 +10673,47 @@ function inDirectionWindow(now, cfg) {
   return startHour <= endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
 }
 
+/**
+ * 部署窗口（望月 2026-11-06）：**18:00–24:00**，其余时间不派部署类的活。
+ *
+ * 为什么不是 0–9 点（虽然那时最便宜）：
+ *   ① 0–9 点是数据活的时间 —— 07:00 品牌推广重算、07:30 货盘刷新（`auto_胖达取数_2026`）、
+ *      夜里还有批量 ETL；这时重启服务会把正在跑的批次打断在中间。
+ *   ② 9–18 点业务在用（旧阵列前端、货盘页、台账），重启后端 = 用户当场看到 502。
+ *   ③ 18 点后业务收工、夜批还没开始、又是空闲价位 —— 唯一"三不撞"的时段。
+ *
+ * 真派单之前仍要求执行者自己看线上状态（`prod_ops` / `check_prod_deploy` / drift / 批次队列）：
+ * 插件只负责"别在错的时间把手抬起来"，生产凭据不往插件里塞。
+ * 要改就写 board.sched.deployWindow = { startHour: 18, endHour: 24 }。
+ */
+function deployWindowOf(cfg) {
+  const raw = (cfg && cfg.deployWindow) || {};
+  const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 18;
+  const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 24;
+  return { startHour, endHour };
+}
+
+function inDeployWindow(now, cfg) {
+  const { startHour, endHour } = deployWindowOf(cfg);
+  const hour = new Date(now + 8 * 60 * 60 * 1000).getUTCHours();
+  return startHour <= endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
+}
+
+/**
+ * 这条活是不是「部署类」。只看账本上的文字（标题 / 下一步 / 结论），不猜会话里的内容：
+ * 误判的代价是「晚几小时部署」，漏判的代价是「夜里重启打断批次」，宁严勿宽。
+ */
+const DEPLOY_HINT_RE =
+  /部署|上线|发布上线|重启(后端|前端|服务)|deploy|re-?deploy|apply.*migrat|migration.*apply|pm2 restart|systemctl restart/i;
+
+function looksLikeDeploy(item) {
+  const hay = [item && item.title, item && item.next, item && item.conclusion]
+    .map((value) => textOf(value))
+    .filter(Boolean)
+    .join(' ');
+  return DEPLOY_HINT_RE.test(hay);
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -10883,6 +10940,9 @@ function schedTick(now = Date.now()) {
     board.sched && board.sched.autoDay && board.sched.autoDay.day === dayKey
       ? { day: dayKey, count: Number(board.sched.autoDay.count || 0) }
       : { day: dayKey, count: 0 };
+  // f-225：机机小时窗（跨条目）—— 只留最近一小时的发送时刻，用来做 MACHINE_PER_HOUR 闸。
+  const machineSent = (Array.isArray(board.sched && board.sched.machineSent) ? board.sched.machineSent : [])
+    .filter((t) => now - Number(t || 0) < 60 * 60 * 1000);
   // 机器车道规矩：不向人要授权、不建选择题、不进待定。
   // 注意要扫全部条目（不是只扫未收尾的）—— 被误放进「待定」的机机条目本来就不在 open 里。
   for (const item of board.items) {
@@ -10931,9 +10991,25 @@ function schedTick(now = Date.now()) {
     // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
     // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。
     if (item.status === 'blocked') continue;
+    // 部署类活只在 18–24 点派：夜里 0–9 点正在跑数据/ETL，白天 9–18 点人在用，
+    // 都不适合重启服务（f-237）。被挡就等下一个窗口，不丢活。
+    if (looksLikeDeploy(item) && !inDeployWindow(now, cfg)) {
+      const lastAt = Number((board.sched && board.sched.deployDeferAt) || 0);
+      if (now - lastAt >= 30 * 60 * 1000) {
+        logAction(board, 'scheduler', 'deploy-deferred', {
+          itemId: item.id,
+          window: deployWindowOf(cfg),
+        });
+        if (board.sched) board.sched.deployDeferAt = now;
+      }
+      continue;
+    }
     // 从对话截流来的活先压一会儿：让人的那一轮先答完，机器再接手（同题两头发就是重复）。
     if (Number(item.holdUntil || 0) > now) continue;
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
+    // 跨条目的小时窗：从板上的 machineSentAt 列表算最近一小时发了多少轮。
+    // 放在 break 上而不是 continue：超了就直接停这一轮，别在后面继续算别的条目。
+    if (machineHourFull(machineSent, now)) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
     if (rounds >= AUTO_MAX_ROUNDS) continue;
@@ -11000,6 +11076,7 @@ function schedTick(now = Date.now()) {
       priority: isFastAuto(item),
     });
     autoQueued += 1;
+    machineSent.push(now);
     runs[item.id] = {
       ...run,
       autoRounds: rounds + 1,
@@ -11041,6 +11118,7 @@ function schedTick(now = Date.now()) {
       discoverCursor: Number(live.discoverCursor || 0),
       lastDiscoverAt: Number(live.lastDiscoverAt || 0),
       nativeCheckAt: Number(live.nativeCheckAt || 0),
+      machineSent: Array.isArray(live.machineSent) ? live.machineSent : [],
       dirAutoAccept: live.dirAutoAccept !== false,
       // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
       intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
