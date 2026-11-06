@@ -2406,6 +2406,52 @@ async function releaseHumanSessions(controller) {
   return { released: restored.length + failed.length, restored: restored.length, failed: failed.length };
 }
 
+/**
+ * 给「机器自己建的」会话补回标题（只认 sched.machineSessions）。
+ * 人的对话永远不会进这个集合，所以这条路径不可能改到人的名字。
+ */
+async function relabelMachineSessions(controller) {
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const machine = sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {};
+  const dirs = new Map(normalizeDirections(board.directions).map((dir) => [dir.id, dir]));
+  // 机器会话不该被当成墓碑（墓碑只记人的对话）
+  const tombstones = (Array.isArray(sched.labelTombstones) ? sched.labelTombstones : []).filter((sid) => !machine[sid]);
+  board.sched = { ...sched, labelTombstones: tombstones };
+  saveBoard(board);
+  const labels = {};
+  const skipped = [];
+  for (const [sid, meta] of Object.entries(machine)) {
+    const dir = dirs.get(textOf(meta.directionId));
+    const title = dir
+      ? `🤖 机机 · ${dir.id} ${textOf(dir.title)}`.slice(0, 80)
+      : textOf(meta.title).slice(0, 80);
+    if (!title) {
+      skipped.push(sid);
+      continue;
+    }
+    if (controller && typeof controller.rename === 'function') {
+      try {
+        await controller.rename({ sessionId: sid, title });
+        labels[sid] = title;
+      } catch {
+        skipped.push(sid);
+      }
+    }
+  }
+  const fresh = loadBoard();
+  fresh.sched = {
+    ...(fresh.sched && typeof fresh.sched === 'object' ? fresh.sched : {}),
+    sessionLabels: { ...((fresh.sched && fresh.sched.sessionLabels) || {}), ...labels },
+  };
+  saveBoard(fresh);
+  logAction(loadBoard(), 'machine', 'machine-sessions-relabeled', {
+    labeled: Object.keys(labels).length,
+    skipped: skipped.length,
+  });
+  return { labeled: Object.keys(labels).length, skipped: skipped.length };
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -10623,6 +10669,10 @@ async function schedRoute(req, res) {
   if (body && body.report) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
+  }
+  if (body && body.relabelMachineSessions === true) {
+    const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+    return sendJson(res, 200, { relabel: await relabelMachineSessions(controller) });
   }
   if (body && body.releaseHumanSessions === true) {
     const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
