@@ -4328,12 +4328,43 @@ function clarifyPrompt(item) {
 }
 
 /** 机器干的活才需要那份说明书：现状、步骤、卡点、本轮交付要求。 */
+/** 这一版代码被载入时的 index.js mtime（模块加载那一刻就算出来）。 */
+const BOOT_CODE_MTIME = (() => {
+  try {
+    return Math.round(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs);
+  } catch {
+    return 0;
+  }
+})();
+
+/** 磁盘上的 index.js 比载入的这份新多少分钟（0 = 一致）。f-239。 */
+let CODE_STALE_MIN = 0;
+function refreshCodeStale() {
+  try {
+    const disk = Math.round(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs);
+    CODE_STALE_MIN = BOOT_CODE_MTIME && disk > BOOT_CODE_MTIME ? Math.max(1, Math.round((disk - BOOT_CODE_MTIME) / 60000)) : 0;
+  } catch {
+    CODE_STALE_MIN = 0;
+  }
+  return CODE_STALE_MIN;
+}
+
 function machinePrompt(item) {
   const steps = Array.isArray(item.plan) ? item.plan : [];
   const round = Number(item.rounds || 0) + 1;
   // 首轮给信条全文（第一次接手最需要），后续轮次用紧凑守则：实测全文占提示词 82%，
   // 而每轮都重述一遍的边际收益很低（f-223 望月问「必须每次带吗」）。
   const lines = [creedBlock(undefined, { compact: round > 1 }), ``];
+  // f-239：宿主还没载入新代码时，机机会拿旧行为去「验证」新提交，一轮轮空转。
+  // 把这件事写进每轮提示词，让它自己知道「现在验不出结果」。
+  if (CODE_STALE_MIN > 0) {
+    lines.push(
+      `本轮环境：宿主载入的还是旧代码（磁盘上的 index.js 比载入的这份新 ${CODE_STALE_MIN} 分钟）。` +
+        `所以这次读到的一切行为都来自旧代码 —— 任何「已修复 / 已生效 / 实测通过」都只能写成「代码已提交、待重载」，` +
+        `不要拿旧行为反推新代码有问题，也不要在这一轮重复验证同一个判据。`,
+      ``,
+    );
+  }
   lines.push(`继续推进焦点台条目 ${item.id}「${item.title}」。`);
   const intent = textOf(item.intent);
   if (intent) lines.push(`初衷：${intent}`);
@@ -10792,6 +10823,7 @@ function schedTick(now = Date.now()) {
     }
   }
 
+  refreshCodeStale();
   if (directionAutoTune(board, now)) saveBoard(board);
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
