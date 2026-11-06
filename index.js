@@ -2862,8 +2862,8 @@ const CREED = [
 ];
 
 /**
- * 格言：望月 2026-11-06 追加的六句，是「心态」，不是硬判据 —— 但也进提示词，
- * 因为它们正是判断歪掉时该用来纠正自己的那几句。写法与大纲里的「## 格言」小节一致。
+ * 格言：写在 outline.md 的 `## 格言` 小节里；这里只是**兜底副本**（文件缺节时用）。
+ * 改格言请改文件（面板「大纲」页或 focus outline append），别再改这里 —— 两处会漂移。
  */
 const MAXIMS = [
   { name: '太阳每天都是新的', line: '昨天的失败不带进今天的判断；每天重新评估，不因旧结论放弃该做的事。' },
@@ -2885,10 +2885,75 @@ const MAXIMS = [
   { name: '物以类聚，人以群分', line: '把同类的东西放在一起：同类条目归并、同类服务分组、同类经验归一节；分类不清就不断长重复，能分组就别摊成一排。' },
 ];
 
+/**
+ * 把 outline.md 的「灵魂 / 格言」两节解析成条目 —— 文件的写法就是契约：
+ *   灵魂：`**名。** 说明`，下一行 `判据：…`
+ *   格言：`- **名。** 说明`（前缀 - / * 都认）
+ * 解析不到时由调用方回退到上面的常量，保证提示词永远不空。
+ */
+function parseOutlineSections(raw) {
+  const out = { creed: [], maxims: [] };
+  if (!raw || typeof raw !== 'string') return out;
+  let section = '';
+  let pending = null;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/^#{1,2}\s+/.test(line)) {
+      section = /灵魂/.test(line) ? 'creed' : /格言/.test(line) ? 'maxims' : '';
+      pending = null;
+      continue;
+    }
+    if (!section || !line) continue;
+    const matched = line.match(/^\*\*(.+?)\*\*\s*(.*)$/);
+    if (matched) {
+      const name = matched[1].replace(/[。.．]+$/, '').trim();
+      if (!name) continue;
+      const entry = { name, line: matched[2].trim() };
+      if (section === 'creed') {
+        entry.judge = '';
+        out.creed.push(entry);
+        pending = entry;
+      } else {
+        out.maxims.push(entry);
+        pending = null;
+      }
+      continue;
+    }
+    if (pending && /^判据[：:]/.test(line)) pending.judge = line.replace(/^判据[：:]\s*/, '').trim();
+  }
+  return out;
+}
+
+/** 从机器级大纲取灵魂/格言：文件里真的写出来的那一段优先，缺节才回退常量。 */
+function outlineSectionEntries() {
+  try {
+    const parsed = parseOutlineSections(fs.readFileSync(OUTLINE_GLOBAL(), 'utf8'));
+    return {
+      creed: parsed.creed.length ? parsed.creed : CREED,
+      maxims: parsed.maxims.length ? parsed.maxims : MAXIMS,
+      fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    };
+  } catch {
+    return { creed: CREED, maxims: MAXIMS, fromFile: false };
+  }
+}
+
+/** 已有 outline 对象（loadOutline 的产物）时复用它，避免每步重复读盘。 */
+function sectionsOfOutline(outline) {
+  if (!outline || typeof outline.raw !== 'string') return outlineSectionEntries();
+  const parsed = parseOutlineSections(outline.raw);
+  return {
+    creed: parsed.creed.length ? parsed.creed : CREED,
+    maxims: parsed.maxims.length ? parsed.maxims : MAXIMS,
+    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+  };
+}
+
 /** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
-function creedBlock() {
-  const rows = CREED.map((entry, index) => `${index + 1}. **${entry.name}**：${entry.line}判据：${entry.judge}`);
-  const maxims = MAXIMS.map((entry) => `- ${entry.name}：${entry.line}`).join('\n');
+function creedBlock(sections) {
+  const entries = sections || outlineSectionEntries();
+  const rows = entries.creed.map((entry, index) => `${index + 1}. **${entry.name}**：${entry.line}判据：${entry.judge}`);
+  const maxims = entries.maxims.map((entry) => `- ${entry.name}：${entry.line}`).join('\n');
   return [
     '【焦点台灵魂（望月 2026-11-06 定）】交付/收尾前先过这三条，任一条过不去就不算干完：',
     ...rows,
@@ -2905,7 +2970,7 @@ function outlineDigest(outline) {
   if (!outline) return '';
   const head = outline.headings.length ? `目录：${outline.headings.join(' · ')}` : '';
   const keys = outline.keyLines.length ? `要点：\n${outline.keyLines.map((line) => `- ${line}`).join('\n')}` : '';
-  return `${creedBlock()}\n\n[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
+  return `${creedBlock(sectionsOfOutline(outline))}\n\n[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
     keys ? `\n${keys}` : ''
   }`;
 }
@@ -5876,6 +5941,9 @@ function outlinePayload() {
   } catch {
     text = '';
   }
+  const parsed = parseOutlineSections(text);
+  const creed = parsed.creed.length ? parsed.creed : CREED;
+  const maxims = parsed.maxims.length ? parsed.maxims : MAXIMS;
   return {
     base: homeDir(),
     path: '~/.dsh/focus-board/outline.md',
@@ -5884,9 +5952,10 @@ function outlinePayload() {
     text,
     // 机器级的文件，永远可编辑：换工作区也是同一份。
     editable: true,
-    // 焦点台的灵魂 + 格言：前端在大纲面板顶部渲染，机器提示词里也会带上。
-    creed: CREED,
-    maxims: MAXIMS,
+    // 焦点台的灵魂 + 格言：**从文件解析**（面板与每步注入同源），缺节才回退常量。
+    creed,
+    maxims,
+    sectionsFromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
     source: '焦点台大纲（DSH 级 · 跨工作空间 · 不依赖 AI_GUARD）',
   };
 }
@@ -9157,6 +9226,29 @@ function schedTick(now = Date.now()) {
       saveBoard(board);
     }
   }
+  // f-53：宿主侧也要有过期出队。以前只有客户端会清（client.js 的 RUNNER_DEAD_JOB_MS = 30 分钟），
+  // 浏览器关着 / 执行器没起来时，陈旧 job 会一直占着 maxPerTick，把人的车道直接 break 掉
+  // （2026-11-06 之前实测：j-24/j-25 两条 rejudge 躺了 2 小时多，晨报点名「队列有货却没人执行」）。
+  // 判据与客户端一致：direction 24 小时（0 点排的活，人早上打开照样该跑）、其余 30 分钟。
+  if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
+    const staleLimitOf = (job) => (job && job.kind === 'direction' ? 24 * 60 * 60 * 1000 : 30 * 60 * 1000);
+    const stale = cfg.jobs.filter((job) => job && now - Number(job.at || 0) > staleLimitOf(job));
+    if (stale.length) {
+      const keptLive = cfg.jobs.filter((job) => !stale.includes(job));
+      cfg.jobs = keptLive;
+      // 立刻落盘：这一轮很可能因为「没到盘点节奏」提前 return，不能指望后面的 saveSched。
+      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), jobs: keptLive };
+      for (const job of stale) {
+        logAction(board, 'scheduler', 'job-stale', {
+          id: job.id,
+          itemId: job.itemId,
+          kind: job.kind,
+          ageMin: Math.round((now - Number(job.at || 0)) / 60000),
+        });
+      }
+      saveBoard(board);
+    }
+  }
   // 自动维护四个台账（工具 / 经验 / 授权 / 凭证）：一小时一次，只从「已经发生的事实」登记。
   const autoAt = Number((board.sched && board.sched.autoAt) || 0);
   let autoReport = null;
@@ -9424,7 +9516,12 @@ function schedTick(now = Date.now()) {
   for (const item of open) {
     // 机机条目在上一段单独处理完了，别在这里被「重新判断 / 发送」再排一次。
     if (item.lane === 'auto') continue;
-    if (cfg.jobs.length + enqueued.length >= cfg.maxPerTick) break;
+    // f-53：人车道的预算只该按「人的活」算。原来拿整条队列的长度比 maxPerTick，
+    // 机机/大方向的 job 一多（机机一轮就能排 2 条、队列上限 4 条），人这边的重新判断/发送
+    // 就被 break 掉 —— 现象是「队列明明有货，人的活却一直排不进去」。
+    const isHumanJob = (job) => job && (job.kind === 'rejudge' || job.kind === 'send');
+    const humanQueued = cfg.jobs.filter(isHumanJob).length + enqueued.filter(isHumanJob).length;
+    if (humanQueued >= cfg.maxPerTick) break;
     // 隔离太久没动静的：不参与自动调度（人仍能在面板上手动点）
     if (now - Number(item.updatedAt || item.createdAt || 0) > dormantDays * 24 * 60 * 60 * 1000) continue;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
