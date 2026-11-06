@@ -7648,7 +7648,8 @@ function normalizeDirectionSchedule(raw) {
     time: minutes >= 0 ? `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)}` : '00:00',
     // 每周几一条都没选就兜底周一：宁可少跑，也别留一条永不触发的记录。
     weekdays: weekdays.length ? [...new Set(weekdays)].sort((a, b) => a - b) : [1],
-    // 默认 60 分钟：机器车道要「一天醒 24 次」，不是醒一次。`n    intervalMin: Math.max(30, Math.min(1440, Number(src.intervalMin) || 60)),
+    // 默认 60 分钟：机器车道要「一天醒 24 次」，不是醒一次。
+    intervalMin: Math.max(30, Math.min(1440, Number(src.intervalMin) || 60)),
   };
 }
 
