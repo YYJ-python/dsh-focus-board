@@ -2522,30 +2522,13 @@ async function hostDispatch() {
       // 机器（或人）在条目里写 `fanout: [{kind, task}, …]` 就等于把这条活拆成了几路；
       // 这里派出去之后本轮直接结束，父会话不再重复干一遍。
       if (Array.isArray(item.fanout) && item.fanout.length) {
-        const pending = (item.fanout || []).filter((entry) => entry && textOf(entry.task));
-        const fanoutDir = normalizeDirections(board.directions).find((d) => d.id === textOf(item.directionId));
-        const parentSessionId = textOf(item.sessionId) || textOf(fanoutDir && fanoutDir.hostSessionId);
-        const dispatched = [];
-        for (const task of pending.slice(0, SUBAGENT_MAX_PER_PARENT)) {
-          const result = await dispatchSubagent({
-            parentSessionId,
-            item,
-            kind: textOf(task.kind) || 'probe',
-            task: textOf(task.task),
-            cwd: textOf(item.cwd),
-          });
-          dispatched.push(result);
+        const fanout = await dispatchItemFanout(board, item);
+        if (fanout.okCount) {
+          schedReport(job.id, 'fanout', `派出 ${fanout.okCount} 个子代理`);
+          return { ok: true, ran: true, fanout: fanout.dispatched };
         }
-        const okCount = dispatched.filter((entry) => entry && entry.ok).length;
-        if (okCount) {
-          item.fanout = [];
-          item.updatedAt = Date.now();
-          saveBoard(board);
-          schedReport(job.id, 'fanout', `派出 ${okCount} 个子代理`);
-          return { ok: true, ran: true, fanout: dispatched };
-        }
-        schedReport(job.id, 'skipped', `子代理没派出去：${(dispatched[0] && dispatched[0].reason) || 'unknown'}`);
-        return { ok: true, ran: false, fanout: dispatched };
+        schedReport(job.id, 'skipped', `子代理没派出去：${(fanout.dispatched[0] && fanout.dispatched[0].reason) || fanout.reason || 'unknown'}`);
+        return { ok: true, ran: false, fanout: fanout.dispatched };
       }
 
       const sessionId0 = textOf(item.sessionId);
@@ -10098,6 +10081,35 @@ function activeSubagentCount(board) {
   return Object.values(all).filter((entry) => entry && entry.status === 'running').length;
 }
 
+/**
+ * 把条目上写好的 fanout 列表派出去。auto 分支与 `/sched {"fanoutAuto":true}` 都走这里，
+ * 保证「自测跑的」就是「生产跑的」同一段代码。
+ */
+async function dispatchItemFanout(board, item) {
+  const tasks = (Array.isArray(item && item.fanout) ? item.fanout : []).filter((entry) => entry && textOf(entry.task));
+  if (!tasks.length) return { okCount: 0, dispatched: [], reason: 'no-fanout' };
+  const fanoutDir = normalizeDirections(board.directions).find((d) => d.id === textOf(item.directionId));
+  const parentSessionId = textOf(item.sessionId) || textOf(fanoutDir && fanoutDir.hostSessionId);
+  const dispatched = [];
+  for (const task of tasks.slice(0, SUBAGENT_MAX_PER_PARENT)) {
+    const result = await dispatchSubagent({
+      parentSessionId,
+      item,
+      kind: textOf(task.kind) || 'probe',
+      task: textOf(task.task),
+      cwd: textOf(item.cwd),
+    });
+    dispatched.push(result);
+  }
+  const okCount = dispatched.filter((entry) => entry && entry.ok).length;
+  if (okCount) {
+    item.fanout = [];
+    item.updatedAt = Date.now();
+    saveBoard(board);
+  }
+  return { okCount, dispatched, parentSessionId };
+}
+
 /** 载体 Agent 缓存：一个父会话一个，活到宿主退出。 */
 const carrierAgents = new Map();
 
@@ -11026,6 +11038,14 @@ async function schedRoute(req, res) {
   if (body && body.report) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
+  }
+  if (body && body.fanoutAuto) {
+    const request = body.fanoutAuto && typeof body.fanoutAuto === 'object' ? body.fanoutAuto : {};
+    const boardNow = loadBoard();
+    const item = boardNow.items.find((entry) => entry.id === textOf(request.itemId));
+    if (!item) return sendJson(res, 400, { error: 'unknown item', itemId: textOf(request.itemId) });
+    const fanout = await dispatchItemFanout(boardNow, item);
+    return sendJson(res, 200, { fanoutAuto: { itemId: item.id, okCount: fanout.okCount, dispatched: fanout.dispatched } });
   }
   if (body && body.setFanout) {
     const request = body.setFanout && typeof body.setFanout === 'object' ? body.setFanout : {};
