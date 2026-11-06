@@ -9044,7 +9044,7 @@ const AUTO_REVIVE_MAX = 2;
  * 只要 block 之后重启过一次就自愈；是否真的生效仍由条目自己的 next 判据去验。
  * 只处理 lane=auto 或 origin=human 的未收尾条目，其它 blocked（等授权 / 等数据）不动。
  */
-const RELOAD_STALL_RE = /等宿主重载|重载后|需要重载|plugin-boot|codeMtime|与磁盘一致/;
+const RELOAD_STALL_RE = /等宿主重载|重载后|需要重载|plugin-boot|codeMtime|与磁盘一致|载入|这版|新版本|重启后/;
 
 function reviveReloadBlocked(board, bootAt, now = Date.now()) {
   const boot = Number(bootAt || 0);

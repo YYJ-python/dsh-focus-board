@@ -106,6 +106,42 @@ late.items.push({
 });
 ok(__revive(late, NOW, NOW).includes('f-5'), 'f-265：block 早于进程启动就重开，不再比代码 mtime');
 
+// f-296：措辞是「载入 / 这版 / 新版本 / 重启后」的也要认得（f-225/f-236 用的就是「载入后」）。
+const wording = JSON.parse(JSON.stringify(b));
+wording.items.push(
+  {
+    id: 'f-6',
+    title: '载入后验收',
+    status: 'blocked',
+    lane: 'auto',
+    stall: { note: '等这版载入' },
+    next: '载入后跑四项验收',
+    updatedAt: NOW - 20 * 60 * 1000,
+  },
+  {
+    id: 'f-7',
+    title: '重启后核对',
+    status: 'blocked',
+    origin: 'human',
+    stall: { note: '重启后看' },
+    next: '重启后回读',
+    updatedAt: NOW - 20 * 60 * 1000,
+  },
+  {
+    id: 'f-8',
+    title: '本次启动后才 block',
+    status: 'blocked',
+    lane: 'auto',
+    stall: { note: '载入后验收' },
+    next: '载入后验收',
+    updatedAt: NOW + 5 * 60 * 1000,
+  },
+);
+const revivedWording = __revive(wording, NOW, NOW);
+ok(revivedWording.includes('f-6'), 'f-296：「等这版载入 / 载入后」能重开');
+ok(revivedWording.includes('f-7'), 'f-296：human 条目的「重启后」也能重开');
+ok(!revivedWording.includes('f-8'), 'f-296：本次启动之后才 block 的不重开');
+
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });
 console.log(`\n${pass} passed`);
