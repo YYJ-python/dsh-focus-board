@@ -3098,6 +3098,15 @@ function updateAction(board, args, now) {
     const stall = normalizeStall(args.stall, args.stallNote);
     if (stall !== undefined) item.stall = stall;
   }
+  // f-333：停住的时刻单独记（`stall.at`）。不能拿 updatedAt 当代理 —— 条目停住之后
+  // 任何一次 note 更新都会把它推后，于是「blockedAt < 本次启动时刻」永远不成立，
+  // 重开机制对这类条目等于不存在（f-296 就是这样卡住的）。
+  if (item.status === 'blocked' && item.stall && typeof item.stall === 'object') {
+    if (!Number(item.stall.at || 0)) item.stall = { ...item.stall, at: now };
+  } else if (item.stall && typeof item.stall === 'object' && Number(item.stall.at || 0)) {
+    const { at: _drop, ...rest } = item.stall; // 复活后清掉旧的阻塞时刻，下次停住重新记
+    item.stall = rest;
+  }
   if (textOf(args.verify)) {
     const verify = normalizeVerify(args.verify, args.checklist);
     if (verify !== undefined) item.verify = verify;
@@ -9056,11 +9065,14 @@ function reviveReloadBlocked(board, bootAt, now = Date.now()) {
     const stall = item.stall && typeof item.stall === 'object' ? textOf(item.stall.note) : '';
     const blob = `${stall} ${textOf(item.next)}`;
     if (!RELOAD_STALL_RE.test(blob)) continue;
-    const blockedAt = Number(item.updatedAt || 0);
+    const stallAt = Number((item.stall && typeof item.stall === 'object' && item.stall.at) || 0);
+    const blockedAt = stallAt || Number(item.updatedAt || 0);
     if (blockedAt && blockedAt > boot) continue; // 本次进程起来之后才 block 的 → 还没经历重载
     item.status = 'open';
     item.updatedAt = now;
+    // 复活后把旧的阻塞时刻和卡点说明一起清掉：留着会让下一次停住误判成「早就停住了」。
     item.stall = { ...(item.stall && typeof item.stall === 'object' ? item.stall : {}), note: '' };
+    delete item.stall.at;
     rearmMachineRun(board, item, now, { reason: 'reload-landed', from: 'blocked' });
     revived.push(item.id);
   }
