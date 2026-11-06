@@ -9879,6 +9879,10 @@ function normalizeDirections(raw) {
       // loadBoard 每次都把它丢掉，于是对账永远看到「空」：既判不出节奏漂移，也会让
       // 每次保存时间表都删旧建新（d-9 就停在 daily 00:30 一天只跑一次）。
       nativeTiming: textOf(entry.nativeTiming).slice(0, 200),
+      // 原生投递写回（f-180/f-337）：这两个字段不在白名单里，applyNativeDelivery 写进去、
+      // 下一轮 loadBoard 就被抹掉 —— 面板永远显示「没跑过」，autotune 也永远看不到它。
+      nativeDeliveredAt: Number(entry.nativeDeliveredAt || 0),
+      nativeNextAt: Number(entry.nativeNextAt || 0),
       // 退役 / 候选一律不启用：只信 enabled 会被旧账本里的 true 顶回来，出现「已退役却在跑」。
       enabled: entry.enabled !== false && status !== 'proposed' && status !== 'retired',
       schedule: normalizeDirectionSchedule(entry.schedule),
@@ -11184,7 +11188,14 @@ function directionAutoTune(board, now = Date.now()) {
     if (dir.schedule.type !== 'interval') continue;
     const base = Math.max(30, Math.min(240, Number(dir.baseIntervalMin || dir.schedule.intervalMin) || 60));
     dir.baseIntervalMin = base;
-    const lastRun = Number(dir.lastRunAt || 0);
+    // f-337：原生任务驱动的方向 lastRunAt 永远是 0（投递回写只写 nativeDeliveredAt），
+    // 只看 lastRunAt 会让「空闲 3h+ 放松」对它们永不成立。取三者中最新的一个。
+    const lastRunEntry = Array.isArray(dir.runs) && dir.runs.length ? dir.runs[dir.runs.length - 1] : null;
+    const lastRun = Math.max(
+      Number(dir.lastRunAt || 0),
+      Number(dir.nativeDeliveredAt || 0),
+      Number((lastRunEntry && lastRunEntry.at) || 0),
+    );
     const idleHours = lastRun ? (now - lastRun) / 3600000 : 0;
     let target = base;
     if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));

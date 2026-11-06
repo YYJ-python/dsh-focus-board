@@ -25,16 +25,16 @@ fs.mkdirSync(tmpDir, { recursive: true });
 const copy = new URL('./index-copy.mjs', tmpDir);
 fs.writeFileSync(
   copy,
-  `${fs.readFileSync(src, 'utf8')}\nexport { directionAutoTune as __tune, loadBoard as __load, saveBoard as __save };\n`,
+  `${fs.readFileSync(src, 'utf8')}\nexport { directionAutoTune as __tune, loadBoard as __load, saveBoard as __save, normalizeDirections as __norm };\n`,
   'utf8',
 );
-const { __tune, __load, __save } = await import(copy.href);
+const { __tune, __load, __save, __norm } = await import(copy.href);
 
 const boardFile = path.join(home, 'focus-board', 'board.json');
 const T0 = 1_800_000_000_000; // 固定时刻，别依赖当前时间
 const tunes = () => (__load().actions || []).filter((entry) => entry && entry.type === 'direction-autotune');
 
-const seed = (jobs) =>
+const seed = (jobs, dirOver = {}) =>
   __save({
     version: 1,
     seq: 0,
@@ -47,6 +47,7 @@ const seed = (jobs) =>
         enabled: true,
         cwd: process.cwd(),
         lastRunAt: T0,
+        ...dirOver,
         schedule: { type: 'interval', intervalMin: 60 },
       },
     ],
@@ -91,6 +92,43 @@ ok(tunes().length === 1, '第二轮不再重复写', `实际 ${tunes().length} �
 
 // 4) 从没写过 from==to 的记录（这就是 f-194 的根因形态）
 ok(tunes().every((row) => row.from !== row.to), '日志里没有 from==to 的噪音记录');
+
+// 5) f-337：原生驱动 —— lastRunAt=0，但 nativeDeliveredAt=4h 前 → 空闲放松到 120
+const H = 3600000;
+seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H });
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(
+  rows.some((row) => row.from === 60 && row.to === 120 && row.why === '空闲 3h+，放松'),
+  '原生驱动 4h 空闲 → 60→120',
+  JSON.stringify(rows),
+);
+
+// 6) 同一状态但有积压 → 积压优先，仍收紧到 30
+seed([{ id: 'j1' }, { id: 'j2' }], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H });
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 30 && row.why === '有积压，收紧'), '有积压时仍收紧到 30');
+
+// 7) 没有任何时间戳（刚建）→ 不放松，维持基准 60
+seed([], { lastRunAt: 0, nativeDeliveredAt: 0 });
+board = __load();
+const c7 = __tune(board, T0);
+__save(board);
+ok(c7 === 0 && tunes().length === 0, '没有时间戳时不放松（维持 60）', `changed=${c7}`);
+
+// 8) 写回字段必须过 normalize 往返（f-180/f-337 的根因：不在白名单里读盘就丢）
+const norm = __norm([
+  { id: 'd-9', title: 't', prompt: 'p', status: 'active', enabled: true, nativeDeliveredAt: T0 - H, nativeNextAt: T0 + H },
+]);
+ok(
+  norm[0].nativeDeliveredAt === T0 - H && norm[0].nativeNextAt === T0 + H,
+  'normalize 保留 nativeDeliveredAt/nativeNextAt',
+);
 
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
