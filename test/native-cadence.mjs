@@ -108,7 +108,8 @@ const svc = {
       'create',
       sessionId,
       __text(spec && spec.timing && spec.timing.kind),
-      Number(spec && spec.timing && spec.timing.everySeconds),
+      // f-198：v2 的选择器是 every_seconds（camelCase 会被宿主 invalid_rule 拒）
+      Number(spec && spec.timing && spec.timing.every_seconds),
       __text(spec && spec.target && spec.target.kind),
     ]);
     return { id: 's2' };
@@ -124,7 +125,7 @@ ok(
   JSON.stringify(calls),
 );
 ok(
-  'reconcile 用 v2 timing.every/everySeconds=3600 新建原生任务',
+  'reconcile 用 v2 timing.every/every_seconds=3600 新建原生任务',
   calls.some((c) => c[0] === 'create' && c[2] === 'every' && c[3] === 3600),
   JSON.stringify(calls),
 );
@@ -196,21 +197,27 @@ const v1res = await __createCompat(v1svc, {
 ok('v2 失败时退回 v1（via=v1, 拿到 id）', v1res.ok === true && v1res.via === 'v1' && v1res.record.id === 'old-1', JSON.stringify(v1res));
 ok('v1 回退用 (sessionId, {every_seconds}) 老签名', v1Calls.length === 2 && v1Calls[1][0] === 'string' && Number(v1Calls[1][1]) === 3600, JSON.stringify(v1Calls));
 
+// f-198：v2 的 timing 是「恰好 kind + 对应选择器」（宿主 validateTiming 用 hasExactKeys 卡死），
+// 所以 every 是 every_seconds、daily/weekly 都得把参数塞进同名子对象 —— 旧断言锁的正是错的形状。
 ok(
-  'timing 映射：interval 60 → every/3600',
-  __timingV2({ type: 'interval', intervalMin: 60 }).kind === 'every' && __timingV2({ type: 'interval', intervalMin: 60 }).everySeconds === 3600,
+  'timing 映射：interval 60 → every/every_seconds=3600',
+  __timingV2({ type: 'interval', intervalMin: 60 }).kind === 'every' &&
+    __timingV2({ type: 'interval', intervalMin: 60 }).every_seconds === 3600 &&
+    !('everySeconds' in __timingV2({ type: 'interval', intervalMin: 60 })),
+  JSON.stringify(__timingV2({ type: 'interval', intervalMin: 60 })),
 );
 ok(
-  'timing 映射：daily 00:30 → daily / 00:30:00.000 + timeZone',
+  'timing 映射：daily 00:30 → daily{time,time_zone}',
   __timingV2({ type: 'daily', time: '00:30' }).kind === 'daily' &&
-    __timingV2({ type: 'daily', time: '00:30' }).time === '00:30:00.000' &&
-    Boolean(__timingV2({ type: 'daily', time: '00:30' }).timeZone),
+    __timingV2({ type: 'daily', time: '00:30' }).daily.time === '00:30:00.000' &&
+    Boolean(__timingV2({ type: 'daily', time: '00:30' }).daily.time_zone),
   JSON.stringify(__timingV2({ type: 'daily', time: '00:30' })),
 );
 ok(
-  'timing 映射：weekly → kind=weekly + weekdays',
+  'timing 映射：weekly → weekly{time,time_zone,weekdays}',
   __timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] }).kind === 'weekly' &&
-    JSON.stringify(__timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] }).weekdays) === '[1,3]',
+    JSON.stringify(__timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] }).weekly.weekdays) === '[1,3]',
+  JSON.stringify(__timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] })),
 );
 
 const delCalls = [];

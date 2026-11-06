@@ -89,7 +89,7 @@ const RULES = `## 焦点台（Focus Board）
 28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。
 29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。
 30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。
-31. **「加到大纲 / 加一句语录」走 \`focus action=outline sub=append\`，不要手改文件**：它把一条写进 \`~/.dsh/focus-board/outline.md\` 的「灵魂 / 格言」小节（同名去空白标点归一后已存在就返回 existed，不重复写；写前留 .bak；留痕 outline-appended）。灵魂 = 带判据的价值判断，格言 = 心态；注入与面板都读这一份文件，所以落库即生效（生效时点以宿主载入这段代码为准）。`;
+31. **「加到大纲 / 加一句语录」走 \`focus action=outline sub=append\`，不要手改文件**：它把一条续写进 \`~/.dsh/focus-board/outline.md\` 的「信条」一节（按加入顺序编号 N+1；老文件里的灵魂 / 格言小节仍兼容），同名去空白标点归一后已存在就返回 existed、不重复写；写前留 .bak、留痕 outline-appended。信条**不分级**——没有「灵魂 / 格言」的高低，能改变判断的就进来；每条尽量带一句「用法」。注入与面板都读这一份文件，所以落库即生效（生效时点以宿主载入这段代码为准）。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -99,7 +99,7 @@ const TOOL_DESCRIPTION = [
   '条目跨对话长期存在，是用户和你共用的待办真相；答复结尾不要写焦点台摘要（表和一行的都不要），清单在面板与注入里。',
   '大方向也可以由 AI 生成：你从人最近的提示词里看出「反复出现的诉求」时，用 action=direction mode=propose 写候选（title / prompt / tags / evidence / confidence）；',
   '候选默认不启用，置信度 >= 0.8 且工作空间可用会自动采纳。方向被采纳后由宿主原生「自动化任务」按节奏唤醒；一次性任务不要建方向。',
-  '「加到大纲 / 加一句语录」不要手改文件：用 action=outline sub=append 追加到 ~/.dsh/focus-board/outline.md 的「灵魂 / 格言」小节（同名幂等、写前备份、留痕 outline-appended）。',
+  '「加到大纲 / 加一句语录」不要手改文件：用 action=outline sub=append 续写进 ~/.dsh/focus-board/outline.md 的「信条」一节（编号 N+1；同名幂等、写前备份、留痕 outline-appended）。',
 ].join('');
 
 function textOf(value) {
@@ -1790,10 +1790,18 @@ function nativeTimeZone() {
  */
 function scheduleTimingOf(schedule) {
   const s = normalizeDirectionSchedule(schedule);
-  if (s.type === 'interval') return { kind: 'every', everySeconds: Math.max(60, Math.round(s.intervalMin * 60)) };
+  // f-198：v2 的契约是「恰好 kind + 对应的那一个选择器」（宿主的 validateTiming /
+  // parseDailyInput / parseWeeklyInput 用 hasExactKeys 卡死），多一个键就 invalid_rule：
+  //   every  → { kind:'every', every_seconds:<整数 ≥60> }
+  //   daily  → { kind:'daily', daily:{ time:'HH:mm:ss(.SSS)', time_zone:'IANA' } }
+  //   weekly → { kind:'weekly', weekly:{ time, time_zone, weekdays } }
+  // 以前传的是 camelCase（everySeconds / time / timeZone 平铺），v2 与 v1 都拒 —— 于是
+  // 任何方向一旦丢了原生任务就再也建不回来（2026-11-06 d-8 每 10 分钟重试失败的根因）。
+  if (s.type === 'interval') return { kind: 'every', every_seconds: Math.max(60, Math.round(s.intervalMin * 60)) };
   const time = /^\d{2}:\d{2}$/.test(s.time) ? `${s.time}:00.000` : s.time;
-  if (s.type === 'weekly') return { kind: 'weekly', time, timeZone: nativeTimeZone(), weekdays: s.weekdays };
-  return { kind: 'daily', time, timeZone: nativeTimeZone() };
+  const zone = nativeTimeZone();
+  if (s.type === 'weekly') return { kind: 'weekly', weekly: { time, time_zone: zone, weekdays: s.weekdays } };
+  return { kind: 'daily', daily: { time, time_zone: zone } };
 }
 
 /**
