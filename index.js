@@ -8740,6 +8740,24 @@ function machineHourCap(now = Date.now()) {
   return isPeakPriceHour(now) ? Math.max(2, Math.round(MACHINE_PER_HOUR / 3)) : MACHINE_PER_HOUR;
 }
 
+/**
+ * f-225：机机这一小时已经发了几轮 —— 直接从 actions 里数 `auto-queued`。
+ *
+ * 为什么不读 `sched.machineSent`：实测 21:03/21:04 各派一批、盘上该数组仍是空（多个写者
+ * 各自 loadBoard→saveBoard 把它盖回旧值）。动作日志是「只追加」的事实流，更适合当额度依据；
+ * machineSent 继续写，只作为面板观察用。
+ */
+function machineRoundsWithinHour(board, now = Date.now()) {
+  const acts = Array.isArray(board && board.actions) ? board.actions : [];
+  let n = 0;
+  for (const a of acts) {
+    if (!a || a.type !== 'auto-queued') continue;
+    if (now - Number(a.at || 0) > 60 * 60 * 1000) continue;
+    n += Math.max(1, Number(a.count || 1));
+  }
+  return n;
+}
+
 /** 机机小时窗：最近一小时的发送时刻里已满 cap 条就 true（纯函数，便于单测）。 */
 function machineHourFull(list, now, cap = MACHINE_PER_HOUR) {
   const recent = (Array.isArray(list) ? list : []).filter((t) => now - Number(t || 0) < 60 * 60 * 1000);
@@ -11293,7 +11311,7 @@ function schedTick(now = Date.now()) {
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
     // 跨条目的小时窗：从板上的 machineSentAt 列表算最近一小时发了多少轮。
     // 放在 break 上而不是 continue：超了就直接停这一轮，别在后面继续算别的条目。
-    if (machineHourFull(machineSent, now, machineHourCap(now))) break;
+    if (machineRoundsWithinHour(board, now) + autoQueued >= machineHourCap(now)) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
     if (rounds >= AUTO_MAX_ROUNDS) continue;
