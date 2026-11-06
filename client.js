@@ -1699,7 +1699,7 @@ function useBoard() {
               if (!target) return report('dropped', '账本里没有这条了');
               if (!target.sessionId) return report('skipped', '没有会话归属');
               const text = framePrompt(target, String(target.resumePrompt || '') || continuePrompt(target));
-              diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round });
+              diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round, status: target.status, chars: text.length });
               await sendIntoSession(props, { sendSessionId: target.sessionId }, text);
               await report('done', 'auto');
               sayRef.current(`机机推进：${target.id}「${target.title}」第 ${job.round || 1} 轮`);

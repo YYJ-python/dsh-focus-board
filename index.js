@@ -4708,7 +4708,14 @@ function humanReplyPrompts(item) {
 
 function resumePromptOf(item) {
   // 前缀是给「新增回答检测」看的标记：插件自己发的推进指令不算新的人类输入。
-  return `${AUTO_PROMPT_MARK}${resumePromptBodyOf(item)}`;
+  // f-335：令牌 = 组装那一刻的 <id>@<updatedAt>。这条消息可能排在正忙会话里很久才落地，
+  // 期间条目可能已被收尾/改过；收到后先比对 updatedAt，过期就直接停下，别白跑一轮。
+  const id = textOf(item && item.id);
+  const stamp = Number((item && item.updatedAt) || 0);
+  const guard =
+    `令牌 ${id}@${stamp}：先用 focus 查 ${id} 的 updatedAt；` +
+    `大于 ${stamp} 说明排队期间它被改过 / 收尾 / 搁置 —— 直接回「${id} 已过期，跳过」并停下，不要执行下面的指令。\n`;
+  return `${AUTO_PROMPT_MARK}${guard}${resumePromptBodyOf(item)}`;
 }
 
 function resumePromptBodyOf(item) {
