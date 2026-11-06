@@ -1535,6 +1535,37 @@ function autoMaintain(board, now = Date.now()) {
     /* 探测失败不影响别的台账 */
   }
 
+  // f-225：每小时清一次「自动化任务」页里的历史尸体。挂在 maintain 而不是原生对账，
+  // 因为对账在拿不到 schedule.catalog 时会提前 return（2026-11-06 实测：nativeCheckAt 在走、
+  // nativeSweepAt 一直是空），清扫不该被那个前置条件挡住。
+  // maintain 是同步函数 → 这里 fire-and-forget，闭包里自己重新 load/save，别复用外层 board。
+  const sweepAt = Number((board.sched && board.sched.nativeSweepAt) || 0);
+  if (Date.now() - sweepAt > 60 * 60 * 1000) {
+    Promise.resolve()
+      .then(async () => {
+        const fresh = loadBoard();
+        const swept = await sweepStaleNativeTasks(scheduleService(), fresh, Date.now());
+        fresh.sched = {
+          ...(fresh.sched && typeof fresh.sched === 'object' ? fresh.sched : {}),
+          nativeSweepAt: Date.now(),
+          nativeSweepLast: { removed: swept.removed || 0, reason: swept.reason || '' },
+        };
+        if (!swept.removed && swept.reason) {
+          logAction(fresh, 'scheduler', 'native-sweep-unavailable', { reason: swept.reason });
+        }
+        saveBoard(fresh);
+      })
+      .catch((error) => {
+        try {
+          const fresh = loadBoard();
+          logAction(fresh, 'scheduler', 'native-sweep-failed', { reason: errorText(error, 120) });
+          saveBoard(fresh);
+        } catch {
+          /* 记不上就算了，下一轮再来 */
+        }
+      });
+  }
+
   if (report.changed) {
     logAction(board, 'scheduler', 'auto-maintain', {
       secrets: report.secrets,
@@ -2247,18 +2278,7 @@ async function reconcileNativeSchedules() {
     saveBoard(board);
     logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
   }
-  // f-225：每小时清一次「自动化任务」页里的历史尸体（插件自己命名、已 inactive）。
-  const lastSweep = Number((board.sched && board.sched.nativeSweepAt) || 0);
-  if (Date.now() - lastSweep > 60 * 60 * 1000) {
-    const swept = await sweepStaleNativeTasks(svc, board, Date.now());
-    if (swept.removed) {
-      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeSweepAt: Date.now() };
-      saveBoard(board);
-    } else if (swept.reason !== 'no-schedule-service') {
-      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeSweepAt: Date.now() };
-      saveBoard(board);
-    }
-  }
+
   // f-180：把「原生任务投递了没有」写回方向 —— 否则靠原生任务驱动的方向（d-8）看板上
   // 永远显示「没跑过」，机器分不清「没投递」和「投递了但没干活」。
   const delivered = [];
