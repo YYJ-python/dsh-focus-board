@@ -182,7 +182,40 @@ function loadBoard() {
 // 会话命名是「只加不改」的旁路数据：本条会话的名字一旦记下，别的代码路径拿旧快照
 // saveBoard 时不该把它抹掉（2026-11-06 实测：改名成功、动作也记了，但紧接着的
 // saveBoard(board) 带的是没有 labels 的旧 board，落盘后像「什么都没发生」）。
-const BOARD_MERGE_KEYS = ['sessionLabels'];
+const BOARD_MERGE_KEYS = ['sessionLabels', 'machineSessions'];
+
+/**
+ * 「这条会话是谁开的」——决定焦点台有没有资格改它的标题。
+ *
+ * 只有 **插件自己 create 出来的** 会话才登记进 sched.machineSessions；
+ * 人的对话（哪怕被机机车道借去派过活）永远不在里面，因而永远不会被改名。
+ * 2026-11-06 望月报的现象：人类发起的对话被改成了「🤖 机机 · d-X …」，
+ * 人再也找不回自己最初那句话 —— 根因就是这里没区分归属。
+ */
+function markMachineSession(sessionId, meta = {}) {
+  const sid = textOf(sessionId);
+  if (!sid) return false;
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const sessions = sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {};
+  const at = Number(meta.at || Date.now());
+  sessions[sid] = {
+    at: Number((sessions[sid] && sessions[sid].at) || at),
+    origin: textOf(meta.origin) || (sessions[sid] && sessions[sid].origin) || 'machine',
+    directionId: textOf(meta.directionId) || (sessions[sid] && sessions[sid].directionId) || '',
+  };
+  board.sched = { ...sched, machineSessions: sessions };
+  saveBoard(board);
+  return true;
+}
+
+function isMachineSession(sessionId) {
+  const sid = textOf(sessionId);
+  if (!sid) return false;
+  const board = loadBoard();
+  const sessions = board.sched && board.sched.machineSessions;
+  return Boolean(sessions && typeof sessions === 'object' && sessions[sid]);
+}
 
 function mergeBoardSidecar(board, file) {
   let disk;
@@ -1545,6 +1578,7 @@ async function ensureDirectionSession(controller, board, dir, probe = sessionSan
   }
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出会话');
+  markMachineSession(sessionId, { origin: 'direction', directionId: dir.id });
   const fresh = normalizeDirections(board.directions);
   const target = fresh.find((entry) => entry.id === dir.id);
   if (target) {
@@ -1707,6 +1741,7 @@ async function ensureLiveDirectionSession(controller, board, dir, now = Date.now
   const created = await controller.create({ cwd: wanted });
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出会话');
+  markMachineSession(sessionId, { origin: 'direction', directionId: dir.id });
   // 写盘用刚读的账本，别拿调用方那份旧 board 整份覆盖（f-60 的教训：会把别人刚写的代次/日志盖回去）。
   const settled = loadBoard();
   const fresh = normalizeDirections(settled.directions);
@@ -2281,6 +2316,15 @@ async function labelMachineSession(controller, sessionId, title) {
     return false;
   }
   if (!textOf(sessionId) || !textOf(title)) return false;
+  // 人开的对话不改名：这条会话要先是「插件 create 出来的」才轮得到焦点台命名。
+  if (!isMachineSession(sessionId)) {
+    logAction(loadBoard(), 'machine', 'machine-session-label-skipped', {
+      reason: 'human-session',
+      sessionId,
+      title,
+    });
+    return false;
+  }
   const board = loadBoard();
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
   const labels = sched.sessionLabels && typeof sched.sessionLabels === 'object' ? sched.sessionLabels : {};
@@ -4684,6 +4728,7 @@ async function itemRoute(req, res) {
         return sendJson(res, 400, { error: `新起会话失败：${String((error && error.message) || error)}` });
       }
       if (!sessionId) return sendJson(res, 400, { error: '宿主没建出会话' });
+      markMachineSession(sessionId, { origin: 'item', directionId: textOf(item.directionId) });
       item.sessionId = sessionId;
       item.sessionCwd = cwd;
       item.updatedAt = Date.now();
@@ -9837,6 +9882,25 @@ function schedTick(now = Date.now()) {
   const cfg = schedCfg(board);
   // 先补会话归属，再按当前负载给方向调节奏（BE WATER），最后才排活。
   if (backfillItemSessions(board)) saveBoard(board);
+  // 一次性迁移（2026-11-06）：登记表刚引入时是空的，历史方向会话全是插件建的，
+  // 按 direction.hostSessionId 补登记；**人开的会话绝不补**——它们不在这个列表里。
+  {
+    const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+    if (!sched.machineSessionsBootstrapped) {
+      const known = { ...(sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {}) };
+      let added = 0;
+      for (const dir of normalizeDirections(board.directions)) {
+        const sid = textOf(dir.hostSessionId);
+        if (!sid || known[sid]) continue;
+        known[sid] = { at: Number(dir.createdAt || now), origin: 'direction', directionId: dir.id };
+        added += 1;
+      }
+      board.sched = { ...sched, machineSessions: known, machineSessionsBootstrapped: true };
+      saveBoard(board);
+      logAction(loadBoard(), 'machine', 'machine-sessions-bootstrapped', { added });
+    }
+  }
+
   if (directionAutoTune(board, now)) saveBoard(board);
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
