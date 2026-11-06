@@ -8757,6 +8757,44 @@ const AUTO_REVIVE_MAX = 2;
  * 四个值缺一不可（历史见 reviveIdleStoppedItems）；revive 路径额外计 revives 封顶，
  * 手动重开不算 revive，不消耗那个额度。
  */
+/**
+ * f-256：重载后自动重开「等重载」的 blocked 条目。
+ *
+ * 为什么：今天 8 个提交卡在等宿主重载，f-225/f-235/f-236 因此被标 blocked；
+ * 但重载真的发生后没有任何机制重开它们 —— blocked 不会被自动唤醒，只能靠人想起来点一下，
+ * 这违背 d-8「机器自己推第一把」：等待条件满足了，机器应该自己醒。
+ *
+ * 判据（两条都要满足，避免误开）：
+ *   ① stallNote / next 里写着「等宿主重载 / 重载后 / plugin-boot / 需要重载」；
+ *   ② 被 block 的时刻（用 updatedAt 当代理）早于本次载入的代码 mtime —— 说明「等到的那版」确实比当初新。
+ * 只处理 lane=auto 或 origin=human 的未收尾条目，其它 blocked（等授权 / 等数据）不动。
+ */
+const RELOAD_STALL_RE = /等宿主重载|重载后|需要重载|plugin-boot|codeMtime|与磁盘一致/;
+
+function reviveReloadBlocked(board, bootMtime, now = Date.now()) {
+  const boot = Number(bootMtime || 0);
+  if (!boot) return [];
+  const revived = [];
+  for (const item of Array.isArray(board.items) ? board.items : []) {
+    if (!item || item.status !== 'blocked') continue;
+    if (item.lane !== 'auto' && item.origin !== 'human') continue;
+    const stall = item.stall && typeof item.stall === 'object' ? textOf(item.stall.note) : '';
+    const blob = `${stall} ${textOf(item.next)}`;
+    if (!RELOAD_STALL_RE.test(blob)) continue;
+    const blockedAt = Number(item.updatedAt || 0);
+    if (blockedAt && blockedAt > boot) continue; // block 得比这版代码还晚 → 不是在等这一版
+    item.status = 'open';
+    item.updatedAt = now;
+    item.stall = { ...(item.stall && typeof item.stall === 'object' ? item.stall : {}), note: '' };
+    rearmMachineRun(board, item, now, { reason: 'reload-landed', from: 'blocked' });
+    revived.push(item.id);
+  }
+  if (revived.length) {
+    logAction(board, 'scheduler', 'rearmed-after-reload', { count: revived.length, items: revived.slice(0, 8), bootMtime: boot });
+  }
+  return revived;
+}
+
 function rearmMachineRun(board, item, now = Date.now(), opts = {}) {
   if (!item || item.lane !== 'auto') return false;
   const sched = board.sched && typeof board.sched === "object" ? board.sched : {};
@@ -12069,11 +12107,18 @@ export function apply(ctx) {
     try {
       const board = loadBoard();
       const stat = fs.statSync(fileURLToPath(import.meta.url));
+      const bootMtime = Math.round(stat.mtimeMs);
       logAction(board, 'scheduler', 'plugin-boot', {
-        codeMtime: Math.round(stat.mtimeMs),
+        codeMtime: bootMtime,
         codeSize: stat.size,
         pid: process.pid,
       });
+      // f-256：等到这一版了，把因为「等重载」停下的条目自己重开。
+      try {
+        reviveReloadBlocked(board, bootMtime, Date.now());
+      } catch {
+        /* 重开失败不影响插件启动 */
+      }
       saveBoard(board);
     } catch {
       /* 留痕失败不影响插件 */
