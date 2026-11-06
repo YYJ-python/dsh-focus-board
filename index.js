@@ -2897,7 +2897,7 @@ function parseOutlineSections(raw) {
   let section = '';
   let pending = null;
   for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
+    const line = rawLine.trim().replace(/^[-*+]\s+/, '');
     if (/^#{1,2}\s+/.test(line)) {
       section = /灵魂/.test(line) ? 'creed' : /格言/.test(line) ? 'maxims' : '';
       pending = null;
@@ -7677,6 +7677,9 @@ const AUTO_PER_DAY = 240;
 // 队列会越堆越长，机器反而哪条都推不动（背压）。
 const AUTO_ITEMS_PER_DIRECTION = 6;
 const AUTO_GAP_MIN = 8;
+// f-147：快车道的间隔（人提的 / dependency-boost 的条目）。设计与注释都写「3 分钟一轮」，
+// 代码里曾写成 0.5 分钟 → 同一焦点 1 分钟被派两轮，白烧一个 agent turn。
+const AUTO_FAST_GAP_MIN = 3;
 const SCAN_EVERY_MS = 5 * 60 * 1000;
 // 机机复活（f-61）：条目因 idle 停住后，方向新一轮把它重新武装，最多 2 次。
 const AUTO_REVIVE_MAX = 2;
@@ -9331,12 +9334,13 @@ function schedTick(now = Date.now()) {
     }
   }
   // 机机不看人机节奏（夜里 minGap 是 60 分钟，那会把机器活拖成一天两轮）。
-  const autoGap = AUTO_GAP_MIN * 60 * 1000;
   // 人提的机机条目（origin=human）用短间隔：让「我接下来会做什么」更快看到行动，
   // 其余机机活保持 8 分钟，避免 token 全面变大。
   // 快节奏判定：人提的截流条目（origin=human）与 agent 按人要求当场建的机机条目（fast=true）。
+  // f-147：这里原来是写死的 0.5 分钟（30 秒），而设计/注释一直是「3 分钟一轮」（见下方 dependency-boost）。
+  // 30 秒的后果是同一焦点 1 分钟被派两轮（2026-11-06 实测 f-138/f-139/f-140 各连派两轮）。
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
-  const gapOf = (item) => (isFastAuto(item) ? 0.5 : AUTO_GAP_MIN) * 60 * 1000;
+  const gapOf = (item) => (isFastAuto(item) ? AUTO_FAST_GAP_MIN : AUTO_GAP_MIN) * 60 * 1000;
   let autoQueued = 0;
   // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
   // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
