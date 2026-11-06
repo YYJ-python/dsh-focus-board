@@ -11379,6 +11379,33 @@ function registerLatestPromptTitle(ctx) {
 
 export function apply(ctx) {
   pluginCtx = ctx;
+  // 会话标题：以「最新一条人类提示词」为最高优先级（望月 2026-11-06）。
+  // 用 ctx.inject 等 sessionTitle 服务就绪再注册 —— apply() 那一刻它可能还没挂载，
+  // 直接 ctx.get 会拿到 undefined 然后**静默不注册**（标题就还是老样子）。
+  // 别人已经注册过 provider 时不抢（一次只允许一个），只在 action 里留痕。
+  ctx.effect(() => {
+    try {
+      if (typeof ctx.inject === 'function') {
+        ctx.inject(['sessionTitle'], (scoped) => {
+          registerLatestPromptTitle(scoped || ctx);
+        });
+      } else {
+        registerLatestPromptTitle(ctx);
+      }
+    } catch (error) {
+      // 注册标题 provider 失败不能拖垮整个插件：其余功能照常。
+      try {
+        const board = loadBoard();
+        logAction(board, 'scheduler', 'title-provider-skipped', {
+          reason: String((error && error.message) || error).slice(0, 200),
+        });
+        saveBoard(board);
+      } catch {
+        /* 留痕也失败就算了 */
+      }
+    }
+    return () => {};
+  });
   // f-203：留一条「这一版代码是什么时候被载入的」。没有它，「宿主载入新代码没有」
   // 只能靠副作用反推（动作数变多、tick 速率变慢……），每验证一次就要猜一轮；
   // 有了 codeMtime，scripts/sched-report.mjs 能直接算「磁盘上的 index.js 比载入的这份新多少」。
