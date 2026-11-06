@@ -12591,15 +12591,28 @@ function registerLatestPromptTitle(ctx) {
     // 别人已经注册了 provider（一次只允许一个）——不抢，留痕后按宿主那套走。
     try {
       const board = loadBoard();
-      logAction(board, 'scheduler', 'title-provider-skipped', {
-        reason: String((error && error.message) || error).slice(0, 200),
-      });
+      logTitleProviderOutcome(board, error);
       saveBoard(board);
     } catch {
       /* 留痕失败不影响启动 */
     }
     return false;
   }
+}
+
+/**
+ * f-328：标题 provider 注册失败的两种情形要分开记。
+ *
+ * 实测：`title-provider-skipped` 出现 7 次，reason 全是
+ * `session-title provider "session-title-all-prompts-llm" is already registered` ——
+ * 这不是失败，是热重载/二次 boot 时宿主里已经有一份在跑；按同一事件名记「跳过」会让人
+ * 每次审计都去追一个假症状。把它记成 `title-provider-known`（无 action），只有真正的
+ * 注册错误才记 `title-provider-skipped`。
+ */
+function logTitleProviderOutcome(board, error) {
+  const reason = String((error && error.message) || error || '').slice(0, 200);
+  const benign = /already registered/i.test(reason);
+  logAction(board, 'scheduler', benign ? 'title-provider-known' : 'title-provider-skipped', { reason });
 }
 
 export function apply(ctx) {
@@ -12621,9 +12634,7 @@ export function apply(ctx) {
       // 注册标题 provider 失败不能拖垮整个插件：其余功能照常。
       try {
         const board = loadBoard();
-        logAction(board, 'scheduler', 'title-provider-skipped', {
-          reason: String((error && error.message) || error).slice(0, 200),
-        });
+        logTitleProviderOutcome(board, error);
         saveBoard(board);
       } catch {
         /* 留痕也失败就算了 */
