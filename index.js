@@ -11902,6 +11902,16 @@ async function schedRoute(req, res) {
   };
   logAction(board, 'human', 'sched-config', { enabled: board.sched.enabled, overrides: Object.keys(overrides) });
   saveBoard(board);
+  // f-252：暂停时清掉「还没开始」的排队活。schedTick 在 enabled=false 时直接 return，
+  // 这些 job 永远不会被派发 —— 不清掉的话「队列已空、可以关机」永远等不到（实测 j-520 挂了一小时）。
+  // 清的是尚未派发的作业，不丢条目：条目仍 open，恢复后按自己的节奏再排。
+  let clearedJobs = 0;
+  if (body.enabled !== undefined && board.sched.enabled === false && Array.isArray(board.sched.jobs) && board.sched.jobs.length) {
+    clearedJobs = board.sched.jobs.length;
+    board.sched = { ...board.sched, jobs: [] };
+    logAction(board, 'human', 'queue-cleared-on-pause', { count: clearedJobs });
+    saveBoard(board);
+  }
   // f-249：按「安静窗口」时把各方向的原生定时任务一起停/启（否则它们照旧每 45 分钟叫一次机器）。
   const native = body.enabled !== undefined ? await setNativePaused(board.sched.enabled === false) : null;
   return sendJson(res, 200, { cfg: schedCfg(board), native });
