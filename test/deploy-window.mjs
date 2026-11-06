@@ -38,15 +38,18 @@ const check = (label, got, expected) => {
 };
 
 const def = __deployWindowOf({});
-check('默认部署窗口起点', def.startHour, 18);
+check('默认部署窗口起点', def.startHour, 0);
 check('默认部署窗口终点', def.endHour, 24);
 
-check('BJ 18:00 应可部署', __inDeploy(nowAt(18, 0), {}), true);
-check('BJ 23:59 应可部署', __inDeploy(nowAt(23, 59), {}), true);
-check('BJ 00:00 不可部署（夜里跑数据）', __inDeploy(nowAt(0, 0), {}), false);
-check('BJ 07:30 不可部署（货盘刷新窗口）', __inDeploy(nowAt(7, 30), {}), false);
-check('BJ 12:00 不可部署（人在用）', __inDeploy(nowAt(12, 0), {}), false);
-check('BJ 17:59 不可部署', __inDeploy(nowAt(17, 59), {}), false);
+// 望月 2026-11-06 二次定调：不要保守，全时段都能部署 ⇒ 默认窗口是全天
+check('BJ 00:00 可部署（默认全天）', __inDeploy(nowAt(0, 0), {}), true);
+check('BJ 07:30 可部署（默认全天）', __inDeploy(nowAt(7, 30), {}), true);
+check('BJ 12:00 可部署（默认全天）', __inDeploy(nowAt(12, 0), {}), true);
+check('BJ 22:00 可部署（默认全天）', __inDeploy(nowAt(22, 0), {}), true);
+// 但窗口仍是配置口子：真要收紧就填小时区间
+const tight = { deployWindow: { startHour: 18, endHour: 24 } };
+check('收紧后 BJ 12:00 不可部署', __inDeploy(nowAt(12, 0), tight), false);
+check('收紧后 BJ 20:00 可部署', __inDeploy(nowAt(20, 0), tight), true);
 
 // 自定义跨零点窗口 22–2
 const custom = { deployWindow: { startHour: 22, endHour: 2 } };

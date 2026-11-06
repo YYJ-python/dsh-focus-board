@@ -38,7 +38,17 @@ ok(
 );
 
 // 4) 队首卡死必须有 stale 出队
-ok(/RUNNER_DEAD_JOB_MS = 30 \* 60 \* 1000/.test(src), '30 分钟 stale 常量还在');
+// 2026-11-06 f-235 把 30 分钟收紧到 10 分钟（排队久了发出去也不合时宜），
+// 断言改成「有这条常量、在 5–30 分钟之间」，别再钉死具体数字 —— 否则一调阈值测试就红。
+const staleMs = (() => {
+  const hit = /RUNNER_DEAD_JOB_MS\s*=\s*(\d+)\s*\*\s*60\s*\*\s*1000/.exec(src);
+  return hit ? Number(hit[1]) : NaN;
+})();
+ok(
+  Number.isFinite(staleMs) && staleMs >= 5 && staleMs <= 30,
+  'stale 常量在 5–30 分钟之间',
+  `实际 ${staleMs} 分钟`,
+);
 ok(/runner-stale/.test(src), 'stale 出队会留诊断日志');
 
 // 5) 条带与面板两处都挂同一个 hook（而不是各写一套）

@@ -41,16 +41,20 @@ const check = (label, got, expected) => {
 };
 
 const def = __windowOf({});
+// 2026-11-06 望月二次定调（「不用这么保守」）：默认全天开，不再把白天整段挡掉。
+// 省成本改由「按价调节奏」承担，而不是停手 —— 所以这里断言的是全天。
 check('默认窗口起点', def.startHour, 0);
-check('默认窗口终点', def.endHour, 9);
+check('默认窗口终点', def.endHour, 24);
 
-// 默认窗口 00:00–09:00
-check('BJ 00:00 应在窗内', __inWindow(bj(0, 0), {}), true);
-check('BJ 08:59 应在窗内', __inWindow(bj(8, 59), {}), true);
-check('BJ 09:00 应出窗口', __inWindow(bj(9, 0), {}), false);
-check('BJ 10:30（高峰）应出窗口', __inWindow(bj(10, 30), {}), false);
-check('BJ 15:00（高峰）应出窗口', __inWindow(bj(15, 0), {}), false);
-check('BJ 23:00 应出窗口（0 点才开始）', __inWindow(bj(23, 0), {}), false);
+check('BJ 00:00 在窗内（默认全天）', __inWindow(bj(0, 0), {}), true);
+check('BJ 09:00 在窗内（默认全天）', __inWindow(bj(9, 0), {}), true);
+check('BJ 15:00 在窗内（默认全天，高峰靠节奏收）', __inWindow(bj(15, 0), {}), true);
+check('BJ 23:00 在窗内（默认全天）', __inWindow(bj(23, 0), {}), true);
+
+// 窗口仍是配置口子：真需要收紧就填小时区间（0–9 点）
+const night = { directionWindow: { startHour: 0, endHour: 9 } };
+check('收紧后 BJ 08:00 在窗内', __inWindow(bj(8, 0), night), true);
+check('收紧后 BJ 15:00 出窗口', __inWindow(bj(15, 0), night), false);
 
 // 跨零点窗口 22:00–06:00
 check('跨零点 23:00 应在窗内', __inWindow(bj(23, 0), { directionWindow: { startHour: 22, endHour: 6 } }), true);
@@ -62,4 +66,4 @@ if (bad.length) {
   for (const item of bad) console.error('   -', item);
   process.exit(1);
 }
-console.log('✅ 大方向窗口：默认 0–9 点（北京时）7 条边界 + 跨零点 3 条，共 12 条断言全过');
+console.log('✅ 大方向窗口：默认全天（望月 2026-11-06 二次定调）+ 收紧成 0–9 点仍生效 + 跨零点 3 条，共 12 条断言全过');
