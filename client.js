@@ -6392,6 +6392,9 @@ function TraceBlock(props) {
     function DirectionsPanel(props) {
       const board = props.board;
       const list = board && Array.isArray(board.directions) ? board.directions : [];
+      // 退役 ≠ 删除：活着的方向正常显示，已退役的收进折叠区，随时能恢复。
+      const liveDirections = list.filter((dir) => dir && dir.status !== 'retired');
+      const retiredDirections = list.filter((dir) => dir && dir.status === 'retired');
       // 调度总开关关掉时大方向也不触发：这一点必须写在脸上，否则人会以为它坏了。
       const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
       const [mode, setMode] = React.useState('');
@@ -6414,6 +6417,8 @@ function TraceBlock(props) {
       // 人提的具体问题：展开哪张卡的输入框 + 正在写的内容。
       const [askOpen, setAskOpen] = React.useState('');
       const [askText, setAskText] = React.useState('');
+      // 已退役的方向默认收起：它们不再派活，但结论与运行史要能翻回来（f-332）。
+      const [showRetired, setShowRetired] = React.useState(false);
       const say = props.say || (() => {});
       const refresh = props.refresh || (() => {});
 
@@ -6718,7 +6723,7 @@ function TraceBlock(props) {
         ),
       );
 
-      const cards = list.map((dir) => {
+      const renderCard = (dir) => {
         const openRuns = runsOf === dir.id;
         return h(
           'div',
@@ -6771,12 +6776,18 @@ function TraceBlock(props) {
                 ? `💻 ${dir.cwd.split(/[\\/]/).filter(Boolean).slice(-2).join('/')}`
                 : '💻 未指定工作空间',
             ),
-            dir.pending
+            dir.pending && dir.status !== 'retired'
               ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)' } }, '已排队，等面板发出')
               : h(
                   'span',
                   { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  dir.status === 'proposed' ? '候选 · 还没采纳' : dir.enabled ? `下次 ${untilText(dir.nextAt)}` : '已暂停',
+                  dir.status === 'proposed'
+                    ? '候选 · 还没采纳'
+                    : dir.status === 'retired'
+                      ? `已退役${dir.retiredAt ? ` · ${stampText(dir.retiredAt)}` : ''}`
+                      : dir.enabled
+                        ? `下次 ${untilText(dir.nextAt)}`
+                        : '已暂停',
                 ),
             dir.lastRunAt
               ? h(
@@ -6812,7 +6823,7 @@ function TraceBlock(props) {
               )
             : null,
           // 人提的具体问题：直接写在这里，收成机机条目由这条方向推 —— 不走对话。
-          askOpen === dir.id
+          dir.status !== 'retired' && askOpen === dir.id
             ? h(
                 'div',
                 { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
@@ -6864,74 +6875,106 @@ function TraceBlock(props) {
                   h('button', { type: 'button', onClick: () => setAskOpen(''), style: BUTTON_STYLE }, '取消'),
                 ),
               )
-            : h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => {
-                    setAskOpen(dir.id);
-                    setAskText('');
+            : dir.status === 'retired'
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      setAskOpen(dir.id);
+                      setAskText('');
+                    },
+                    style: { ...BUTTON_STYLE, alignSelf: 'flex-start' },
                   },
-                  style: { ...BUTTON_STYLE, alignSelf: 'flex-start' },
-                },
-                '🙋 我有个具体问题（收进这条方向，不用在对话里追）',
-              ),
+                  '🙋 我有个具体问题（收进这条方向，不用在对话里追）',
+                ),
           h(
             'div',
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-            h(
-              'button',
-              {
-                type: 'button',
-                disabled: busy,
-                onClick: async () => {
-                  setBusy(true);
-                  const data = await postDirection({ action: 'run', id: dir.id });
-                  setBusy(false);
-                  if (!data) return say('排队失败（Host 没重载？）');
-                  say(
-                    data.queued
-                      ? `「${dir.title}」已排队，15 秒内由焦点台面板发出去`
-                      : data.note || '已经有一轮在队列里',
-                  );
-                  refresh();
-                },
-                style: { ...BUTTON_STYLE, fontWeight: 600 },
-              },
-              '立即执行一次',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                disabled: busy,
-                title: '在这个工作空间里真跑一句 node --version，看 shell 到底能不能起来',
-                onClick: async () => {
-                  setBusy(true);
-                  const data = await postDirection({ action: 'probe', id: dir.id });
-                  setBusy(false);
-                  if (!data) return say('体检没发起（Host 没重载？）');
-                  if (data.error) return say(data.error);
-                  setProbe({ dirId: dir.id, sessionId: data.probeSessionId });
-                  say(`已在 ${dir.cwd} 里跑一句 node --version，结果在下面`);
-                },
-                style: BUTTON_STYLE,
-              },
-              '体检 shell',
-            ),
+            dir.status === 'retired'
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    onClick: async () => {
+                      setBusy(true);
+                      const data = await postDirection({ action: 'run', id: dir.id });
+                      setBusy(false);
+                      if (!data) return say('排队失败（Host 没重载？）');
+                      say(
+                        data.queued
+                          ? `「${dir.title}」已排队，15 秒内由焦点台面板发出去`
+                          : data.note || '已经有一轮在队列里',
+                      );
+                      refresh();
+                    },
+                    style: { ...BUTTON_STYLE, fontWeight: 600 },
+                  },
+                  '立即执行一次',
+                ),
+            dir.status === 'retired'
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    title: '在这个工作空间里真跑一句 node --version，看 shell 到底能不能起来',
+                    onClick: async () => {
+                      setBusy(true);
+                      const data = await postDirection({ action: 'probe', id: dir.id });
+                      setBusy(false);
+                      if (!data) return say('体检没发起（Host 没重载？）');
+                      if (data.error) return say(data.error);
+                      setProbe({ dirId: dir.id, sessionId: data.probeSessionId });
+                      say(`已在 ${dir.cwd} 里跑一句 node --version，结果在下面`);
+                    },
+                    style: BUTTON_STYLE,
+                  },
+                  '体检 shell',
+                ),
             h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () =>
-                  dir.status === 'proposed'
-                    ? act({ action: 'accept', id: dir.id }, '已采纳')
-                    : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
-                style: BUTTON_STYLE,
-              },
-              dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
-            ),
+            dir.status === 'retired'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    onClick: () => act({ action: 'restore', id: dir.id }, '已恢复'),
+                    style: { ...BUTTON_STYLE, fontWeight: 600 },
+                  },
+                  '↩ 恢复',
+                )
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () =>
+                      dir.status === 'proposed'
+                        ? act({ action: 'accept', id: dir.id }, '已采纳')
+                        : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
+                    style: BUTTON_STYLE,
+                  },
+                  dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
+                ),
+            dir.status === 'proposed' || dir.status === 'retired'
+              ? null
+              : h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: busy,
+                    onClick: () => {
+                      if (!window.confirm(`退役「${dir.title}」？之后不再派活，历史与条目保留，可随时恢复。`)) return;
+                      act({ action: 'retire', id: dir.id }, '已退役');
+                    },
+                    style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
+                  },
+                  '⏹ 退役',
+                ),
             h(
               'button',
               {
@@ -7013,7 +7056,9 @@ function TraceBlock(props) {
               )
             : null,
         );
-      });
+      };
+      const cards = liveDirections.map(renderCard);
+      const retiredCards = retiredDirections.map(renderCard);
 
       return h(
         'div',
@@ -7148,7 +7193,33 @@ function TraceBlock(props) {
         mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
         h(DirBriefCard, { brief: board && board.dirBrief }),
         list.length
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+              ...cards,
+              retiredDirections.length
+                ? h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        onClick: () => setShowRetired((prev) => !prev),
+                        style: {
+                          ...BUTTON_STYLE,
+                          alignSelf: 'flex-start',
+                          color: 'var(--dsw-alias-label-secondary)',
+                        },
+                      },
+                      showRetired ? `收起已退役（${retiredDirections.length}）` : `已退役 ${retiredDirections.length} 条（点开查看 / 恢复）`,
+                    ),
+                    showRetired
+                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...retiredCards)
+                      : null,
+                  )
+                : null,
+            )
           : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，默认每 60 分钟（可改；机器车道要一天醒 24 次，不是醒一次）。'),
       );
     }

@@ -3974,6 +3974,62 @@ function normalizeDirectionTagInput(raw) {
  * 但人也确实想不起自己去建 —— 于是让 AI 从人的原话里找规律，写成候选，人只做刹车。
  * 判据：候选默认不启用（status=proposed），置信度够高且工作空间可用才自动采纳。
  */
+/**
+ * 大方向退役 / 恢复的唯一实现（f-332）。
+ *
+ * 为什么单独抽出来：工具（focus）与面板（HTTP）两条入口必须用同一套判定；
+ * 各写一份的话，退化的往往不是「能不能退」，而是「退了原生任务没清、或退役状态读盘就丢」。
+ * 判据：有未收尾条目不许退役（先收尾或转交）；退役时清掉原生任务，恢复时交给 syncDirectionNative 重建。
+ */
+function setDirectionRetired(board, dir, wantRetired, now, actor = 'machine') {
+  if (wantRetired) {
+    const openItems = (board.items || []).filter(
+      (it) => it.directionId === dir.id && ['open', 'doing', 'blocked'].includes(it.status),
+    );
+    if (openItems.length) {
+      return {
+        ok: false,
+        text: `${dir.id} 还有 ${openItems.length} 条未收尾（${openItems.map((it) => it.id).join(' / ')}）：先 close / drop，或 focus update <id> direction=<另一条方向> 转交，再退役。`,
+      };
+    }
+  }
+  dir.status = wantRetired ? 'retired' : 'active';
+  dir.enabled = !wantRetired;
+  dir.retiredAt = wantRetired ? now : null;
+  dir.updatedAt = now;
+  if (wantRetired) {
+    // 退役必须把原生定时任务也清掉，否则宿主还会按点唤起一个已经退役的方向。
+    dir.nativeScheduleId = '';
+    dir.nativeTiming = '';
+    Promise.resolve()
+      .then(() => dropNativeSchedulesOfDirection({ id: dir.id }))
+      .then((result) => {
+        if (!result || result.ok !== true) {
+          logAction(loadBoard(), actor, 'direction-native-drop-failed', {
+            directionId: dir.id,
+            reason: textOf(result && result.reason).slice(0, 120),
+          });
+        } else if (Number(result.deleted || 0) > 0) {
+          logAction(loadBoard(), actor, 'direction-native-dropped', {
+            directionId: dir.id,
+            deleted: Number(result.deleted || 0),
+          });
+        }
+      })
+      .catch(() => {});
+  }
+  logAction(board, actor, wantRetired ? 'direction-retired' : 'direction-restored', {
+    directionId: dir.id,
+    title: dir.title,
+  });
+  return {
+    ok: true,
+    text: wantRetired
+      ? `已退役 ${dir.id}「${dir.title}」：不再派活，历史与条目保留，可在面板「已退役」里恢复。`
+      : `已恢复 ${dir.id}「${dir.title}」：从下一个调度点开始重新派活。`,
+  };
+}
+
 function directionAction(board, args, sessionId, now) {
   const mode = textOf(args.mode) || 'list';
   const dirs = normalizeDirections(board.directions);
@@ -3984,7 +4040,15 @@ function directionAction(board, args, sessionId, now) {
       text: dirs
         .map(
           (dir) =>
-            `${dir.id}「${dir.title}」${dir.status === 'proposed' ? '候选·未启用' : dir.enabled ? '生效' : '停用'}${
+            `${dir.id}「${dir.title}」${
+              dir.status === 'proposed'
+                ? '候选·未启用'
+                : dir.status === 'retired'
+                  ? `已退役${dir.retiredAt ? `（${localDayKey(dir.retiredAt)}）` : ''}`
+                  : dir.enabled
+                    ? '生效'
+                    : '停用'
+            }${
               dir.origin === 'ai' ? ' · AI 提议' : ''
             }${dir.tags.length ? ` · 关键词 ${dir.tags.join('、')}` : ''}`,
         )
@@ -4087,43 +4151,37 @@ function directionAction(board, args, sessionId, now) {
     return { ok: true, id: dir.id, text: `已采纳 ${dir.id}「${dir.title}」：从下一个调度点开始跑。` };
   }
 
-  if (mode === 'update' && (args.status === 'retired' || args.status === 'active')) {
-    // 大方向会退役（2026-11-06 望月：方向不能一直做加法，优化到一定程度就该退役）。
-    // 退役 ≠ 删除：status=retired + enabled=false，保留标题/提示词/条目与运行史，面板「已退役」可查、可一键恢复。
-    const wantRetired = args.status === 'retired';
-    if (wantRetired) {
-      const openItems = (board.items || []).filter(
-        (it) => it.directionId === dir.id && ['open', 'doing', 'blocked'].includes(it.status),
-      );
-      if (openItems.length) {
-        return {
-          ok: false,
-          text: `${dir.id} 还有 ${openItems.length} 条未收尾（${openItems.slice(0, 3).map((it) => it.id).join(' / ')}）：先把它们收尾或转交，再退役。`,
-        };
-      }
-    }
-    dir.status = wantRetired ? 'retired' : 'active';
-    dir.enabled = !wantRetired;
-    dir.retiredAt = wantRetired ? now : null;
-    dir.updatedAt = now;
+  if (mode === 'retire' || mode === 'restore') {
+    const wantRetired = mode === 'retire';
+    const result = setDirectionRetired(board, dir, wantRetired, now, 'machine');
+    if (!result.ok) return result;
     board.directions = dirs;
     saveBoard(board);
-    logAction(board, 'machine', wantRetired ? 'direction-retired' : 'direction-restored', {
-      directionId: dir.id,
-      title: dir.title,
-    });
-    try {
-      syncDirectionNative(dir.id);
-    } catch {
-      /* 原生任务同步失败不影响退役本身：下一 tick 会再对账 */
+    if (!wantRetired) {
+      try {
+        syncDirectionNative(dir.id);
+      } catch {
+        /* 原生任务同步失败不影响恢复本身：下一 tick 会再对账 */
+      }
     }
-    return {
-      ok: true,
-      id: dir.id,
-      text: wantRetired
-        ? `已退役 ${dir.id}「${dir.title}」：不再派活，历史与条目保留，可在面板「已退役」里恢复。`
-        : `已恢复 ${dir.id}「${dir.title}」：从下一个调度点开始重新派活。`,
-    };
+    return { ok: true, id: dir.id, text: result.text };
+  }
+
+  if (mode === 'update' && (args.status === 'retired' || args.status === 'active')) {
+    // 兼容旧调法（mode=update + status）：与 mode=retire/restore 走同一个实现，不各写一份。
+    const wantRetired = args.status === 'retired';
+    const result = setDirectionRetired(board, dir, wantRetired, now, 'machine');
+    if (!result.ok) return result;
+    board.directions = dirs;
+    saveBoard(board);
+    if (!wantRetired) {
+      try {
+        syncDirectionNative(dir.id);
+      } catch {
+        /* 原生任务同步失败不影响恢复本身：下一 tick 会再对账 */
+      }
+    }
+    return { ok: true, id: dir.id, text: result.text };
   }
 
   if (mode === 'update') {
@@ -4158,7 +4216,7 @@ function directionAction(board, args, sessionId, now) {
     return { ok: true, id: dir.id, text: `已删掉候选 ${dir.id}「${dir.title}」。` };
   }
 
-  return { ok: false, text: `direction 的 mode 不认识：${mode}。可选 list / propose / accept / update / remove。` };
+  return { ok: false, text: `direction 的 mode 不认识：${mode}。可选 list / propose / accept / retire / restore / update / remove。` };
 }
 
 function reviewAction(board, args, now) {
@@ -4230,9 +4288,9 @@ const TOOL = {
       },
       mode: {
         type: 'string',
-        enum: ['list', 'propose', 'accept', 'update', 'remove'],
+        enum: ['list', 'propose', 'accept', 'retire', 'restore', 'update', 'remove'],
         description:
-          'direction 用：list=看现有方向；propose=把归纳出的候选方向写进账本（status=proposed，不启用）；accept=采纳候选（同时交给宿主原生「自动化任务」周期性唤醒）；update=改候选；remove=删掉 AI 提的候选。',
+          'direction 用：list=看现有方向（含已退役）；propose=把归纳出的候选方向写进账本（status=proposed，不启用）；accept=采纳候选（同时交给宿主原生「自动化任务」周期性唤醒）；retire=退役（不再派活、保留历史与条目，有未收尾会拒绝并列出）；restore=从已退役恢复；update=改候选；remove=删掉 AI 提的候选。',
       },
       topic: {
         type: 'string',
@@ -9766,13 +9824,20 @@ function normalizeDirections(raw) {
   return raw
     .filter((entry) => entry && typeof entry.id === 'string')
     .slice(0, DIRECTION_MAX)
-    .map((entry) => ({
+    .map((entry) => {
+      // 状态：proposed=AI 归纳出来的候选（不启用、不派活，等人一键采纳或自动采纳）；
+      // active=生效；paused=人手动暂停；retired=已退役（f-332：不再派活，保留历史与条目，可恢复）。
+      // 老数据没有 status，一律当 active，行为不变。
+      // 这里以前只认 proposed / paused，于是 retired 写进库、下一次 loadBoard 就被抹成 active
+      // （面板显示「已暂停」，点一下启用就静默复活）—— 退役等于没发生。
+      const status = ['proposed', 'paused', 'retired'].includes(textOf(entry.status))
+        ? textOf(entry.status)
+        : 'active';
+      return {
       id: entry.id,
       title: textOf(entry.title).slice(0, 120),
       prompt: textOf(entry.prompt).slice(0, 8000),
-      // 状态：proposed=AI 归纳出来的候选（不启用、不派活，等人一键采纳或自动采纳）；
-      // active=生效；paused=人手动暂停。老数据没有 status，一律当 active，行为不变。
-      status: ['proposed', 'paused'].includes(textOf(entry.status)) ? textOf(entry.status) : 'active',
+      status,
       // 来源：human=人写的；ai=AI 从人的提示词里归纳出来的。
       origin: textOf(entry.origin) === 'ai' ? 'ai' : 'human',
       confidence: Math.max(0, Math.min(1, Number(entry.confidence) || 0)),
@@ -9782,13 +9847,16 @@ function normalizeDirections(raw) {
         .slice(0, 20),
       proposedAt: Number(entry.proposedAt || 0),
       acceptedAt: Number(entry.acceptedAt || 0),
+      // 退役时间（f-332）：与 status 同一原因 —— 不在归一化结果里的字段，读盘一轮就没了。
+      retiredAt: Number(entry.retiredAt || 0),
       // 原生「自动化任务」的 id：有它就说明这条方向的周期唤醒交给宿主了（焦点台不再自己排）。
       nativeScheduleId: textOf(entry.nativeScheduleId),
       // 建原生任务时用的时间表指纹（f-145）：**必须落盘再读回来**。以前这里没保留它，
       // loadBoard 每次都把它丢掉，于是对账永远看到「空」：既判不出节奏漂移，也会让
       // 每次保存时间表都删旧建新（d-9 就停在 daily 00:30 一天只跑一次）。
       nativeTiming: textOf(entry.nativeTiming).slice(0, 200),
-      enabled: entry.enabled !== false && textOf(entry.status) !== 'proposed',
+      // 退役 / 候选一律不启用：只信 enabled 会被旧账本里的 true 顶回来，出现「已退役却在跑」。
+      enabled: entry.enabled !== false && status !== 'proposed' && status !== 'retired',
       schedule: normalizeDirectionSchedule(entry.schedule),
       // BE WATER 的基准节奏：自适应只在这个基准上收紧/放松，不动人手动设的值。
       baseIntervalMin: Number(entry.baseIntervalMin || 0),
@@ -9813,7 +9881,8 @@ function normalizeDirections(raw) {
       lastRunDay: textOf(entry.lastRunDay),
       lastResult: textOf(entry.lastResult).slice(0, 200),
       runs: Array.isArray(entry.runs) ? entry.runs.slice(-20) : [],
-    }));
+      };
+    });
 }
 
 const WEEKDAY_CN = ['一', '二', '三', '四', '五', '六', '日'];
@@ -10153,6 +10222,8 @@ function publicDirections(board, now = Date.now()) {
       title: dir.title,
       prompt: dir.prompt,
       status: dir.status,
+      // 退役时间：面板「已退役」区与恢复按钮靠它显示「什么时候退的」。
+      retiredAt: Number(dir.retiredAt || 0) || null,
       origin: dir.origin,
       confidence: dir.confidence,
       evidence: dir.evidence,
@@ -10673,8 +10744,30 @@ async function directionRoute(req, res) {
     return reply({ probe: true, probeSessionId });
   }
 
+  if (action === 'retire' || action === 'restore') {
+    const wantRetired = action === 'retire';
+    const result = setDirectionRetired(board, dir, wantRetired, now, 'human');
+    if (!result.ok) return sendJson(res, 400, { error: result.text });
+    board.directions = dirs;
+    saveBoard(board);
+    if (!wantRetired) {
+      try {
+        syncDirectionNative(dir.id);
+      } catch {
+        /* 原生任务同步失败不影响恢复本身：下一 tick 会再对账 */
+      }
+    }
+    return reply({ id: dir.id, status: dir.status, enabled: dir.enabled });
+  }
+
   if (action === 'toggle') {
-    dir.enabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
+    const wantEnabled = body.enabled !== undefined ? Boolean(body.enabled) : !dir.enabled;
+    dir.enabled = wantEnabled;
+    // 从「已退役」里点启用 = 恢复：不能留下 status=retired + enabled=true 这种自相矛盾的状态。
+    if (wantEnabled && dir.status === 'retired') {
+      dir.status = 'active';
+      dir.retiredAt = null;
+    }
     if (!dir.enabled) {
       // 停用就按标题前缀清扫该方向的全部原生任务（不依赖 nativeScheduleId，那个指向可能已丢）。
       const snapshot = { id: dir.id };
@@ -10699,7 +10792,7 @@ async function directionRoute(req, res) {
     dir.updatedAt = now;
     board.directions = dirs;
     saveBoard(board);
-    return reply({ id: dir.id, enabled: dir.enabled });
+    return reply({ id: dir.id, enabled: dir.enabled, status: dir.status });
   }
 
   if (action === 'delete') {
