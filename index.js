@@ -2022,21 +2022,32 @@ function nativeCadenceDrift(dirs, aliveIds, timingOf = nativeTimingOf) {
  * 返回什么没人写过）。宁可多认几个字段名，也不要因为字段名猜错就整条链路静默失效。
  * 纯函数，便于单测注入各种形状。
  */
+
+/**
+ * f-180：时间字段一律走这里 —— durable 存储里是 ISO 字符串（`2026-11-06T05:31:28.064Z`），
+ * catalog 行的形态未知（可能数字、也可能字符串）。只认 number 会把真实数据全判成 0
+ * （2026-11-06 实测踩到：store 明明有 lastDelivery，回退读出来却是 0）。
+ */
+function epochOf(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = typeof value === 'string' ? Date.parse(value) : Number(value);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 function nativeDeliverySnapshot(row) {
   if (!row || typeof row !== 'object') return { deliveredAt: 0, nextAt: 0, sessionId: '' };
-  const num = (v) => {
-    const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  };
   const last = row.lastDelivery && typeof row.lastDelivery === 'object' ? row.lastDelivery : {};
   const deliveredAt =
-    num(last.scheduledAt) ||
-    num(last.deliveredAt) ||
-    num(row.lastDeliveredAt) ||
-    num(row.deliveredAt) ||
-    num(row.lastDeliveryAt);
+    epochOf(last.scheduledAt) ||
+    epochOf(last.deliveredAt) ||
+    epochOf(row.lastDeliveredAt) ||
+    epochOf(row.deliveredAt) ||
+    epochOf(row.lastDeliveryAt);
   const nextAt =
-    num(row.nextRunAt) || num(row.scheduledAt) || num(row.nextAt) || num(row.next && row.next.scheduledAt);
+    epochOf(row.nextRunAt) ||
+    epochOf(row.scheduledAt) ||
+    epochOf(row.nextAt) ||
+    epochOf(row.next && row.next.scheduledAt);
   const sessionId = textOf(row.sessionId) || textOf(row.target && row.target.sessionId);
   return { deliveredAt, nextAt, sessionId };
 }
@@ -2054,6 +2065,36 @@ function applyNativeDelivery(dir, row) {
   dir.nativeDeliveredAt = snap.deliveredAt;
   if (snap.nextAt) dir.nativeNextAt = snap.nextAt;
   return { changed: true, deliveredAt: snap.deliveredAt, nextAt: Number(dir.nativeNextAt || 0) };
+}
+
+/**
+ * f-180 回退数据源：DSH 的 durable 存储在 `<DSH_HOME>/storages/schedule.json` 的
+ * `tables.tasks[scheduleId]` 里（2026-11-06 实测：`record.kind/everySeconds/scheduledAt`
+ * 与 `lastDelivery.scheduledAt/deliveredAt` 都在那里），而 `catalog()` 返回的行**不带**这些字段
+ * （实测 d-8：catalog 有这一行、nativeDeliveredAt 永远是 0）。
+ * 纯函数：单测直接喂真实 store 的片段，不碰文件。
+ */
+function deliveryFromStore(storeJson, scheduleId) {
+  const sid = textOf(scheduleId);
+  if (!sid || !storeJson || typeof storeJson !== 'object') return { deliveredAt: 0, nextAt: 0 };
+  const tasks = storeJson.tables && typeof storeJson.tables === 'object' ? storeJson.tables.tasks : null;
+  const entry = tasks && typeof tasks === 'object' ? tasks[sid] : null;
+  if (!entry || typeof entry !== 'object') return { deliveredAt: 0, nextAt: 0 };
+  const last = entry.lastDelivery && typeof entry.lastDelivery === 'object' ? entry.lastDelivery : {};
+  const rec = entry.record && typeof entry.record === 'object' ? entry.record : {};
+  return {
+    deliveredAt: epochOf(last.scheduledAt) || epochOf(last.deliveredAt),
+    nextAt: epochOf(rec.scheduledAt) || epochOf(entry.nextRunAt),
+  };
+}
+
+/** 只读一次 durable 存储；读不到就返回 null（调用方跳过，不影响对账主流程）。 */
+function readScheduleStore() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(homeDir(), 'storages', 'schedule.json'), 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 async function reconcileNativeSchedules() {
@@ -2096,6 +2137,35 @@ async function reconcileNativeSchedules() {
         at: one.at,
         nextAt: one.next,
       });
+    }
+  }
+  // f-180 回退：catalog 行不带投递字段（2026-11-06 实测 d-8）→ 读 durable 存储补上。
+  // 只在「有方向还缺投递记录」时才碰这个文件，别每 10 分钟白读一次。
+  if (dirs.some((dir) => dir.nativeScheduleId && alive.has(dir.nativeScheduleId) && !Number(dir.nativeDeliveredAt || 0))) {
+    const store = readScheduleStore();
+    const fromStore = [];
+    if (store) {
+      for (const dir of dirs) {
+        if (!dir.nativeScheduleId || !alive.has(dir.nativeScheduleId)) continue;
+        if (Number(dir.nativeDeliveredAt || 0) > 0) continue;
+        const snap = deliveryFromStore(store, dir.nativeScheduleId);
+        if (!snap.deliveredAt) continue;
+        const move = applyNativeDelivery(dir, { deliveredAt: snap.deliveredAt, nextAt: snap.nextAt });
+        if (!move.changed) continue;
+        fromStore.push({ id: dir.id, at: move.deliveredAt, next: move.nextAt });
+      }
+    }
+    if (fromStore.length) {
+      board.directions = dirs;
+      saveBoard(board);
+      for (const one of fromStore) {
+        logAction(board, 'scheduler', 'direction-native-delivered', {
+          directionId: one.id,
+          at: one.at,
+          nextAt: one.next,
+          source: 'store',
+        });
+      }
     }
   }
   // 节奏对账：一次只重排一条，别在同一轮里打爆 schedule 服务；剩下的下一轮继续。
@@ -3101,18 +3171,34 @@ const MAXIMS = [
  * 解析不到时由调用方回退到上面的常量，保证提示词永远不空。
  */
 function parseOutlineSections(raw) {
-  const out = { creed: [], maxims: [] };
+  const out = { creed: [], maxims: [], mottos: [] };
   if (!raw || typeof raw !== 'string') return out;
   let section = '';
   let pending = null;
+  let motto = null;
   for (const rawLine of raw.split(/\r?\n/)) {
     const line = rawLine.trim().replace(/^[-*+]\s+/, '');
     if (/^#{1,2}\s+/.test(line)) {
-      section = /灵魂/.test(line) ? 'creed' : /格言/.test(line) ? 'maxims' : '';
       pending = null;
+      motto = null;
+      if (/灵魂/.test(line)) section = 'creed';
+      else if (/格言/.test(line)) section = 'maxims';
+      else if (/名言/.test(line)) {
+        section = 'mottos';
+        motto = {
+          name: line.replace(/^#+\s+/, '').replace(/^名言(大纲)?\s*[：:]\s*/, '').trim() || '名言',
+          body: [],
+        };
+        out.mottos.push(motto);
+      } else section = '';
       continue;
     }
     if (!section || !line) continue;
+    if (section === 'mottos') {
+      // 名言小节是整段引文 + 用法，不拆条目：原样收进来（去掉引用号），注入时整段贴出。
+      if (motto) motto.body.push(rawLine.trim().replace(/^>\s?/, ''));
+      continue;
+    }
     const matched = line.match(/^\*\*(.+?)\*\*\s*(.*)$/);
     if (matched) {
       const name = matched[1].replace(/[。.．]+$/, '').trim();
@@ -3130,20 +3216,22 @@ function parseOutlineSections(raw) {
     }
     if (pending && /^判据[：:]/.test(line)) pending.judge = line.replace(/^判据[：:]\s*/, '').trim();
   }
+  for (const entry of out.mottos) entry.body = entry.body.join('\n').trim();
   return out;
 }
 
-/** 从机器级大纲取灵魂/格言：文件里真的写出来的那一段优先，缺节才回退常量。 */
+/** 从机器级大纲取灵魂/格言/名言：文件里真的写出来的那一段优先，缺节才回退常量。 */
 function outlineSectionEntries() {
   try {
     const parsed = parseOutlineSections(fs.readFileSync(OUTLINE_GLOBAL(), 'utf8'));
     return {
       creed: parsed.creed.length ? parsed.creed : CREED,
       maxims: parsed.maxims.length ? parsed.maxims : MAXIMS,
-      fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+      mottos: parsed.mottos,
+      fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0 || parsed.mottos.length > 0,
     };
   } catch {
-    return { creed: CREED, maxims: MAXIMS, fromFile: false };
+    return { creed: CREED, maxims: MAXIMS, mottos: [], fromFile: false };
   }
 }
 
@@ -3154,7 +3242,8 @@ function sectionsOfOutline(outline) {
   return {
     creed: parsed.creed.length ? parsed.creed : CREED,
     maxims: parsed.maxims.length ? parsed.maxims : MAXIMS,
-    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    mottos: parsed.mottos,
+    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0 || parsed.mottos.length > 0,
   };
 }
 
@@ -3284,10 +3373,14 @@ function outlineDriftOf(text) {
   if (!parsed.creed.length) fallbackSections.push('creed');
   if (!parsed.maxims.length) fallbackSections.push('maxims');
   return {
-    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0 || parsed.mottos.length > 0,
     fallbackSections,
     missingInFile,
-    counts: { creed: parsed.creed.length || CREED.length, maxims: parsed.maxims.length || MAXIMS.length },
+    counts: {
+      creed: parsed.creed.length || CREED.length,
+      maxims: parsed.maxims.length || MAXIMS.length,
+      mottos: parsed.mottos.length,
+    },
   };
 }
 
@@ -3307,6 +3400,7 @@ function creedBlock(sections) {
   const entries = sections || outlineSectionEntries();
   const rows = entries.creed.map((entry, index) => `${index + 1}. **${entry.name}**：${entry.line}判据：${entry.judge}`);
   const maxims = entries.maxims.map((entry) => `- ${entry.name}：${entry.line}`).join('\n');
+  const mottos = (entries.mottos || []).map((entry) => `【${entry.name}】\n${entry.body}`).join('\n\n');
   return [
     '【焦点台灵魂（望月 2026-11-06 定）】交付/收尾前先过这三条，任一条过不去就不算干完：',
     ...rows,
@@ -3316,6 +3410,7 @@ function creedBlock(sections) {
     '',
     '【格言（判断歪了就看这几句）】',
     maxims,
+    ...(mottos ? ['', '【名言（当判断变形时看这一段）】', mottos] : []),
   ].join('\n');
 }
 
@@ -6310,7 +6405,8 @@ function outlinePayload() {
     // 焦点台的灵魂 + 格言：**从文件解析**（面板与每步注入同源），缺节才回退常量。
     creed,
     maxims,
-    sectionsFromFile: parsed.creed.length > 0 || parsed.maxims.length > 0,
+    mottos: parsed.mottos,
+    sectionsFromFile: parsed.creed.length > 0 || parsed.maxims.length > 0 || parsed.mottos.length > 0,
     drift: outlineDriftOf(text),
     source: '焦点台大纲（DSH 级 · 跨工作空间 · 不依赖 AI_GUARD）',
   };
