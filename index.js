@@ -10145,14 +10145,19 @@ async function dispatchSubagent({ parentSessionId, item, kind = 'probe', task = 
 
   let activation;
   try {
+    // 注意：AbortSignal 要放**顶层 spec.signal**（resolveDirectory 读它），
+    // 只放 request.signal 会报 "Cannot read properties of undefined (reading 'throwIfAborted')"
+    // —— 2026-11-06 实测踩到。
+    const signal = AbortSignal.timeout(SUBAGENT_TIMEOUT_MS);
     activation = await avail.service.startActivation({
       provider: avail.provider,
       label,
+      signal,
       request: {
         cwd: workDir,
         prompt: [{ type: 'text', text: subagentResultPrompt(subId, resultFile, task) }],
         parent,
-        signal: AbortSignal.timeout(SUBAGENT_TIMEOUT_MS),
+        signal,
         label,
       },
       delivery: 'parent',
