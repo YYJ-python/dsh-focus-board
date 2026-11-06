@@ -217,7 +217,16 @@ function isMachineSession(sessionId) {
   if (!sid) return false;
   const board = loadBoard();
   const sessions = board.sched && board.sched.machineSessions;
-  return Boolean(sessions && typeof sessions === 'object' && sessions[sid]);
+  if (sessions && typeof sessions === 'object' && sessions[sid]) return true;
+  // 双保险：登记可能比会话文件晚（或那次 saveBoard 被并发覆盖），
+  // 子代理台账里的 childSessionId 也算机器会话。
+  const subs = board.sched && board.sched.subagents;
+  if (subs && typeof subs === 'object') {
+    for (const entry of Object.values(subs)) {
+      if (entry && textOf(entry.childSessionId) === sid) return true;
+    }
+  }
+  return false;
 }
 
 function mergeBoardSidecar(board, file) {
