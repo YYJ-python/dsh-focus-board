@@ -8740,6 +8740,11 @@ function normalizeDirections(raw) {
       nativeTiming: textOf(entry.nativeTiming).slice(0, 200),
       enabled: entry.enabled !== false && textOf(entry.status) !== 'proposed',
       schedule: normalizeDirectionSchedule(entry.schedule),
+      // BE WATER 的基准节奏：自适应只在这个基准上收紧/放松，不动人手动设的值。
+      baseIntervalMin: Number(entry.baseIntervalMin || 0),
+      // 机器会话用哪个 agent preset 建（空=profile 默认；cordis=创造模式）。
+      // 必须在这个白名单里，否则 save/load 一轮就被抹掉（2026-11-06 实测踩到）。
+      agentPreset: textOf(entry.agentPreset).slice(0, 40),
       // 工作空间（必填）：机器会话的 cwd。hostSessionCwd 记录「建会话时用的是哪个目录」，
       // 两者不一致就说明换过目录，旧会话不能复用（会话的 cwd 建的时候就定死了）。
       cwd: textOf(entry.cwd).slice(0, 300),
