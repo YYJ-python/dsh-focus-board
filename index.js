@@ -11306,6 +11306,77 @@ function activityState(board) {
 export const name = NS;
 export const inject = ['tools', 'systemPrompt', 'webServer'];
 
+/**
+ * 会话标题的取词：**最新一条人类提示词**的首行（望月 2026-11-06 定）。
+ *
+ * 为什么不走 LLM：host 自带的两个标题 provider（first-prompt / all-prompts）都要每轮多一次
+ * 模型调用，而望月要的语义很简单 —— 标题就是「人最后说的一件事」。本地截断零成本、可预期、
+ * 也不会因为模型抽风把标题写成别的东西。
+ */
+function latestPromptTitle(text) {
+  const raw = textOf(text);
+  if (!raw) return '';
+  const first = raw
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!first) return '';
+  const cleaned = first
+    // 插件自己注入的标记前缀不属于人的正文（自动推进 / 重新判断 / 焦点 / 大方向）
+    .replace(/^【(?:自动推进|重新判断|自动|焦点|大方向)[^】]*】\s*/, '')
+    .replace(/^#{1,6}\s*/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/`{1,3}/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const cjk = /[\u3400-\u9fff]/.test(cleaned);
+  const limit = cjk ? 24 : 42;
+  const chars = Array.from(cleaned);
+  return chars.length > limit ? `${chars.slice(0, limit).join('')}…` : cleaned;
+}
+
+/**
+ * 注册「最新人类提示词」标题 provider。
+ *
+ * DSH 默认只在会话第一条人类消息上落一次 fallback 标题，之后**再也不变** ——
+ * 于是一个会话聊到第十件事，标题还停在第一件事上。这里把节奏改成 all-prompts：
+ * 每条新的人类提示词都重算一次标题，取词就是上面那个纯函数。
+ *
+ * 只影响 `source.kind === 'user'` 的消息（宿主自己过滤）：插件/调度器注入的提示词
+ * 不会被当成「人在说话」，机器会话仍由 machineSessionTitle 单独命名。
+ */
+function registerLatestPromptTitle(ctx) {
+  try {
+    const titles = typeof ctx.get === 'function' ? ctx.get('sessionTitle') : undefined;
+    if (!titles || typeof titles.register !== 'function') return false;
+    titles.register({
+      id: 'latest-human-prompt',
+      automatic: 'all-prompts',
+      async generate(request) {
+        const messages = Array.isArray(request && request.messages) ? request.messages : [];
+        const last = messages[messages.length - 1];
+        const title = latestPromptTitle(last && last.text);
+        if (!title) throw new Error('latest-human-prompt: 没有可用的人类提示词');
+        return { title, messageSeqs: [last.seq] };
+      },
+    });
+    return true;
+  } catch (error) {
+    // 别人已经注册了 provider（一次只允许一个）——不抢，留痕后按宿主那套走。
+    try {
+      const board = loadBoard();
+      logAction(board, 'scheduler', 'title-provider-skipped', {
+        reason: String((error && error.message) || error).slice(0, 200),
+      });
+      saveBoard(board);
+    } catch {
+      /* 留痕失败不影响启动 */
+    }
+    return false;
+  }
+}
+
 export function apply(ctx) {
   pluginCtx = ctx;
   // f-203：留一条「这一版代码是什么时候被载入的」。没有它，「宿主载入新代码没有」
