@@ -66,16 +66,16 @@ ok(text.indexOf('收口（') > text.indexOf('下一步：'), '收口在下一步
 const bare = __machinePrompt({ id: 'f-2', title: '极简' });
 ok(bare.includes('收口（本轮结束前必须做到，三选一）'), '极简条目同样带收口');
 
-// f-223：首轮给信条全文，之后用紧凑守则（全文约占提示词 82%，不必每轮重述）
+// f-263：机机每一轮都用紧凑守则（不再首轮铺信条全文）—— 全文在 outline.md 与 `focus brief`。
 const first = __machinePrompt({ ...item, rounds: 0 });
-ok(first.includes('【焦点台信条（共'), '第一轮带信条全文');
-ok(first.includes('授人以鱼不如授人以渔'), '第一轮全文里有具体信条');
+ok(!first.includes('【焦点台信条（共'), '首轮也不再铺信条全文');
+ok(first.includes('【焦点台守则（共 15 条，全文见 ~/.dsh/focus-board/outline.md）】'), '首轮就是紧凑守则');
 const later = __machinePrompt({ ...item, rounds: 3 });
-ok(later.includes('【焦点台守则（共 15 条，全文见 ~/.dsh/focus-board/outline.md）】'), '第 2 轮起用紧凑守则');
-ok(!later.includes('【焦点台信条（共'), '紧凑版不再重复信条全文');
+ok(later.includes('【焦点台守则（共 15 条，全文见 ~/.dsh/focus-board/outline.md）】'), '第 2 轮起同样用紧凑守则');
 ok(later.includes('机不找人') && later.includes('不猜凭据值'), '紧凑版保留「机不找人 / 不猜凭据」');
 ok(later.includes('生产库写 / push·tag / 花钱 仍然只按授权台账走'), '紧凑版保留授权现状');
-ok(later.length < first.length * 0.6, `紧凑版明显更短（${later.length} < ${first.length}×0.6）`);
+ok(Math.abs(first.length - later.length) < 200, `首轮与后续轮一样长（${first.length} / ${later.length}）`);
+ok(first.length < 2500, `机机一轮提示词足够短（${first.length} < 2500）`);
 
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

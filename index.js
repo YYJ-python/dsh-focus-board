@@ -41,7 +41,11 @@ const ALL_STATUSES = new Set(['open', 'doing', 'blocked', 'pending', 'done', 'dr
 const REJUDGE_PROMPT_MARK = '【重新判断】';
 const AUTO_PROMPT_MARK = '【自动推进】';
 
-const RULES = `## 焦点台（Focus Board）
+// 全文（7219 字）：只给 `focus brief topic=rules` 与排查用，不再每步注入。
+// 2026-11-06 实测每步固定注入 12823 字，这条规则段占 56% —— 「规则每一条提示词都发了」
+// （f-263）。现在注入的是下面 RULES_COMPACT：每条规则压成一句可执行的边界，
+// 理由与案例留在全文里按需查。
+const RULES_FULL = `## 焦点台（Focus Board）
 你有一份持久、跨会话的任务账本，工具名 \`focus\`。它不是记忆检索：它是唯一权威的待办与结论清单，用户和你读同一份清单。规则：
 1. 用户每提出一个新的请求，**先** \`focus open\`（title=一句话任务名，intent=用户原话要点），再动手；同一请求推进中不要重复 open。
 2. 推进时用 \`focus update\`（status=doing）追加 note（进展或半成品结论）与 next（下一步）；一个结论只要还没定稿，就写进 note。
@@ -90,6 +94,42 @@ const RULES = `## 焦点台（Focus Board）
 29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。
 30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。
 31. **「加到大纲 / 加一句语录」走 \`focus action=outline sub=append\`，不要手改文件**：它把一条续写进 \`~/.dsh/focus-board/outline.md\` 的「信条」一节（按加入顺序编号 N+1；老文件里的灵魂 / 格言小节仍兼容），同名去空白标点归一后已存在就返回 existed、不重复写；写前留 .bak、留痕 outline-appended。信条**不分级**——没有「灵魂 / 格言」的高低，能改变判断的就进来；每条尽量带一句「用法」。注入与面板都读这一份文件，所以落库即生效（生效时点以宿主载入这段代码为准）。`;
+
+// 每步注入的规则段（f-263）：31 条各压成一句可执行边界，理由 / 案例留在 RULES_FULL。
+// 实测 7219 → 约 1900 字；规则条数不减（编号与全文一一对应），只是不再整段发。
+const RULES_COMPACT = `## 焦点台（Focus Board）
+\`focus\` 是唯一权威的待办账本，用户和你读同一份清单。守则（每条一句；全文与理由：\`focus brief topic=rules\`）：
+1. 新请求先 \`focus open\`（title + intent），再动手；同一请求不重复 open。
+2. 推进用 \`focus update\`：note 写进展或半成品结论，next 写下一步。
+3. 收工 \`focus close\`（conclusion + artifact）；放弃 \`focus drop\` 写原因。
+4. 答复结尾不写焦点台摘要（一行也不写）；要提醒卡点就只说那一件事。
+5. doing 却多轮无进展的项，主动提醒「收尾还是搁置」。
+6. 一个请求一个 item；琐碎单步操作不记账。
+7. 见到 ⟳过期 / ⚠依据已变 / ⚠依据丢失：先核对是否仍成立再推进；核对完 \`focus review\` 重建基线。
+8. \`focus review\` 传 \`base\` 明确相对产物的基准。
+9. 有阶段的请求用 \`plan\` 写全步骤链 + \`step\` 标当前步（走过的步骤也要写）。
+10. 条目间关系用 \`links\`（blocks / relates / parent），变了就重写。
+11. 要望月拍板的事做成 \`kind:'choice'\` + \`options\`（推荐项第一并标 recommended）。
+12. 推进前跑 \`focus auto\` 处理积压选择题；危险动作（push / 部署 / 删除 / 合并 / 打标签 / 花钱 / force）永不自动。
+13. 摆 options、写 note、做 auto 都对齐 [项目大纲]；源于大纲的在 note 写「依据大纲：…」；没大纲先建。
+14. 每条写 \`stall\`（human / machine / authorization / policy），选项写 \`executor\`。
+15. 人要执行而你看不见结果的事：\`verify:'blind'|'human'\` + 3-5 条 checklist；回填 partial / fail 先问清，不推进状态。
+16. 提示词含糊 / 自相矛盾 / 撞项目规则 / 撞代码现状：先 \`focus open kind:'clarify'\` + \`issues\` 逐条问，别猜着做，别动相关代码。
+17. 「下一步建议」里要望月动手的，同时落成有 stall / next 的焦点条目，不许只写在聊天里。
+18. close / drop 只是移出未收尾清单：面板「已收尾」里仍要查得到结论、时间、产物。
+19. 「重新判断」：按初衷 + 过程 + 结论对当下代码重判 —— 推进 / 收尾 / 改写 next 都可以；别硬撑，也别编造工作。
+20. 同一件事散在多个对话：建主焦点 + 用 \`parent\` 挂子焦点，各自保留 sessionId；答复里说明归并。
+21. 新增账本顶层字段读盘后莫名消失，先看 \`loadBoard\` 有没有原样带回。
+22. 判定「接口 / 能力做不到」前：查官方文档 + 换 2 组端点或参数重试 + 贴错误码原文。
+23. 客户端组件所有 hook 必须写在第一个 return 之前，否则整块面板静默消失。
+24. 授权判定同时按 category 与 scope：给了 category 就只比同类目、且该条无 scope 或 scope 命中的记录。
+25. 会话记录里人的原话在 \`agent/inbox/spliced\`，\`user/message\` 是运行时上下文；认来源要累计标记，别只看最近一条。
+26. 机机条目（lane:'auto'）不许向人要东西：继续 / 停下写清绕不过什么 / drop，只有这三种结局。
+27. 经验自动沉淀：动手前扫注入的标题，命中就 \`lesson list\` 读全文；做完有新坑就 \`lesson add\`（带证据）。
+28. 工具用前先 \`toolbox list\` 查参数，别凭记忆拼；新接的命令 \`toolbox add\`。
+29. 动手前 \`grant check\`；凭据只按地址取，不猜值、不写值、不回显。
+30. 命中大方向的事：\`focus open\` 建 lane:'auto' + direction 的机机条目；回话点名「哪几段归方向、哪几段我继续做」。
+31. 加信条走 \`focus action=outline sub=append\`，不手改文件。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -3710,7 +3750,7 @@ function appendOutlineEntry(input = {}) {
 /** focus action=outline：sub=append 追加一句；其余等同 brief。 */
 function outlineAction(args) {
   const sub = textOf(args && (args.sub || args.mode)) || 'brief';
-  if (sub !== 'append') return briefAction();
+  if (sub !== 'append') return briefAction(args);
   const res = appendOutlineEntry(args);
   if (!res.ok) return { ok: false, text: `追加失败：${res.error}` };
   const label = res.section === 'creed' ? '灵魂' : '格言';
@@ -3809,13 +3849,18 @@ function outlineDigest(outline) {
   if (!outline) return '';
   const head = outline.headings.length ? `目录：${outline.headings.join(' · ')}` : '';
   const keys = outline.keyLines.length ? `要点：\n${outline.keyLines.map((line) => `- ${line}`).join('\n')}` : '';
-  return `${creedBlock(sectionsOfOutline(outline))}\n\n[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
+  // f-263：每步注入用紧凑守则（314 字 vs 信条全文 1470 字）；全文仍在 outline.md 里，
+  // `focus brief` 与面板都能读。以前这里不带 compact，所以每步的第一段永远是 15 条信条全文。
+  return `${creedBlock(sectionsOfOutline(outline), { compact: true })}\n\n[项目大纲] ${outline.path}（${outline.chars} 字）。做选择时对齐它，别凭猜测；选项差异若源于大纲，在 note 里注明依据。\n${head}${
     keys ? `\n${keys}` : ''
   }`;
 }
 
-function briefAction() {
-
+function briefAction(args) {
+  // f-263：规则全文按需取（注入的那段是 31 条各一句）。`focus brief topic=rules`。
+  if (textOf(args && args.topic) === 'rules') {
+    return { ok: true, text: RULES_FULL.split('望月').join(OWNER) };
+  }
   const outline = loadOutline();
   if (!outline) {
     return {
@@ -4034,7 +4079,7 @@ function runAction(args, sessionId) {
     case 'auto':
       return autoAction(board, now);
     case 'brief':
-      return briefAction();
+      return briefAction(args);
     case 'outline':
       return outlineAction(args);
     case 'direction':
@@ -4054,13 +4099,18 @@ const TOOL = {
         type: 'string',
         enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction'],
         description:
-          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）。',
+          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲（topic=rules 取规则全文）；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）。',
       },
       mode: {
         type: 'string',
         enum: ['list', 'propose', 'accept', 'update', 'remove'],
         description:
           'direction 用：list=看现有方向；propose=把归纳出的候选方向写进账本（status=proposed，不启用）；accept=采纳候选（同时交给宿主原生「自动化任务」周期性唤醒）；update=改候选；remove=删掉 AI 提的候选。',
+      },
+      topic: {
+        type: 'string',
+        description:
+          'brief 用：缺省=看项目大纲；rules=完整规则全文（每步注入的只是 31 条各一句，理由与案例在全文里）。',
       },
       confidence: { type: 'number', description: 'direction propose：你对这条方向的置信度 0-1。>=0.8 且工作空间可用时自动采纳（可被 sched.dirAutoAccept=false 关掉）。' },
       evidence: {
@@ -4373,9 +4423,9 @@ function refreshCodeStale() {
 function machinePrompt(item) {
   const steps = Array.isArray(item.plan) ? item.plan : [];
   const round = Number(item.rounds || 0) + 1;
-  // 首轮给信条全文（第一次接手最需要），后续轮次用紧凑守则：实测全文占提示词 82%，
-  // 而每轮都重述一遍的边际收益很低（f-223 望月问「必须每次带吗」）。
-  const lines = [creedBlock(undefined, { compact: round > 1 }), ``];
+  // f-263：机机每一轮都只带紧凑守则（314 字），不再首轮铺 15 条信条全文 —— 全文在
+  // outline.md 与 `focus brief` 里，机机每 3 分钟一轮，重述一遍没有边际收益。
+  const lines = [creedBlock(undefined, { compact: true }), ``];
   // f-239：宿主还没载入新代码时，机机会拿旧行为去「验证」新提交，一轮轮空转。
   // 把这件事写进每轮提示词，让它自己知道「现在验不出结果」。
   if (CODE_STALE_MIN > 0) {
@@ -6507,15 +6557,43 @@ function grantsDigest() {
   if (payload.counts.total === 0) {
     return '授权台账：空。底层权限需求（push / 生产库写 / 花钱）一律先问望月；生产部署 2026-11-06 起按 AI_GUARD §五 三条证据自己执行；可在「授权台」面板登记后自动执行。';
   }
-  const lines = payload.grants.map((grant) => {
-    const secret = grant.secret.kind === 'none' ? '无凭据' : `${grant.secret.label}${grant.secret.present === true ? '✔已就位' : grant.secret.present === false ? '✖取不到' : ''} ${grant.secretRef}`;
-    return `${grant.id}${grant.category ? `[${grant.category}]` : ''} ${grant.name} → ${grant.state.label}（${secret}）`;
-  });
+  // f-263：以前 20 条逐条列（1361 字，每步都发）。注入只留「哪些类目可以直接做 /
+  // 哪些必须停下」；名称、备注、逐条凭据交给 grant check / 面板。范围（scope）不能省 ——
+  // 少了它，「git-push 已授权」会被读成「哪个仓都能推」，所以按类目把范围并起来写。
+  const byCategory = new Map();
+  const stops = [];
+  for (const grant of payload.grants) {
+    const cat = grant.category || grant.name;
+    if (grant.state.code !== 'allow') {
+      const secret =
+        grant.secret.kind === 'none'
+          ? ''
+          : `，${grant.secret.label}${grant.secret.present === true ? '✔已就位' : grant.secret.present === false ? '✖取不到' : ''}`;
+      stops.push(`${grant.id}[${cat}] ${grant.state.label}${secret}`);
+      continue;
+    }
+    const entry = byCategory.get(cat) || { plain: 0, scopes: [] };
+    const scope = Array.isArray(grant.scope) ? grant.scope.filter(Boolean) : [];
+    if (scope.length === 0) entry.plain += 1;
+    for (const one of scope) if (!entry.scopes.includes(one)) entry.scopes.push(one);
+    byCategory.set(cat, entry);
+  }
+  const plainCats = [];
+  const scopedCats = [];
+  for (const [cat, entry] of byCategory) {
+    // 有一条不限范围的，就等于整类都可以（范围限制只对没有全局条目的类目生效）。
+    if (entry.plain > 0) plainCats.push(entry.scopes.length === 0 && entry.plain > 1 ? `${cat}×${entry.plain}` : cat);
+    else scopedCats.push(`${cat}（限 ${entry.scopes.join(' / ')}）`);
+  }
   return [
-    `授权台账 ${payload.counts.total} 条：有效 ${payload.counts.allow} · 询问 ${payload.counts.ask} · 不授权 ${payload.counts.deny} · 过期 ${payload.counts.expired}。`,
-    lines.join('；'),
-    `遇到底层权限问题先 grant check（给 category 或 scope）：allow 直接做并注明依据；deny 不做；ask 才问望月。凭据按 secretRef 的地址去取（env / file / conv / mem），${SECRET_USAGE_RULE}`,
-  ].join(' ');
+    `授权台账 ${payload.counts.total} 条（有效 ${payload.counts.allow} · 询问 ${payload.counts.ask} · 不授权 ${payload.counts.deny} · 过期 ${payload.counts.expired}）。`,
+    plainCats.length ? `已授权，直接做并注明依据：${plainCats.join(' / ')}。` : '',
+    scopedCats.length ? `范围受限、只在下列范围已授权：${scopedCats.join('；')}。` : '',
+    stops.length ? `要停下的：${stops.join('；')}。` : '',
+    `细节用 grant check（category / scope）；凭据只按 secretRef 的地址取（env / file / conv / mem），${SECRET_USAGE_RULE}`,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 /* ------------------------------------------------------------------ */
@@ -12277,7 +12355,7 @@ export function apply(ctx) {
     ctx.systemPrompt.section({
       name: `${NS}:rules`,
       order: 1500,
-      text: RULES.split('望月').join(OWNER),
+      text: RULES_COMPACT.split('望月').join(OWNER),
     }),
   );
 
