@@ -3312,16 +3312,23 @@ function appendOutlineEntry(input = {}) {
   let text = original.trim() ? original : outlineSeedText();
   const key = outlineNameKey(name);
   const parsedNow = parseOutlineSections(text);
-  const existing = section === 'creed' ? parsedNow.creed : parsedNow.maxims;
-  if (existing.some((entry) => outlineNameKey(entry.name) === key)) {
+  // 名字在整份大纲里唯一（信条不分级，不存在「同名但分属两节」的合法情形）。
+  const existingRows = [...parsedNow.creed, ...parsedNow.maxims];
+  if (existingRows.some((entry) => outlineNameKey(entry.name) === key)) {
     return { ok: true, existed: true, section, name, path: '~/.dsh/focus-board/outline.md' };
   }
   const lines = text.split(/\r?\n/);
-  const heading = section === 'creed' ? /^##\s*灵魂/ : /^##\s*格言/;
-  let start = lines.findIndex((ln) => heading.test(ln.trim()));
-  if (start < 0) {
-    lines.push('', OUTLINE_SECTION_HEADINGS[section], '');
-    start = lines.length - 2;
+  // 现役结构是一节「信条」：追加就续在它下面、按顺序编号，不再另起灵魂/格言小节。
+  const sayingsAt = lines.findIndex((ln) => /^##\s*信条/.test(ln.trim()));
+  let start;
+  if (sayingsAt >= 0) start = sayingsAt;
+  else {
+    const heading = section === 'creed' ? /^##\s*灵魂/ : /^##\s*格言/;
+    start = lines.findIndex((ln) => heading.test(ln.trim()));
+    if (start < 0) {
+      lines.push('', OUTLINE_SECTION_HEADINGS[section], '');
+      start = lines.length - 2;
+    }
   }
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i += 1) {
@@ -3333,10 +3340,17 @@ function appendOutlineEntry(input = {}) {
   // 插到该小节最后一个非空行之后：先回退掉尾部空行，避免在节尾堆出一串空白。
   let insertAt = end;
   while (insertAt > start + 1 && !lines[insertAt - 1].trim()) insertAt -= 1;
-  const block =
-    section === 'creed'
-      ? [`**${name}。** ${line}`.trimEnd(), `判据：${judge}`]
-      : [`- **${name}。** ${line}`.trimEnd()];
+  let block;
+  if (sayingsAt >= 0) {
+    const used = lines.slice(start + 1, end).filter((ln) => /^\d+[.、]\s*\*\*/.test(ln.trim())).length;
+    block = [`${used + 1}. **${name}。** ${line}`.trimEnd()];
+    if (judge) block.push(`   用法：${judge}`);
+  } else {
+    block =
+      section === 'creed'
+        ? [`**${name}。** ${line}`.trimEnd(), `判据：${judge}`]
+        : [`- **${name}。** ${line}`.trimEnd()];
+  }
   const head = lines.slice(0, insertAt);
   const tail = lines.slice(end);
   const nextText = [...head, '', ...block, ...(tail.length ? ['', ...tail] : [])].join('\n');
@@ -9765,7 +9779,10 @@ function directionAutoTune(board, now = Date.now()) {
     else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);
     const raw = byId.get(dir.id);
     if (raw) raw.baseIntervalMin = base;
-    if (target === Number(dir.schedule.intervalMin)) continue;
+    // f-194：from 必须在覆盖之前读。原来先写 dir.schedule 再读它当 from，
+    // 日志里就永远是 from==to（30→30），「调了还是没调」从日志上看不出来。
+    const before = Number(dir.schedule.intervalMin) || 0;
+    if (target === before) continue;
     if (raw) {
       raw.schedule = { ...(raw.schedule || {}), intervalMin: target };
       raw.updatedAt = now;
@@ -9774,7 +9791,7 @@ function directionAutoTune(board, now = Date.now()) {
     changed += 1;
     logAction(board, 'machine', 'direction-autotune', {
       directionId: dir.id,
-      from: Number(dir.schedule.intervalMin) || 0,
+      from: before,
       to: target,
       base,
       openAuto,
