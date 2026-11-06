@@ -100,7 +100,7 @@ const seeded = __append({ section: 'maxim', name: '种子后的新句', line: '�
 ok(seeded.ok && seeded.existed === false, '没有大纲文件时也能追加');
 const seededPayload = __payload();
 ok(seededPayload.creed.length === 3, '种子文件保留灵魂三条');
-ok(seededPayload.maxims.length === 12, '种子文件 = 11 条兜底格言 + 新加的 1 条');
+ok(seededPayload.maxims.length === 13, '种子文件 = 12 条兜底格言（含 BE WATER）+ 新加的 1 条');
 ok(seededPayload.sectionsFromFile === true, 'payload 读的是种子文件');
 
 // 8) 语料路由：命中「加到大纲/加一句语录」，不误伤「再加一条规则」
