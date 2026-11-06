@@ -10543,6 +10543,23 @@ export const inject = ['tools', 'systemPrompt', 'webServer'];
 
 export function apply(ctx) {
   pluginCtx = ctx;
+  // f-203：留一条「这一版代码是什么时候被载入的」。没有它，「宿主载入新代码没有」
+  // 只能靠副作用反推（动作数变多、tick 速率变慢……），每验证一次就要猜一轮；
+  // 有了 codeMtime，scripts/sched-report.mjs 能直接算「磁盘上的 index.js 比载入的这份新多少」。
+  ctx.effect(() => {
+    try {
+      const board = loadBoard();
+      const stat = fs.statSync(fileURLToPath(import.meta.url));
+      logAction(board, 'scheduler', 'plugin-boot', {
+        codeMtime: Math.round(stat.mtimeMs),
+        codeSize: stat.size,
+        pid: process.pid,
+      });
+      saveBoard(board);
+    } catch {
+      /* 留痕失败不影响插件 */
+    }
+  });
   ctx.effect(() => ctx.tools.register(TOOL));
   ctx.effect(() => ctx.tools.register(GRANT_TOOL));
   ctx.effect(() => ctx.tools.register(LESSON_TOOL));

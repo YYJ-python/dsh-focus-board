@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { codeFreshness, freshnessLine } from './freshness.mjs';
 
 const args = process.argv.slice(2);
 const wantJson = args.includes('--json');
@@ -213,6 +214,18 @@ function main() {
     );
   } else if (staleSkipped) {
     lines.push(`死会话嫌疑 0 条（还开着的都还在产出）${skippedNote}`);
+  }
+  // f-203：宿主到底载入了哪一版代码 —— 不再靠副作用猜。
+  {
+    const boots = (board.actions || []).filter((entry) => entry && entry.type === 'plugin-boot');
+    const boot = boots.length ? boots[boots.length - 1] : null;
+    let diskMtime = 0;
+    try {
+      diskMtime = fs.statSync(new URL('../index.js', import.meta.url)).mtimeMs;
+    } catch {
+      diskMtime = 0;
+    }
+    lines.push(freshnessLine(codeFreshness(boot, diskMtime)));
   }
   // f-180：靠原生「自动化任务」驱动的方向，投递记录只在宿主那边的 schedule 存储里；
   // 插件这边现在把投递时刻回写到方向（nativeDeliveredAt/nativeNextAt），报告把这一行露出来，
