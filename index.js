@@ -9836,6 +9836,14 @@ function schedCfg(board) {
     // 截流进度（每条会话看到第几个 seq + 已收过哪些话的哈希）。不放进这里就会被
     // saveSched 的 {...cfg} 抹掉 —— 这是「账本顶层字段别只认老的几个」那个坑的同一个形状。
     intake: raw.intake && typeof raw.intake === 'object' ? raw.intake : null,
+    // 子代理台账、机器会话登记、命名表、墓碑：都属于「不在这份 cfg 里就会被整段抹掉」的旁路数据。
+    // 2026-11-06 实测：一次 POST /sched 后 sched.subagents 直接变空，派出去的子代理失联。
+    subagents: raw.subagents && typeof raw.subagents === 'object' ? raw.subagents : {},
+    machineSessions: raw.machineSessions && typeof raw.machineSessions === 'object' ? raw.machineSessions : {},
+    sessionLabels: raw.sessionLabels && typeof raw.sessionLabels === 'object' ? raw.sessionLabels : {},
+    labelTombstones: Array.isArray(raw.labelTombstones) ? raw.labelTombstones : [],
+    machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
+    humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,
     modeLabel: activity.mode === 'collab' ? '人机协同' : '人类休息（自主推进）',
     lastSessionAt: activity.lastSessionAt,
