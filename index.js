@@ -9983,6 +9983,69 @@ function directionDiscovery(board, cfg, now = Date.now()) {
  * 到点了就排一条 direction 任务。返回新的 directions 与 jobs —— 由 schedTick 落盘。
  * 一天最多起两条，避免五条大方向全卡在 0 点同一秒往会话里灌提示词。
  */
+/**
+ * f-262：方向停摆的判据与自愈。
+ *
+ * 实测背景（2026-11-06 21:0x）：8 条大方向全部 enabled=false，整整两小时 `direction-done` = 0，
+ * 账本里一条告警都没有 —— 自动化静默归零，人只在查 token 时才发现。
+ * 判据三条同时满足才算停摆：
+ *   ① 调度本身是开的（sched.enabled）；
+ *   ② 有 active 方向，但全部 enabled=false；
+ *   ③ 距上一次方向活动 ≥30 分钟（没有 direction-queued/done 可看时退回 sched.lastDirectionAt）。
+ * 处理：留痕 `directions-all-paused`（10 分钟去重）；对「有人提的未收尾条目」所属方向自动恢复，
+ * 留痕 `direction-auto-resumed`。没有人提的条目时只告警不恢复 —— 不为自动化而自动化。
+ */
+const DIRECTION_STALL_MIN = 30;
+const DIRECTION_STALL_DEDUPE_MS = 10 * 60 * 1000;
+
+function lastDirectionActivityAt(board, now = Date.now()) {
+  const acts = Array.isArray(board && board.actions) ? board.actions : [];
+  let last = 0;
+  for (const a of acts) {
+    if (!a) continue;
+    if (a.type !== 'direction-queued' && a.type !== 'direction-done' && a.type !== 'host-direction-scheduled') continue;
+    last = Math.max(last, Number(a.at || 0));
+  }
+  const schedAt = Number((board && board.sched && board.sched.lastDirectionAt) || 0);
+  return Math.max(last, schedAt);
+}
+
+function directionsStalled(board, now = Date.now()) {
+  const sched = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  if (sched.enabled === false) return { stalled: false, active: 0, enabled: 0, lastAt: 0 };
+  const dirs = normalizeDirections(board && board.directions);
+  const active = dirs.filter((dir) => dir && dir.status === 'active');
+  if (!active.length) return { stalled: false, active: 0, enabled: 0, lastAt: 0 };
+  const enabled = active.filter((dir) => dir.enabled).length;
+  const lastAt = lastDirectionActivityAt(board, now);
+  const quiet = now - lastAt >= DIRECTION_STALL_MIN * 60 * 1000;
+  return { stalled: enabled === 0 && quiet, active: active.length, enabled, lastAt };
+}
+
+/** 把「有人提的未收尾条目」所属的方向打开；返回被恢复的 id 列表。 */
+function resumeDirectionsForHumanWork(board, now = Date.now()) {
+  const dirs = normalizeDirections(board && board.directions);
+  const want = new Set();
+  for (const item of Array.isArray(board && board.items) ? board.items : []) {
+    if (!item) continue;
+    if (item.origin !== 'human') continue;
+    if (!OPEN_STATUSES.has(item.status)) continue;
+    const id = textOf(item.directionId);
+    if (id) want.add(id);
+  }
+  const resumed = [];
+  for (const dir of dirs) {
+    if (!dir || dir.status !== 'active') continue;
+    if (!want.has(textOf(dir.id))) continue;
+    if (dir.enabled) continue;
+    dir.enabled = true;
+    dir.updatedAt = now;
+    resumed.push(dir.id);
+  }
+  if (resumed.length) board.directions = dirs;
+  return resumed;
+}
+
 function directionDue(board, cfg, now = Date.now()) {
   const dirs = normalizeDirections(board && board.directions);
   const jobs = [];
@@ -11048,6 +11111,30 @@ function schedTick(now = Date.now()) {
   }
 
   refreshCodeStale();
+  // f-262：方向全关 + 长时间没有方向轮 = 自动化静默归零，至少要有人知道；有人提的活还要自愈。
+  try {
+    const stall = directionsStalled(board, now);
+    if (stall.stalled) {
+      const lastLog = Number((board.sched && board.sched.directionStallLoggedAt) || 0);
+      if (!lastLog || now - lastLog >= DIRECTION_STALL_DEDUPE_MS) {
+        const resumed = resumeDirectionsForHumanWork(board, now);
+        board.sched = {
+          ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
+          directionStallLoggedAt: now,
+          directionStallLast: { active: stall.active, enabled: stall.enabled, quietMin: Math.round((now - stall.lastAt) / 60000), resumed },
+        };
+        logAction(board, 'scheduler', 'directions-all-paused', {
+          active: stall.active,
+          quietMin: Math.round((now - stall.lastAt) / 60000),
+          resumed,
+        });
+        if (resumed.length) logAction(board, 'scheduler', 'direction-auto-resumed', { directions: resumed });
+        saveBoard(board);
+      }
+    }
+  } catch {
+    /* 判据失败不妨碍调度 */
+  }
   if (directionAutoTune(board, now)) saveBoard(board);
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
