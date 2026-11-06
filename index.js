@@ -9288,6 +9288,12 @@ async function directionRoute(req, res) {
     dir.title = title;
     dir.prompt = prompt;
     dir.schedule = normalizeDirectionSchedule(body.schedule);
+    // agentPreset：让「焦点台自身优化」这类方向跑在更有自省能力的模式里（如 cordis = 创造模式）。
+    // 空字符串表示回到 profile 默认预设。
+    if (body.agentPreset !== undefined) {
+      const preset = textOf(body.agentPreset).slice(0, 40);
+      dir.agentPreset = preset;
+    }
     dir.sessionId = textOf(body.sessionId) || dir.sessionId || '';
     // 关键词：逗号 / 顿号 / 空格分开都认；一个都没填就等于「不截流」，只能显式写 d-X。
     if (body.tags !== undefined) {
