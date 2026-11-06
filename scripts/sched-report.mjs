@@ -93,14 +93,22 @@ function main() {
     null,
   );
 
-  // 死会话嫌疑：seen 里的 at 已经很久没动（auto 条目还在 awaiting 的话很难推进）
+  // 死会话嫌疑：seen 里的 at 已经很久没动（auto 条目还在 awaiting 的话很难推进）。
+  // f-148：只算还开着的（open/doing）。done/blocked/dropped 的 seen 本来就不会再动，
+  // 混进来会让「死会话嫌疑 38 条」变成三十多条假警报（实测 36 条里只有 4 条真开着）。
   const seen = sched.seen && typeof sched.seen === 'object' ? sched.seen : {};
+  const OPEN_STATUSES = new Set(['open', 'doing']);
   const staleSeen = [];
+  let staleSkipped = 0;
   for (const entry of items) {
     if (!entry || entry.lane !== 'auto') continue;
     const mark = seen[entry.id];
     const at = Number((mark && mark.at) || 0);
     if (!at || now - at < 6 * HOUR) continue;
+    if (!OPEN_STATUSES.has(String(entry.status || ''))) {
+      staleSkipped += 1;
+      continue;
+    }
     staleSeen.push({ id: entry.id, seq: Number((mark && mark.seq) || 0), at, status: entry.status });
   }
 
@@ -131,6 +139,7 @@ function main() {
     jobs: jobs.map((job) => ({ id: job.id, kind: job.kind, at: Number(job.at || 0), executor: job.executor || '' })),
     oldestJob: oldestJob ? { id: oldestJob.id, kind: oldestJob.kind, at: Number(oldestJob.at || 0) } : null,
     staleSeen,
+    staleSeenSkipped: staleSkipped,
     autoDay: sched.autoDay || null,
     mode: sched.mode || '',
     lastTickAt: Number(sched.lastTick || 0),
@@ -171,13 +180,16 @@ function main() {
       ? `队列 ${jobs.length} 条，最老 ${oldestJob.kind}:${oldestJob.id} 排于 ${fmtAgo(Number(oldestJob.at || 0))}`
       : '队列空',
   );
+  const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
   if (staleSeen.length) {
     lines.push(
-      `死会话嫌疑 ${staleSeen.length} 条（seen.at 超 6 小时没动）：${staleSeen
+      `死会话嫌疑 ${staleSeen.length} 条（还开着的，seen.at 超 6 小时没动）${skippedNote}：${staleSeen
         .slice(0, 6)
         .map((row) => `${row.id}(seq ${row.seq}, ${fmtAgo(row.at)})`)
         .join('、')}`,
     );
+  } else if (staleSkipped) {
+    lines.push(`死会话嫌疑 0 条（还开着的都还在产出）${skippedNote}`);
   }
   const interesting = ['direction-queued', 'direction-done', 'auto-revived', 'auto-stuck', 'host-auto-scheduled', 'job-stale', 'auto-rehomed'];
   const present = interesting.filter((type) => byType.has(type));
