@@ -10181,6 +10181,29 @@ function activeSubagentCount(board) {
 }
 
 /**
+ * 同文件冲突扫描（纯函数，可单测）：几路一起改同一个文件，写盘必然互相覆盖
+ * （后写者赢，且没人知道丢了什么）。约定：任务可声明 `files: ['a.js', …]`；
+ * 两路声明里出现同一文件就算冲突，整批拒绝，不做「先派了再说」。
+ * 没声明 files 的改码类任务（implement/fix/edit/code）不算冲突，但记进 undeclared 提示补声明。
+ */
+function scanFanoutConflicts(tasks) {
+  const fileOwners = new Map();
+  const conflicts = [];
+  const undeclared = [];
+  for (const task of (Array.isArray(tasks) ? tasks : []).slice(0, SUBAGENT_MAX_PER_PARENT)) {
+    if (!task) continue;
+    const label = textOf(task.task).slice(0, 80);
+    const files = (Array.isArray(task.files) ? task.files : []).map((entry) => textOf(entry)).filter(Boolean);
+    if (!files.length && /^(implement|fix|edit|code)$/i.test(textOf(task.kind))) undeclared.push(label);
+    for (const file of new Set(files)) {
+      const owner = fileOwners.get(file);
+      if (owner) conflicts.push({ file, tasks: [owner, label] });
+      else fileOwners.set(file, label);
+    }
+  }
+  return { conflicts, undeclared };
+}
+/**
  * 把条目上写好的 fanout 列表派出去。auto 分支与 `/sched {"fanoutAuto":true}` 都走这里，
  * 保证「自测跑的」就是「生产跑的」同一段代码。
  */
@@ -10188,22 +10211,7 @@ async function dispatchItemFanout(board, item) {
   const tasks = (Array.isArray(item && item.fanout) ? item.fanout : []).filter((entry) => entry && textOf(entry.task));
   if (!tasks.length) return { okCount: 0, dispatched: [], reason: 'no-fanout' };
 
-  // 同文件冲突拒绝：几路一起改同一个文件，写盘必然互相覆盖（后写者赢，且没人知道丢了什么）。
-  // 约定：任务可声明 `files: ['a.js', …]`；两路声明里出现同一文件就整批拒绝，不做「先派了再说」。
-  // 没声明 files 的任务不参与冲突判定 —— 但改码类（kind=implement/fix）没声明就视为风险，
-  // 用 `undeclared` 提示回去补，不静默放过。
-  const fileOwners = new Map();
-  const conflicts = [];
-  const undeclared = [];
-  for (const task of tasks.slice(0, SUBAGENT_MAX_PER_PARENT)) {
-    const files = (Array.isArray(task.files) ? task.files : []).map((entry) => textOf(entry)).filter(Boolean);
-    if (!files.length && /^(implement|fix|edit|code)$/i.test(textOf(task.kind))) undeclared.push(textOf(task.task).slice(0, 80));
-    for (const file of new Set(files)) {
-      const owner = fileOwners.get(file);
-      if (owner) conflicts.push({ file, tasks: [owner, textOf(task.task).slice(0, 80)] });
-      else fileOwners.set(file, textOf(task.task).slice(0, 80));
-    }
-  }
+  const { conflicts, undeclared } = scanFanoutConflicts(tasks);
   if (conflicts.length) {
     logAction(loadBoard(), 'machine', 'subagent-file-conflict', { parentItemId: item.id, conflicts });
     return { okCount: 0, dispatched: [], reason: 'file-conflict', conflicts, undeclared };
