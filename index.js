@@ -3412,10 +3412,19 @@ function creedBlock(sections) {
   const entries = sections || outlineSectionEntries();
   // 一份扁平清单：不再有「灵魂 = 高级、格言 = 心态」这种机器自己编的等级。
   // 顺序 = 文件里的顺序 = 加入顺序，谁都能再来一条。
-  const all = [
-    ...entries.creed.map((entry) => ({ name: entry.name, line: entry.line, judge: entry.judge })),
-    ...entries.maxims.map((entry) => ({ name: entry.name, line: entry.line, judge: '' })),
-  ];
+  // 合并且**按名字去重**：文件里已经有的那 15 条，不该再被常量兜底追加一遍
+  // （2026-11-06 实测出现 27 条，1–15 是文件、16–27 是常量回退后的重复）。
+  const seen = new Set();
+  const all = [];
+  for (const entry of [
+    ...entries.creed.map((row) => ({ name: row.name, line: row.line, judge: row.judge })),
+    ...entries.maxims.map((row) => ({ name: row.name, line: row.line, judge: '' })),
+  ]) {
+    const key = outlineNameKey(entry.name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    all.push(entry);
+  }
   const rows = all.map(
     (entry, index) => `${index + 1}. ${entry.name}${entry.line ? `：${entry.line}` : ''}`,
   );
