@@ -283,6 +283,26 @@ function mergeBoardSidecar(board, file) {
       for (const sid of gone) delete memo[key][sid];
     }
   }
+  // f-236：两个「只增不减」的计数也必须从磁盘并回来，否则任何一次并发 saveBoard
+  // （HTTP 路由 / focus 工具 / 清扫闭包）都会把它们清成 0 —— 实测 22:37 盘上 autoDay=null，
+  // 当日已派 240 轮机机活，而每日 60 的封顶一次都没触发。
+  const diskDay = diskSched.autoDay && typeof diskSched.autoDay === 'object' ? diskSched.autoDay : null;
+  const memoDay = memo.autoDay && typeof memo.autoDay === 'object' ? memo.autoDay : null;
+  if (diskDay) {
+    if (!memoDay || String(diskDay.day) > String(memoDay.day)) memo.autoDay = { ...diskDay };
+    else if (String(diskDay.day) === String(memoDay.day)) {
+      memo.autoDay = { day: memoDay.day, count: Math.max(Number(diskDay.count || 0), Number(memoDay.count || 0)) };
+    }
+  }
+  const diskSent = Array.isArray(diskSched.machineSent) ? diskSched.machineSent : [];
+  const memoSent = Array.isArray(memo.machineSent) ? memo.machineSent : [];
+  if (diskSent.length || memoSent.length) {
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    const merged = new Set(
+      [...memoSent, ...diskSent].map((t) => Number(t || 0)).filter((t) => t > cutoff),
+    );
+    memo.machineSent = [...merged].sort((a, b) => a - b).slice(-200);
+  }
   board.sched = memo;
 }
 
@@ -4056,6 +4076,45 @@ function directionAction(board, args, sessionId, now) {
     logAction(board, 'human', 'direction-accept', { directionId: dir.id, confidence: dir.confidence });
     syncDirectionNative(dir.id);
     return { ok: true, id: dir.id, text: `已采纳 ${dir.id}「${dir.title}」：从下一个调度点开始跑。` };
+  }
+
+  if (mode === 'update' && (args.status === 'retired' || args.status === 'active')) {
+    // 大方向会退役（2026-11-06 望月：方向不能一直做加法，优化到一定程度就该退役）。
+    // 退役 ≠ 删除：status=retired + enabled=false，保留标题/提示词/条目与运行史，面板「已退役」可查、可一键恢复。
+    const wantRetired = args.status === 'retired';
+    if (wantRetired) {
+      const openItems = (board.items || []).filter(
+        (it) => it.directionId === dir.id && ['open', 'doing', 'blocked'].includes(it.status),
+      );
+      if (openItems.length) {
+        return {
+          ok: false,
+          text: `${dir.id} 还有 ${openItems.length} 条未收尾（${openItems.slice(0, 3).map((it) => it.id).join(' / ')}）：先把它们收尾或转交，再退役。`,
+        };
+      }
+    }
+    dir.status = wantRetired ? 'retired' : 'active';
+    dir.enabled = !wantRetired;
+    dir.retiredAt = wantRetired ? now : null;
+    dir.updatedAt = now;
+    board.directions = dirs;
+    saveBoard(board);
+    logAction(board, 'machine', wantRetired ? 'direction-retired' : 'direction-restored', {
+      directionId: dir.id,
+      title: dir.title,
+    });
+    try {
+      syncDirectionNative(dir.id);
+    } catch {
+      /* 原生任务同步失败不影响退役本身：下一 tick 会再对账 */
+    }
+    return {
+      ok: true,
+      id: dir.id,
+      text: wantRetired
+        ? `已退役 ${dir.id}「${dir.title}」：不再派活，历史与条目保留，可在面板「已退役」里恢复。`
+        : `已恢复 ${dir.id}「${dir.title}」：从下一个调度点开始重新派活。`,
+    };
   }
 
   if (mode === 'update') {
@@ -12660,3 +12719,4 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/deploy`, handler: deployRoute }));
   }
 }
+// f-283 recompose marker 2026-11-06 22:45
