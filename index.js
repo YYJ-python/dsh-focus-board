@@ -8931,6 +8931,12 @@ function intakeScan(board, now = Date.now()) {
     }
     recent.sort((a, b) => b.mtime - a.mtime);
     for (const entry of recent.slice(0, INTAKE_SESSION_MAX)) {
+      // 机器会话（方向会话 / 载体 / 子代理）里的话不是人的诉求：
+      // 2026-11-06 实测，子代理收尾那句「产出 JSON：…」被收成了 6 条焦点（f-215…f-220）。
+      if (isMachineSession(entry.sid)) {
+        cursor[entry.sid] = Math.max(Number(cursor[entry.sid] || 0), 1);
+        continue;
+      }
       const since = Number(cursor[entry.sid] || 0);
       let prompts = [];
       try {
@@ -10290,8 +10296,10 @@ async function collectSubagentResults(now = Date.now()) {
     } catch {
       continue;
     }
+    if (Number(meta.collectedAt || 0)) continue; // 另一个收集器已经并过了
     const status = textOf(payload.status) === 'failed' ? 'failed' : 'done';
     meta.status = status;
+    meta.collectedAt = now;
     meta.finishedAt = now;
     meta.conclusion = textOf(payload.conclusion).slice(0, 600);
     meta.artifact = textOf(payload.artifact).slice(0, 400);
