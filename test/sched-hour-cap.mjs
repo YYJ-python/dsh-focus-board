@@ -20,10 +20,10 @@ fs.mkdirSync(tmp, { recursive: true });
 const copy = new URL(`./index-hour-${Date.now()}.mjs`, tmp);
 fs.writeFileSync(
   copy,
-  `${fs.readFileSync(src, 'utf8')}\nexport { machineHourFull as __full, MACHINE_PER_HOUR as __cap };\n`,
+  `${fs.readFileSync(src, 'utf8')}\nexport { machineHourFull as __full, MACHINE_PER_HOUR as __cap, isPeakPriceHour as __peak, machineHourCap as __dynCap, inDirectionWindow as __win };\n`,
   'utf8',
 );
-const { __full, __cap } = await import(copy.href);
+const { __full, __cap, __peak, __dynCap, __win } = await import(copy.href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -54,6 +54,17 @@ ok(
 );
 // 空 / 非法输入不炸
 ok(__full([], NOW) === false && __full(null, NOW) === false, '空列表 / null 不报错且放行');
+
+
+// f-240（望月：不要保守，全时段都可以）—— 默认全天开窗，高峰只降速不停手
+const bjAt = (y, m, d, h) => Date.UTC(y, m - 1, d, h - 8); // 北京时间 → epoch
+ok(__win(bjAt(2026, 11, 6, 10), {}) === true, '默认窗口全天开：北京时间上午 10 点也允许派活');
+ok(__win(bjAt(2026, 11, 6, 20), {}) === true, '默认窗口全天开：晚上 20 点同样允许');
+ok(__peak(bjAt(2026, 11, 6, 10)) === true, '周五 10:00 是高峰时段');
+ok(__peak(bjAt(2026, 11, 6, 13)) === false, '午后 13:00 不是高峰');
+ok(__peak(bjAt(2026, 11, 7, 10)) === false, '周六 10:00 不是高峰');
+ok(__dynCap(bjAt(2026, 11, 6, 10)) < __cap, '高峰小额度低于平峰');
+ok(__dynCap(bjAt(2026, 11, 7, 10)) === __cap, '周末用满额度');
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

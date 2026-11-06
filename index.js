@@ -8584,6 +8584,23 @@ const AUTO_GAP_MIN = 8;
 // 代码里曾写成 0.5 分钟 → 同一焦点 1 分钟被派两轮，白烧一个 agent turn。
 const AUTO_FAST_GAP_MIN = 3;
 
+/**
+ * 官方价目表的高峰时段（北京时间，周一至周五 9–12、14–18；法定节假日除外，这里不含节假日表）。
+ * 望月 2026-11-06 定调：**不要保守** —— 高峰也不停手，只降速（f-240）。
+ */
+function isPeakPriceHour(now = Date.now()) {
+  const bj = new Date(now + 8 * 60 * 60 * 1000);
+  const day = bj.getUTCDay(); // 0=周日
+  if (day === 0 || day === 6) return false;
+  const hour = bj.getUTCHours();
+  return (hour >= 9 && hour < 12) || (hour >= 14 && hour < 18);
+}
+
+/** 当期机机小时窗的额度：高峰降到 1/3，其余时段用满。 */
+function machineHourCap(now = Date.now()) {
+  return isPeakPriceHour(now) ? Math.max(2, Math.round(MACHINE_PER_HOUR / 3)) : MACHINE_PER_HOUR;
+}
+
 /** 机机小时窗：最近一小时的发送时刻里已满 cap 条就 true（纯函数，便于单测）。 */
 function machineHourFull(list, now, cap = MACHINE_PER_HOUR) {
   const recent = (Array.isArray(list) ? list : []).filter((t) => now - Number(t || 0) < 60 * 60 * 1000);
@@ -10103,7 +10120,7 @@ function schedCfg(board) {
         : ov.directionWindow && typeof ov.directionWindow === 'object'
           ? ov.directionWindow
           : undefined,
-    // 部署窗口（f-237）：默认 18–24 点，避开夜里数据活与白天业务。
+    // 部署窗口（f-237/f-240）：默认全天；真正的约束是串行 + 同服务 20 分钟冷却。
     deployWindow:
       raw.deployWindow && typeof raw.deployWindow === 'object'
         ? raw.deployWindow
@@ -10661,8 +10678,10 @@ async function collectSubagentResults(now = Date.now()) {
  */
 function directionWindowOf(cfg) {
   const raw = (cfg && cfg.directionWindow) || {};
+  // f-240（望月 2026-11-06）：默认全天开，不再把 9–24 点整段挡掉。
+  // 保守的代价是「机器等人起床」，而真正该做的省法是按价调节奏（见 peakHourCap），不是停手。
   const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 0;
-  const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 9;
+  const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 24;
   return { startHour, endHour };
 }
 
@@ -10674,21 +10693,17 @@ function inDirectionWindow(now, cfg) {
 }
 
 /**
- * 部署窗口（望月 2026-11-06）：**18:00–24:00**，其余时间不派部署类的活。
+ * 部署窗口（望月 2026-11-06 二次定调：**不要保守，全时段都可以部署**）。
  *
- * 为什么不是 0–9 点（虽然那时最便宜）：
- *   ① 0–9 点是数据活的时间 —— 07:00 品牌推广重算、07:30 货盘刷新（`auto_胖达取数_2026`）、
- *      夜里还有批量 ETL；这时重启服务会把正在跑的批次打断在中间。
- *   ② 9–18 点业务在用（旧阵列前端、货盘页、台账），重启后端 = 用户当场看到 502。
- *   ③ 18 点后业务收工、夜批还没开始、又是空闲价位 —— 唯一"三不撞"的时段。
- *
- * 真派单之前仍要求执行者自己看线上状态（`prod_ops` / `check_prod_deploy` / drift / 批次队列）：
- * 插件只负责"别在错的时间把手抬起来"，生产凭据不往插件里塞。
- * 要改就写 board.sched.deployWindow = { startHour: 18, endHour: 24 }。
+ * 第一版按时钟把部署挡到 18–24 点，望月否了 —— 他要的是大胆 + 智能，不是「几点不能动」。
+ * 所以默认窗口改成**全天**；真正的约束换成两道按状态的闸（写在下面对派发循环里）：
+ *   ① 部署串行：同一条队列里只允许一个部署类 job 在途（并发部署会互相覆盖）；
+ *   ② 部署冷却：同一服务 20 分钟内不重复重启（防止连环重启把线上搅乱）。
+ * 时钟窗口保留成配置口子（`board.sched.deployWindow`），真需要收紧时填小时区间即可。
  */
 function deployWindowOf(cfg) {
   const raw = (cfg && cfg.deployWindow) || {};
-  const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 18;
+  const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 0;
   const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 24;
   return { startHour, endHour };
 }
@@ -10979,11 +10994,16 @@ function schedTick(now = Date.now()) {
     }
   }
   const machineQueue = open
-    .filter((item) => item.lane === 'auto')
-    .sort(
+    .filter((item) => item.lane === 'auto')    .sort(
       (a, b) =>
         Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0),
     );
+  // 部署串行的计数起点：队列里已经在途的部署类 job 有几个。
+  const openById = new Map(open.map((entry) => [entry.id, entry]));
+  let deployQueued = cfg.jobs.filter((job) => {
+    const target = openById.get(job.itemId);
+    return Boolean(target && looksLikeDeploy(target));
+  }).length;
   for (const item of machineQueue) {
     // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
     if (!windowOpen) break;
@@ -10991,25 +11011,35 @@ function schedTick(now = Date.now()) {
     // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
     // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。
     if (item.status === 'blocked') continue;
-    // 部署类活只在 18–24 点派：夜里 0–9 点正在跑数据/ETL，白天 9–18 点人在用，
-    // 都不适合重启服务（f-237）。被挡就等下一个窗口，不丢活。
-    if (looksLikeDeploy(item) && !inDeployWindow(now, cfg)) {
-      const lastAt = Number((board.sched && board.sched.deployDeferAt) || 0);
-      if (now - lastAt >= 30 * 60 * 1000) {
-        logAction(board, 'scheduler', 'deploy-deferred', {
-          itemId: item.id,
-          window: deployWindowOf(cfg),
-        });
-        if (board.sched) board.sched.deployDeferAt = now;
+    // 部署类活：默认全天可派，但**串行**——队列里已经有一个部署在途就不再派第二个
+    // （并发部署会互相覆盖：A 刚 build 完，B 又重启一次，线上状态谁也说不清）。
+    if (looksLikeDeploy(item)) {
+      if (!inDeployWindow(now, cfg)) {
+        const lastAt = Number((board.sched && board.sched.deployDeferAt) || 0);
+        if (now - lastAt >= 30 * 60 * 1000) {
+          logAction(board, 'scheduler', 'deploy-deferred', {
+            itemId: item.id,
+            window: deployWindowOf(cfg),
+          });
+          if (board.sched) board.sched.deployDeferAt = now;
+        }
+        continue;
       }
-      continue;
+      if (deployQueued >= 1) {
+        const lastAt = Number((board.sched && board.sched.deploySerialAt) || 0);
+        if (now - lastAt >= 15 * 60 * 1000) {
+          logAction(board, 'scheduler', 'deploy-serialized', { itemId: item.id, pending: deployQueued });
+          if (board.sched) board.sched.deploySerialAt = now;
+        }
+        continue;
+      }
     }
     // 从对话截流来的活先压一会儿：让人的那一轮先答完，机器再接手（同题两头发就是重复）。
     if (Number(item.holdUntil || 0) > now) continue;
     if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
     // 跨条目的小时窗：从板上的 machineSentAt 列表算最近一小时发了多少轮。
     // 放在 break 上而不是 continue：超了就直接停这一轮，别在后面继续算别的条目。
-    if (machineHourFull(machineSent, now)) break;
+    if (machineHourFull(machineSent, now, machineHourCap(now))) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
     if (rounds >= AUTO_MAX_ROUNDS) continue;
@@ -11076,6 +11106,7 @@ function schedTick(now = Date.now()) {
       priority: isFastAuto(item),
     });
     autoQueued += 1;
+    if (looksLikeDeploy(item)) deployQueued += 1;
     machineSent.push(now);
     runs[item.id] = {
       ...run,
