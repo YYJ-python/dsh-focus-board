@@ -387,6 +387,58 @@ function useBoard() {
       return undefined;
     }
 
+    /**
+     * 切过去之后，把会话视图滚到「第 turn 轮」（望月 2026-11-06 要的「定位到准确轮次」）。
+     *
+     * 为什么是轮询而不是一次 query：openSession 只是换视图，历史是异步拉回来的 ——
+     * 调用那一刻 DOM 里还没有那一轮。每 150ms 试一次，最多 24 次（约 3.6s），
+     * 之后安静放弃（跳转本身已经成功，不能因为滚动失败去打断人）。
+     *
+     * 两个锚点：
+     *   ① `[data-turn="N"]` —— 会话给每一轮挂了轮次属性，最准；
+     *   ② 命中轮属性里的文字 —— 万一轮次口径变了，退回「找含提示词开头的那一轮」；
+     * 都找不到就只停在这一段会话的开头（至少人已经在正确的对话里）。
+     */
+    function scrollToTurn(turn, head) {
+      const want = Number(turn) || 0;
+      const text = String(head || '').replace(/\s+/g, ' ').trim();
+      if (!want && !text) return;
+      const needle = text.slice(0, 18);
+      let tries = 0;
+      const flash = (node) => {
+        try {
+          node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          const prev = node.style.outline;
+          node.style.outline = '2px solid var(--dsw-alias-brand-primary)';
+          node.style.outlineOffset = '2px';
+          setTimeout(() => {
+            node.style.outline = prev || '';
+            node.style.outlineOffset = '';
+          }, 1600);
+        } catch {
+          /* 滚动失败不影响别的 */
+        }
+      };
+      const tick = () => {
+        tries += 1;
+        try {
+          const rounds = Array.from(document.querySelectorAll('[data-turn]'));
+          if (want) {
+            const hit = rounds.find((node) => String(node.getAttribute('data-turn')) === String(want));
+            if (hit) return flash(hit);
+          }
+          if (needle && rounds.length) {
+            const near = rounds.find((node) => String(node.textContent || '').includes(needle));
+            if (near) return flash(near);
+          }
+        } catch {
+          /* 选择器不可用就当没找到 */
+        }
+        if (tries < 24) setTimeout(tick, 150);
+      };
+      setTimeout(tick, 120);
+    }
+
     function copyText(text) {
       try {
         navigator.clipboard.writeText(text);
@@ -7529,6 +7581,45 @@ function TraceBlock(props) {
         }
       };
 
+      /**
+       * 「去对话」：切到这条记录所在的会话，并滚到它自己那一轮。
+       * 轮次由宿主算（/focus-board/trace 里 turn —— 以 turn/start 为界，提示词提到这条 id 的那一轮），
+       * 客户端不再自己猜；取不到就只做跳转，不阻断。
+       */
+      const openAtTurn = async (entry) => {
+        const workspace = openWorkspaceService(props);
+        const target = sessionOf(entry);
+        if (!workspace || !target) {
+          say(`无法跳转（${target ? 'uiWorkspace.openSession 不可用' : '这条没有记录会话'}）`);
+          return;
+        }
+        let turn = 0;
+        let head = '';
+        try {
+          const response = await fetch(
+            `${API}trace?session=${encodeURIComponent(target)}&item=${encodeURIComponent(entry.id)}&limit=3`,
+          );
+          const data = await response.json();
+          turn = Number(data.turn) || 0;
+          head = String(data.promptHead || '');
+        } catch {
+          /* 取不到轮次就只切会话 */
+        }
+        try {
+          workspace.openSession(target);
+        } catch (error) {
+          say(`无法跳转（${String((error && error.message) || error)}）`);
+          return;
+        }
+        diag({ event: 'panel-open-turn', id: entry.id, turn });
+        if (turn) {
+          scrollToTurn(turn, head);
+          say(`已切到这段对话 · 定位到第 ${turn} 轮`);
+        } else {
+          say('已切到这段对话（没记到具体轮次，往后翻一下）');
+        }
+      };
+
       // 面板里点「▶ 发到这条会话」= 直接送达，发完停在本页。
       const { sending, textFor, send, sendWith, toggleEdit, changeDraft, resetDraft, isEditing } = useSender(
         props,
@@ -8982,6 +9073,27 @@ function TraceBlock(props) {
                             { style: { display: 'flex', alignItems: 'center', gap: 8, color: 'var(--dsw-alias-label-secondary)' } },
                             h('span', null, entry.artifacts ? `${entry.artifacts} 个产出` : '无产出登记'),
                             h('span', null, `· ${entry.kind === 'clarify' ? '待澄清' : '执行'}`),
+                            (() => {
+                              const noSession = !sessionOf(entry);
+                              return h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  disabled: noSession,
+                                  onClick: () => openAtTurn(entry),
+                                  title: noSession
+                                    ? '这条没有记录会话（比如是从 git 盘查生成的），跳不过去'
+                                    : '回到它所在的那段对话，并滚动/高亮它自己那一轮',
+                                  style: {
+                                    ...BUTTON_STYLE,
+                                    marginLeft: 'auto',
+                                    opacity: noSession ? 0.45 : 1,
+                                    cursor: noSession ? 'not-allowed' : 'pointer',
+                                  },
+                                },
+                                '去对话',
+                              );
+                            })(),
                             (() => {
                               const closedOp = cardOpOf(entry.id);
                               const closedJudge = judgingOf(entry.id) || Boolean(busyOf(sessionOf(entry)));
