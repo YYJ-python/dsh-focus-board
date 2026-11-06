@@ -2164,6 +2164,69 @@ function readScheduleStore() {
   }
 }
 
+/**
+ * 历史遗留的机机自动化任务清理（f-225）。
+ *
+ * 背景：2026-11-06 实测宿主的「自动化任务」页有 81 条，只有 1 条 active —— 其余 80 条是
+ * 早期「一条焦点建一个 after 任务」留下的尸体（标题 `焦点 f-129：…` 之类），从不清理。
+ * 人不该在一屏尸体里找活的定时任务，所以由插件自己定期扫掉「自己命名的、已 inactive 的」。
+ *
+ * 只认三种插件命名 + 只删 inactive + 单轮限量，删不掉就下一轮再来：
+ *   - `焦点 f-N：…`（早期逐条焦点任务）
+ *   - `大方向发现：…`（发现轮任务）
+ *   - `焦点台·…`（更早的临时任务）
+ */
+const STALE_TASK_PREFIX = /^(焦点 f-\d+|大方向发现|焦点台·)/;
+
+/** 纯函数：从 durable 存储里挑出该删的任务（便于单测，不碰 IO）。 */
+function selectStaleItemTasks(store, now, opts = {}) {
+  const tasks = store && store.tables && store.tables.tasks;
+  if (!tasks || typeof tasks !== "object") return [];
+  const maxAgeMs = Number(opts.maxAgeMs || 6 * 60 * 60 * 1000);
+  const limit = Math.max(1, Number(opts.limit || 20));
+  const out = [];
+  for (const [id, entry] of Object.entries(tasks)) {
+    if (!entry || typeof entry !== "object") continue;
+    if (textOf(entry.status) !== "inactive") continue;
+    const rec = entry.record && typeof entry.record === "object" ? entry.record : {};
+    const title = textOf(rec.title || entry.title);
+    if (!STALE_TASK_PREFIX.test(title)) continue;
+    const last = entry.lastDelivery && typeof entry.lastDelivery === "object" ? entry.lastDelivery : {};
+    const at = epochOf(last.scheduledAt) || epochOf(rec.scheduledAt) || 0;
+    // 刚被停掉的任务可能还要留一会儿给人看结果；只清「停了 6 小时以上/没有时间戳」的
+    if (at && now - at < maxAgeMs) continue;
+    out.push({ id, title, sessionId: textOf(entry.sessionId || rec.sessionId), at });
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** 真删：拿 durable 存储选出候选，逐条 delete，最多 20 条/轮。 */
+async function sweepStaleNativeTasks(svc, board, now) {
+  if (!svc || (typeof svc.edit !== "function" && typeof svc.delete !== "function")) {
+    return { removed: 0, reason: "no-schedule-service" };
+  }
+  const store = readScheduleStore();
+  const stale = selectStaleItemTasks(store, now, { limit: 20 });
+  if (!stale.length) return { removed: 0 };
+  const removed = [];
+  for (const row of stale) {
+    try {
+      await scheduleDeleteCompat(svc, { sessionId: row.sessionId, id: row.id });
+      removed.push(row.id);
+    } catch {
+      /* 单条删不掉不影响别的 */
+    }
+  }
+  if (removed.length) {
+    logAction(board, "scheduler", "native-stale-swept", {
+      removed: removed.length,
+      sample: removed.slice(0, 3),
+    });
+  }
+  return { removed: removed.length, total: stale.length };
+}
+
 async function reconcileNativeSchedules() {
   const svc = scheduleService();
   if (!svc || typeof svc.catalog !== 'function') return { ok: false, reason: 'no-schedule-service' };
@@ -2183,6 +2246,18 @@ async function reconcileNativeSchedules() {
     board.directions = dirs;
     saveBoard(board);
     logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
+  }
+  // f-225：每小时清一次「自动化任务」页里的历史尸体（插件自己命名、已 inactive）。
+  const lastSweep = Number((board.sched && board.sched.nativeSweepAt) || 0);
+  if (Date.now() - lastSweep > 60 * 60 * 1000) {
+    const swept = await sweepStaleNativeTasks(svc, board, Date.now());
+    if (swept.removed) {
+      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeSweepAt: Date.now() };
+      saveBoard(board);
+    } else if (swept.reason !== 'no-schedule-service') {
+      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeSweepAt: Date.now() };
+      saveBoard(board);
+    }
   }
   // f-180：把「原生任务投递了没有」写回方向 —— 否则靠原生任务驱动的方向（d-8）看板上
   // 永远显示「没跑过」，机器分不清「没投递」和「投递了但没干活」。
