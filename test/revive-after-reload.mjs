@@ -92,6 +92,20 @@ ok(pick('f-4').status === 'open', 'open 的 f-4 不受影响');
 ok((b.actions || []).some((action) => action.type === 'rearmed-after-reload'), '留痕 rearmed-after-reload');
 ok(__revive(b, BOOT, NOW).length === 0, '同一版重跑一次不会重复重开');
 
+// f-265：先写代码、后 block 的条目也必须重开。旧判据比「代码 mtime」，这种条目
+// （blocked@21:37 > mtime@21:36）永远比不上 → 重开机制对它们等于不存在。
+const late = JSON.parse(JSON.stringify(b));
+late.items.push({
+  id: 'f-5',
+  title: '先写代码后 block',
+  status: 'blocked',
+  lane: 'auto',
+  stall: { note: '等宿主重载' },
+  next: '重载后验三条',
+  updatedAt: NOW - 30 * 60 * 1000,
+});
+ok(__revive(late, NOW, NOW).includes('f-5'), 'f-265：block 早于进程启动就重开，不再比代码 mtime');
+
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

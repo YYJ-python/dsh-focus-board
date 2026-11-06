@@ -8862,13 +8862,19 @@ const AUTO_REVIVE_MAX = 2;
  *
  * 判据（两条都要满足，避免误开）：
  *   ① stallNote / next 里写着「等宿主重载 / 重载后 / plugin-boot / 需要重载」；
- *   ② 被 block 的时刻（用 updatedAt 当代理）早于本次载入的代码 mtime —— 说明「等到的那版」确实比当初新。
+ *   ② 被 block 的时刻（用 updatedAt 当代理）早于**本次进程启动的时刻** —— 说明 block 之后确实
+ *      发生过一次重载。
+ *
+ * f-265（2026-11-06）修的就是②：原来比的是「载入的代码 mtime」，于是「先把代码写进安装副本、
+ * 再 block」的条目永远比不出新（blocked@21:37:50 > mtime@21:36:21），重开机制对这些条目等于不存在 ——
+ * 恰好是 f-256 自己描述的失败场景（提交完、标 blocked、然后无人唤醒）。改成比进程启动时刻后，
+ * 只要 block 之后重启过一次就自愈；是否真的生效仍由条目自己的 next 判据去验。
  * 只处理 lane=auto 或 origin=human 的未收尾条目，其它 blocked（等授权 / 等数据）不动。
  */
 const RELOAD_STALL_RE = /等宿主重载|重载后|需要重载|plugin-boot|codeMtime|与磁盘一致/;
 
-function reviveReloadBlocked(board, bootMtime, now = Date.now()) {
-  const boot = Number(bootMtime || 0);
+function reviveReloadBlocked(board, bootAt, now = Date.now()) {
+  const boot = Number(bootAt || 0);
   if (!boot) return [];
   const revived = [];
   for (const item of Array.isArray(board.items) ? board.items : []) {
@@ -8878,7 +8884,7 @@ function reviveReloadBlocked(board, bootMtime, now = Date.now()) {
     const blob = `${stall} ${textOf(item.next)}`;
     if (!RELOAD_STALL_RE.test(blob)) continue;
     const blockedAt = Number(item.updatedAt || 0);
-    if (blockedAt && blockedAt > boot) continue; // block 得比这版代码还晚 → 不是在等这一版
+    if (blockedAt && blockedAt > boot) continue; // 本次进程起来之后才 block 的 → 还没经历重载
     item.status = 'open';
     item.updatedAt = now;
     item.stall = { ...(item.stall && typeof item.stall === 'object' ? item.stall : {}), note: '' };
@@ -8886,7 +8892,7 @@ function reviveReloadBlocked(board, bootMtime, now = Date.now()) {
     revived.push(item.id);
   }
   if (revived.length) {
-    logAction(board, 'scheduler', 'rearmed-after-reload', { count: revived.length, items: revived.slice(0, 8), bootMtime: boot });
+    logAction(board, 'scheduler', 'rearmed-after-reload', { count: revived.length, items: revived.slice(0, 8), bootAt: boot });
   }
   return revived;
 }
@@ -12314,14 +12320,17 @@ export function apply(ctx) {
       const board = loadBoard();
       const stat = fs.statSync(fileURLToPath(import.meta.url));
       const bootMtime = Math.round(stat.mtimeMs);
+      const bootAt = Date.now();
       logAction(board, 'scheduler', 'plugin-boot', {
         codeMtime: bootMtime,
         codeSize: stat.size,
         pid: process.pid,
       });
       // f-256：等到这一版了，把因为「等重载」停下的条目自己重开。
+      // f-265：比较基准是**本次进程启动时刻**（不是代码 mtime）—— 先写代码再 block 的条目
+      // 否则永远比不上（blockedAt > mtime），重开机制等于对它们不存在。
       try {
-        reviveReloadBlocked(board, bootMtime, Date.now());
+        reviveReloadBlocked(board, bootAt, Date.now());
       } catch {
         /* 重开失败不影响插件启动 */
       }
