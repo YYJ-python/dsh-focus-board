@@ -9013,9 +9013,39 @@ function runsWithinHour(run, now) {
 }
 
 /** 调度一轮：只产出 jobs，不直接发任何东西。 */
+/**
+ * 会话兜底：机器车道（lane=auto）的条目如果没记会话，就不可能被发出去 ——
+ * 面板上会显示「没有会话归属，发不出去」，调度器也只能跳过（2026-11-06 f-140/f-141 实测）。
+ * 它自己的方向一定有一条宿主会话，所以每轮 tick 先补齐：条目借方向的会话，
+ * 不比人工点一次「新起会话」差，而且不需要人。
+ */
+function backfillItemSessions(board) {
+  const dirs = normalizeDirections(board.directions);
+  let changed = 0;
+  for (const item of board.items || []) {
+    if (!isOpen(item)) continue;
+    if (textOf(item.sessionId)) continue;
+    const dir = dirs.find((entry) => entry.id === textOf(item.directionId));
+    const host = textOf(dir && dir.hostSessionId);
+    if (!host) continue;
+    item.sessionId = host;
+    item.sessionCwd = textOf(dir && dir.workspace) || item.sessionCwd || '';
+    item.updatedAt = item.updatedAt || Date.now();
+    changed += 1;
+    logAction(board, 'machine', 'item-session-backfilled', {
+      itemId: item.id,
+      directionId: item.directionId,
+      sessionId: host,
+    });
+  }
+  return changed;
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
+  // 先补会话归属，再排活：否则没会话的条目每轮都被跳过，看上去像「自动化停了」。
+  if (backfillItemSessions(board)) saveBoard(board);
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
     const known = new Set(board.items.map((item) => item.id));
