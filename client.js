@@ -6342,6 +6342,23 @@ function TraceBlock(props) {
             ),
           ),
         ),
+        // 可退役候选（f-333）：只提示，不自动退役；点卡片上的「⏹ 退役」才生效。
+        (brief.retireCandidates || []).length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600 } }, `可退役候选（${brief.retireCandidates.length}）`),
+              ...(brief.retireCandidates || []).map((row) =>
+                h(
+                  'div',
+                  { key: row.id, style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                  `${row.id} ${row.title} · 闲置 ${row.idleDays} 天 · 已收尾 ${row.closed} 条${
+                    row.pending ? ` · 待定 ${row.pending} 条` : ''
+                  } —— 目标已达成就可以退役`,
+                ),
+              ),
+            )
+          : null,
         (brief.obstacles || []).length
           ? h(
               'div',
@@ -6789,6 +6806,17 @@ function TraceBlock(props) {
                         ? `下次 ${untilText(dir.nextAt)}`
                         : '已暂停',
                 ),
+            // 「评」：候选只提示，退役仍由人/方向自己点（f-333）。
+            dir.retire && dir.retire.candidate
+              ? h(
+                  'span',
+                  {
+                    title: `判据：${(dir.retire.reasons || []).join(' · ')}`,
+                    style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' },
+                  },
+                  `可退役 · 闲置 ${dir.retire.idleDays} 天`,
+                )
+              : null,
             dir.lastRunAt
               ? h(
                   'span',

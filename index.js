@@ -4038,20 +4038,21 @@ function directionAction(board, args, sessionId, now) {
     return {
       ok: true,
       text: dirs
-        .map(
-          (dir) =>
-            `${dir.id}「${dir.title}」${
-              dir.status === 'proposed'
-                ? '候选·未启用'
-                : dir.status === 'retired'
-                  ? `已退役${dir.retiredAt ? `（${localDayKey(dir.retiredAt)}）` : ''}`
-                  : dir.enabled
-                    ? '生效'
-                    : '停用'
-            }${
-              dir.origin === 'ai' ? ' · AI 提议' : ''
-            }${dir.tags.length ? ` · 关键词 ${dir.tags.join('、')}` : ''}`,
-        )
+        .map((dir) => {
+          const label =
+            dir.status === 'proposed'
+              ? '候选·未启用'
+              : dir.status === 'retired'
+                ? `已退役${dir.retiredAt ? `（${localDayKey(dir.retiredAt)}）` : ''}`
+                : dir.enabled
+                  ? '生效'
+                  : '停用';
+          // 「评」：退役候选直接写在行尾，别让人再翻一遍条目才看得出（f-333）。
+          const retire = directionRetireSignal(dir, board && board.items, now);
+          return `${dir.id}「${dir.title}」${label}${retire.candidate ? ` · 可退役（闲置 ${retire.idleDays} 天）` : ''}${
+            dir.origin === 'ai' ? ' · AI 提议' : ''
+          }${dir.tags.length ? ` · 关键词 ${dir.tags.join('、')}` : ''}`;
+        })
         .join('\n'),
     };
   }
@@ -9906,6 +9907,80 @@ function blockerSignature(text) {
   return raw.replace(/\s+/g, ' ').slice(0, 28);
 }
 
+/* ------------------------------------------------------------------ */
+/* 大方向的「评」：退役信号（f-333）                                    */
+/* ------------------------------------------------------------------ */
+
+// 默认阈值：0 条未收尾 + 已收尾 ≥3 条 + 龄期 ≥7 天 + 闲置 ≥7 天。
+// 只做「候选」判定，不自动退役 —— 完成度是语义判断，交回方向自己或人；这里给的是可核对的数字。
+const RETIRE_MIN_CLOSED = 3;
+const RETIRE_MIN_AGE_DAYS = 7;
+const RETIRE_MIN_IDLE_DAYS = 7;
+
+function daysBetween(at, now) {
+  const ms = Number(now) - Number(at);
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.round((ms / 86400000) * 10) / 10;
+}
+
+/**
+ * 一条方向「是不是已经优化到该退役」的确定性信号。
+ *
+ * 只算账本事实：条目状态、最后活动时间、方向龄期。
+ * candidate 只是「值得看一眼」，不是自动退役依据（误杀一条还在演进的方向比晚退更贵）。
+ * 阈值走 opts，默认常量；与 setDirectionRetired 保持同一口径：open / doing / blocked 才算未收尾，
+ * pending 是「搁置但没放弃」，不挡退役但会单独报出来。
+ */
+function directionRetireSignal(dir, items, now = Date.now(), opts = {}) {
+  const minClosed = Number(opts.minClosed ?? RETIRE_MIN_CLOSED);
+  const minAgeDays = Number(opts.minAgeDays ?? RETIRE_MIN_AGE_DAYS);
+  const minIdleDays = Number(opts.minIdleDays ?? RETIRE_MIN_IDLE_DAYS);
+  const mine = (Array.isArray(items) ? items : []).filter(
+    (it) => it && textOf(it.directionId) === textOf(dir && dir.id),
+  );
+  const status = { open: 0, doing: 0, blocked: 0, pending: 0, done: 0, dropped: 0 };
+  let lastActivityAt = Number((dir && dir.lastRunAt) || 0);
+  for (const it of mine) {
+    const key = ['open', 'doing', 'blocked', 'pending', 'done', 'dropped'].includes(textOf(it.status))
+      ? textOf(it.status)
+      : 'open';
+    status[key] += 1;
+    lastActivityAt = Math.max(lastActivityAt, Number(it.updatedAt || 0), Number(it.createdAt || 0));
+  }
+  const open = status.open + status.doing + status.blocked;
+  const bornAt = Number((dir && (dir.acceptedAt || dir.createdAt)) || 0);
+  const ageDays = bornAt ? daysBetween(bornAt, now) : 0;
+  const idleDays = lastActivityAt ? daysBetween(lastActivityAt, now) : ageDays;
+  const alreadyRetired = textOf(dir && dir.status) === 'retired';
+  const reasons = [];
+  const unmet = [];
+  if (open > 0) unmet.push(`${open} 条未收尾`);
+  else reasons.push('0 条未收尾');
+  if (status.done >= minClosed) reasons.push(`已收尾 ${status.done} 条`);
+  else unmet.push(`已收尾 ${status.done} 条（< ${minClosed}）`);
+  if (ageDays >= minAgeDays) reasons.push(`龄期 ${ageDays} 天`);
+  else unmet.push(`龄期 ${ageDays} 天（< ${minAgeDays}）`);
+  if (idleDays >= minIdleDays) reasons.push(`闲置 ${idleDays} 天`);
+  else unmet.push(`闲置 ${idleDays} 天（< ${minIdleDays}）`);
+  const candidate =
+    !alreadyRetired && open === 0 && status.done >= minClosed && ageDays >= minAgeDays && idleDays >= minIdleDays;
+  if (alreadyRetired) reasons.unshift('已退役');
+  return {
+    candidate,
+    ageDays,
+    idleDays,
+    closed: status.done,
+    dropped: status.dropped,
+    pending: status.pending,
+    open,
+    items: mine.length,
+    lastActivityAt,
+    reasons,
+    unmet,
+    thresholds: { minClosed, minAgeDays, minIdleDays },
+  };
+}
+
 /**
  * 大方向的每日汇报：成功/失败/受阻各多少、障碍点与矛盾点排前几、建议人做什么。
  * 全部从账本事实里算，不编数；没有的就不写。
@@ -9955,6 +10030,8 @@ function directionReport(board, now = Date.now()) {
       rounds,
       items: mine.length,
       status,
+      // 「评」：龄期 / 闲置 / 完成率 / 退役候选（f-333）。只给信号，不自动退役。
+      retire: directionRetireSignal(dir, items, now),
       blockers: [...blockers.entries()].map(([reason, ids]) => ({ reason, count: ids.length, ids: ids.slice(0, 5) })),
       lastRunAt: dir.lastRunAt,
       lastResult: dir.lastResult,
@@ -10053,8 +10130,22 @@ function directionReport(board, now = Date.now()) {
       noWorkspace: badWorkspace.length,
       workspaceOk: rows.length - badWorkspace.length,
       machineOpen: items.filter((item) => item.lane === 'auto' && isOpen(item)).length,
+      // 「评」的总数：候选只提示，不自动退役（f-333）。
+      retireCandidates: rows.filter((row) => row.retire && row.retire.candidate).length,
     },
     directions: rows,
+    // 面板的「可退役候选」直接读这一份，不占 advice 的 3 条预算。
+    retireCandidates: rows
+      .filter((row) => row.retire && row.retire.candidate)
+      .map((row) => ({
+        id: row.id,
+        title: row.title,
+        idleDays: row.retire.idleDays,
+        closed: row.retire.closed,
+        dropped: row.retire.dropped,
+        pending: row.retire.pending,
+        reasons: row.retire.reasons,
+      })),
     obstacles,
     contradictions: contradictions.slice(0, 4),
     advice: advice.slice(0, 3),
@@ -10224,6 +10315,8 @@ function publicDirections(board, now = Date.now()) {
       status: dir.status,
       // 退役时间：面板「已退役」区与恢复按钮靠它显示「什么时候退的」。
       retiredAt: Number(dir.retiredAt || 0) || null,
+      // 「评」的实时信号（f-333）：卡片上的「可退役 · 闲置 N 天」用它，不依赖每天重算的 dirBrief。
+      retire: directionRetireSignal(dir, board.items || [], now),
       origin: dir.origin,
       confidence: dir.confidence,
       evidence: dir.evidence,
