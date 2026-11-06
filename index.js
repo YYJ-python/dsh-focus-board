@@ -2376,8 +2376,10 @@ async function releaseHumanSessions(controller) {
   );
   const restored = [];
   const failed = [];
+  const releasedIds = [];
   for (const sid of Object.keys(labels)) {
     if (machine[sid]) continue;
+    releasedIds.push(sid);
     const item = byItem.get(sid);
     const title = textOf(item && (item.intent || item.title)).slice(0, 80);
     if (controller && typeof controller.rename === 'function' && title) {
@@ -2390,7 +2392,8 @@ async function releaseHumanSessions(controller) {
     }
     delete labels[sid];
   }
-  const tombstones = [...new Set([...(Array.isArray(sched.labelTombstones) ? sched.labelTombstones : []), ...Object.keys(labels)])];
+  // 墓碑只能记「被摘掉的」，不能记「还在表里的」—— 反过来会把机器会话也钉死（2026-11-06 踩到）。
+  const tombstones = [...new Set([...(Array.isArray(sched.labelTombstones) ? sched.labelTombstones : []), ...releasedIds])];
   board.sched = { ...sched, sessionLabels: labels, labelTombstones: tombstones, humanSessionsRestored: true };
   saveBoard(board);
   if (restored.length) {
