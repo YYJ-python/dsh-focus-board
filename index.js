@@ -2849,7 +2849,12 @@ async function hostDispatch() {
         schedReport(job.id, 'dropped', '发车前发现条目已收尾或不存在');
         return { ok: true, ran: false };
       }
-      const text = resumePromptOf(item);
+      // f-335：排队期间条目被改过（updatedAt 变大）也不发 —— 过期货到货即作废，别等人来跳。
+      if (autoRoundStale(job, freshItem)) {
+        schedReport(job.id, 'dropped', '排队期间条目被改过（updatedAt 变大）');
+        return { ok: true, ran: false };
+      }
+      const text = resumePromptOf(freshItem);
       // f-130：投递只认 sessionId，不认它还能不能产出回答。派之前先判一次会话健康：
       // 真死会话（6 小时没回答 + 文件也不长）才换到这条大方向自己的活会话，其余照发。
       if (sessionId) {
@@ -4704,6 +4709,17 @@ function humanReplyPrompts(item) {
       '—— 先按这个新说法改写 next / plan（不要照旧往下做），再继续。',
     ].join('\n'),
   };
+}
+
+/**
+ * f-335：这轮机机轮是否已经过期 —— 排队那一刻记下 item.updatedAt（job.itemUpdatedAt），
+ * 发车前条目 updatedAt 变大 = 期间被改过/收尾/搁置，这轮不该再发。
+ * 纯函数，宿主与单测共用（client 侧同逻辑各写一份，跨端无法 import）。
+ */
+function autoRoundStale(job, item) {
+  const at = Number((job && job.itemUpdatedAt) || 0);
+  if (!at) return false;
+  return Number((item && item.updatedAt) || 0) > at;
 }
 
 function resumePromptOf(item) {
@@ -12132,6 +12148,8 @@ function schedTick(now = Date.now()) {
       // 机机也走宿主：浏览器关着同样能推（宿主直接往它那条会话里发下一轮）。
       executor: hostExecEnabled() ? 'host' : 'client',
       priority: isFastAuto(item),
+      // f-335：记下排队那一刻条目的 updatedAt；发车前如果它变大了（被改过/收尾），这轮就不发。
+      itemUpdatedAt: Number(item.updatedAt || 0),
     });
     autoQueued += 1;
     if (looksLikeDeploy(item)) deployQueued += 1;

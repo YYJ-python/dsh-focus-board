@@ -1697,6 +1697,10 @@ function useBoard() {
                 .catch(() => null);
               const target = ((full && full.machine) || []).find((row) => row.id === job.itemId);
               if (!target) return report('dropped', '账本里没有这条了');
+              // f-335：排队期间条目被改过（updatedAt 变大）→ 这轮不发，直接出队。
+              if (job.itemUpdatedAt && Number(target.updatedAt || 0) > Number(job.itemUpdatedAt)) {
+                return report('dropped', '排队期间条目被改过（updatedAt 变大）');
+              }
               if (!target.sessionId) return report('skipped', '没有会话归属');
               const text = framePrompt(target, String(target.resumePrompt || '') || continuePrompt(target));
               diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round, status: target.status, chars: text.length });
