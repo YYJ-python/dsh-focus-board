@@ -11027,6 +11027,21 @@ async function schedRoute(req, res) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
   }
+  if (body && body.setFanout) {
+    const request = body.setFanout && typeof body.setFanout === 'object' ? body.setFanout : {};
+    const boardNow = loadBoard();
+    const item = boardNow.items.find((entry) => entry.id === textOf(request.itemId));
+    if (!item) return sendJson(res, 400, { error: 'unknown item', itemId: textOf(request.itemId) });
+    const tasks = (Array.isArray(request.tasks) ? request.tasks : [])
+      .filter((task) => task && textOf(task.task))
+      .slice(0, SUBAGENT_MAX_PER_PARENT)
+      .map((task) => ({ kind: textOf(task.kind) || 'probe', task: textOf(task.task).slice(0, 600) }));
+    item.fanout = tasks;
+    item.updatedAt = Date.now();
+    saveBoard(boardNow);
+    logAction(loadBoard(), 'machine', 'fanout-queued-for-auto', { itemId: item.id, count: tasks.length });
+    return sendJson(res, 200, { itemId: item.id, fanout: tasks });
+  }
   if (body && body.fanout) {
     const request = body.fanout && typeof body.fanout === 'object' ? body.fanout : {};
     const boardNow = loadBoard();
