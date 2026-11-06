@@ -2347,6 +2347,49 @@ async function labelMachineSession(controller, sessionId, title) {
   return true;
 }
 
+/**
+ * 把「不是插件建的」会话从命名表里摘掉，并尽力把标题退回人自己的话。
+ * 可以显式调用（`POST /focus-board/sched {"releaseHumanSessions":true}`），
+ * 自测与运维都走这个入口，不依赖 tick 有没有跑到。
+ */
+async function releaseHumanSessions(controller) {
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const labels = { ...(sched.sessionLabels && typeof sched.sessionLabels === 'object' ? sched.sessionLabels : {}) };
+  const machine = sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {};
+  const byItem = new Map(
+    (board.items || [])
+      .filter((item) => textOf(item.sessionId) && labels[textOf(item.sessionId)])
+      .map((item) => [textOf(item.sessionId), item]),
+  );
+  const restored = [];
+  const failed = [];
+  for (const sid of Object.keys(labels)) {
+    if (machine[sid]) continue;
+    const item = byItem.get(sid);
+    const title = textOf(item && (item.intent || item.title)).slice(0, 80);
+    if (controller && typeof controller.rename === 'function' && title) {
+      try {
+        await controller.rename({ sessionId: sid, title });
+        restored.push({ sessionId: sid, title });
+      } catch (error) {
+        failed.push({ sessionId: sid, error: String((error && (error.message || error.code)) || error).slice(0, 120) });
+      }
+    }
+    delete labels[sid];
+  }
+  board.sched = { ...sched, sessionLabels: labels, humanSessionsRestored: true };
+  saveBoard(board);
+  if (restored.length) {
+    logAction(loadBoard(), 'machine', 'human-session-title-restored', {
+      count: restored.length,
+      sample: restored.slice(0, 3),
+    });
+  }
+  if (failed.length) logAction(loadBoard(), 'machine', 'human-session-title-restore-failed', { count: failed.length });
+  return { released: restored.length + failed.length, restored: restored.length, failed: failed.length };
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -6493,8 +6536,10 @@ function outlinePayload() {
     text = '';
   }
   const parsed = parseOutlineSections(text);
-  const creed = parsed.creed.length ? parsed.creed : CREED;
-  const maxims = parsed.maxims.length ? parsed.maxims : MAXIMS;
+  // 「信条」一节就是全部：解析到它时不要再把 maxims 用常量兜底补一遍，
+  // 否则面板顶部会「15 条信条 + 12 条旧格言」重复展示（2026-11-06 实测 payload creed=15/maxims=12）。
+  const creed = parsed.creed.length ? parsed.creed : parsed.maxims.length ? [] : CREED;
+  const maxims = parsed.maxims.length ? parsed.maxims : parsed.creed.length ? [] : MAXIMS;
   return {
     base: homeDir(),
     path: '~/.dsh/focus-board/outline.md',
@@ -10562,6 +10607,10 @@ async function schedRoute(req, res) {
   if (body && body.report) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
+  }
+  if (body && body.releaseHumanSessions === true) {
+    const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+    return sendJson(res, 200, { release: await releaseHumanSessions(controller) });
   }
   if (body && body.tick === true) return sendJson(res, 200, { tick: schedTick(), cfg: schedCfg(loadBoard()) });
   // 立刻让宿主跑一次「该由主机发的大方向」（不用等 60 秒那一跳，也方便自测）。
