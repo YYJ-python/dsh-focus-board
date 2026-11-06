@@ -1619,7 +1619,8 @@ function useBoard() {
     // （2026-11-04 实测：j-2/j-3/j-4 从 02:19 挂到 03:47 没动）。现在抽成常驻 hook，
     // 挂到条带与面板两处，用模块级开关保证同一时刻只有一个执行者。
     let RUNNER_BUSY = false;
-    const RUNNER_DEAD_JOB_MS = 30 * 60 * 1000;
+    // f-235：与宿主侧同步收到 10 分钟 —— 排队超过 10 分钟的提示词，内容多半已经不合时宜。
+    const RUNNER_DEAD_JOB_MS = 10 * 60 * 1000;
 
     function useJobRunner(props, items, setBoard, say) {
       const itemsRef = React.useRef(items);
