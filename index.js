@@ -10369,6 +10369,10 @@ function mergeSchedFromDisk(local) {
     seen: { ...(local.seen && typeof local.seen === 'object' ? local.seen : {}) },
     autoDay: local.autoDay || null,
     lastDirectionAt: Number(local.lastDirectionAt || 0),
+    // f-225：并发写盘（HTTP 路由 / focus 工具 / 清扫闭包各自 loadBoard→saveBoard）
+    // 会把本轮 push 进 machineSent 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空数组。
+    // 所以跟 seen 一样按「只增不减」合并：取并集，保留最近一小时、最多 200 条。
+    machineSent: Array.isArray(local.machineSent) ? [...local.machineSent] : [],
   };
   let disk = null;
   try {
@@ -10403,6 +10407,17 @@ function mergeSchedFromDisk(local) {
 
   // lastDirectionAt：单调递增，谁大用谁（防把大方向之间的 10 分钟间隔写回 0 而让几条方向撞车）。
   out.lastDirectionAt = Math.max(Number(sched.lastDirectionAt || 0), out.lastDirectionAt);
+
+  // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
+  // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
+  const diskSent = Array.isArray(sched.machineSent) ? sched.machineSent : [];
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  const sentSet = new Set(
+    [...(Array.isArray(out.machineSent) ? out.machineSent : []), ...diskSent]
+      .map((t) => Number(t || 0))
+      .filter((t) => t > cutoff),
+  );
+  out.machineSent = [...sentSet].sort((a, b) => a - b).slice(-200);
   return out;
 }
 
@@ -11242,9 +11257,14 @@ function schedTick(now = Date.now()) {
     // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
     if (!windowOpen) break;
     if (item.lane !== 'auto') continue;
-    // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
-    // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。
-    if (item.status === 'blocked') continue;
+    // 只推「还在跑」的条目：done / dropped / pending 一律跳过。
+    // 以前这里只挡 blocked —— 结果**已 close 的条目会被继续派活**，直到 auto-idle-stop 才停
+    // （2026-11-06 实测：f-242 早已 close，仍被连派 6+ 轮，每轮都只是复述结论）。
+    // 判据用白名单而不是黑名单：新加状态时默认不派，比默认乱派安全。
+    if (item.status !== 'open' && item.status !== 'doing') continue;
+    // 总闸（人在面板按的「暂停派单」）：机机车道整段停手。
+    // 以前只挡方向 tick（11396 那段），机机条目照跑 —— f-252 实测「暂停后仍在派」就是这个洞。
+    if (board.sched && board.sched.enabled === false) break;
     // 部署类活：默认全天可派，但**串行**——队列里已经有一个部署在途就不再派第二个
     // （并发部署会互相覆盖：A 刚 build 完，B 又重启一次，线上状态谁也说不清）。
     if (looksLikeDeploy(item)) {
