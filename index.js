@@ -8409,6 +8409,24 @@ function stripSystemEnvelope(text) {
   return t;
 }
 
+/**
+ * DSH 后台任务的通知不是人的诉求（f-168 实测：一小时内 5 条垃圾机机条目都长这样）：
+ *   background job bash-1ac8af1005fe4ed3 (bash: cd /c/... && python x.py) finished
+ *   [status: completed, exit code: 2]. Output: ...
+ * 判据取「background job + 任务 id + 左括号」这个形状，别只认 background job 两个词 ——
+ * 人真说「background job 那个功能挂了，帮我看看」不该被吞掉。
+ */
+const BACKGROUND_JOB_NOTICE_RES = [
+  /^background job\s+\S+\s*\(/i,
+  /^background job\s+\S+\s+(finished|completed|failed)\b/i,
+];
+
+function isBackgroundJobNotice(text) {
+  const t = stripSystemEnvelope(text);
+  if (!t) return false;
+  return BACKGROUND_JOB_NOTICE_RES.some((re) => re.test(t));
+}
+
 /** 是不是「人自己说的那句」：插件注入、运行时上下文、系统提示都不算。 */
 function isHumanPromptText(text) {
   const t = stripSystemEnvelope(text);
@@ -8416,6 +8434,7 @@ function isHumanPromptText(text) {
   if (PLUGIN_MARKS.some((mark) => t.includes(mark))) return false;
   if (/^【(大方向|焦点台|机机|人工)/.test(t)) return false;
   if (/^The working directory changed/.test(t)) return false;
+  if (isBackgroundJobNotice(t)) return false;
   if (t.includes('## 焦点台') || t.includes('协作偏好')) return false;
   // DSH 原生「自动化任务」投递过来的提醒，长这样（f-113 实测被当成人的原话收进 unmatched，
   // 结果是 AI 拿自己发出的提醒当素材去归纳，越归纳越像自己）：
@@ -8433,9 +8452,11 @@ function isSystemishText(text) {
   return (
     /This is a scheduled message from the user\b/i.test(t.slice(0, 400)) ||
     /^(schedule_id_json|occurrence_at|reminder_prompt_json|prompt_json)\s*:/i.test(t) ||
-    /^【(大方向|焦点台|机机|人工)/.test(t) ||
+    /^【(大方向|焦点台|机机|人工|自动推进|重新判断)/.test(t) ||
+    PLUGIN_MARKS.some((mark) => t.includes(mark)) ||
     /^\[(SCHEDULE REMINDER|自动推进)[^\]\n]*\]/i.test(t) ||
-    /^The working directory changed/.test(t)
+    /^The working directory changed/.test(t) ||
+    isBackgroundJobNotice(t)
   );
 }
 
