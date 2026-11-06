@@ -227,10 +227,22 @@ function mergeBoardSidecar(board, file) {
   const memo = board.sched && typeof board.sched === 'object' ? board.sched : null;
   const diskSched = disk && disk.sched && typeof disk.sched === 'object' ? disk.sched : null;
   if (!memo || !diskSched) return;
+  // sessionLabels / machineSessions 都是「只加不改」，但**允许删**：删掉的会话记进
+  // sched.labelTombstones，合并时跳过它们，否则并回来等于「删不掉」。
+  const tombstones = Array.isArray(diskSched.labelTombstones) ? diskSched.labelTombstones : [];
+  const gone = new Set([...tombstones, ...(Array.isArray(memo.labelTombstones) ? memo.labelTombstones : [])]);
   for (const key of BOARD_MERGE_KEYS) {
     const fromDisk = diskSched[key];
     if (!fromDisk || typeof fromDisk !== 'object') continue;
-    memo[key] = { ...fromDisk, ...(memo[key] && typeof memo[key] === 'object' ? memo[key] : {}) };
+    const keep = {};
+    for (const [sid, value] of Object.entries(fromDisk)) {
+      if (key === 'sessionLabels' && gone.has(sid)) continue;
+      keep[sid] = value;
+    }
+    memo[key] = { ...keep, ...(memo[key] && typeof memo[key] === 'object' ? memo[key] : {}) };
+    if (key === 'sessionLabels') {
+      for (const sid of gone) delete memo[key][sid];
+    }
   }
   board.sched = memo;
 }
@@ -2378,7 +2390,8 @@ async function releaseHumanSessions(controller) {
     }
     delete labels[sid];
   }
-  board.sched = { ...sched, sessionLabels: labels, humanSessionsRestored: true };
+  const tombstones = [...new Set([...(Array.isArray(sched.labelTombstones) ? sched.labelTombstones : []), ...Object.keys(labels)])];
+  board.sched = { ...sched, sessionLabels: labels, labelTombstones: tombstones, humanSessionsRestored: true };
   saveBoard(board);
   if (restored.length) {
     logAction(loadBoard(), 'machine', 'human-session-title-restored', {
