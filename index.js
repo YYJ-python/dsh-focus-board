@@ -11247,6 +11247,56 @@ async function schedRoute(req, res) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
   }
+  if (body && body.nativeDiag) {
+    // 原生「自动化任务」服务长什么样：有没有拿到、有没有 catalog、能看到几条。
+    // 为什么要有：f-180 一整个「投递回写」都挂在 svc.catalog() 上，服务形状一变就整段静默失效。
+    const svc = scheduleService();
+    const keys = svc && typeof svc === 'object' ? Object.keys(svc).slice(0, 40) : [];
+    let catalogOk = false;
+    let rowCount = 0;
+    let errorText = '';
+    try {
+      if (svc && typeof svc.catalog === 'function') {
+        const rows = await svc.catalog();
+        catalogOk = true;
+        rowCount = Array.isArray(rows) ? rows.length : 0;
+      }
+    } catch (error) {
+      errorText = String((error && (error.message || error.code)) || error).slice(0, 200);
+    }
+    const store = readScheduleStore();
+    const storeRows = store && store.tables && store.tables.tasks && typeof store.tables.tasks === 'object'
+      ? Object.keys(store.tables.tasks).length
+      : 0;
+    const stale = store ? selectStaleItemTasks(store, Date.now(), { limit: 20 }) : [];
+    return sendJson(res, 200, {
+      nativeDiag: {
+        hasService: Boolean(svc),
+        serviceKeys: keys,
+        hasCatalog: Boolean(svc && typeof svc.catalog === 'function'),
+        hasCreate: Boolean(svc && typeof svc.create === 'function'),
+        hasEdit: Boolean(svc && typeof svc.edit === 'function'),
+        hasDelete: Boolean(svc && typeof svc.delete === 'function'),
+        catalogOk,
+        catalogRows: rowCount,
+        catalogError: errorText,
+        storeRows,
+        staleSelected: stale.length,
+        staleSample: stale.slice(0, 3).map((row) => row.title),
+      },
+    });
+  }
+  if (body && body.nativeSweep) {
+    // 手动触发一次清理（正常是每小时自动一次）——用来验证「选择器 + 真删」这条链是不是通的。
+    const svc = scheduleService();
+    const boardNow = loadBoard();
+    const swept = await sweepStaleNativeTasks(svc, boardNow, Date.now());
+    const storeAfter = readScheduleStore();
+    const rowsAfter = storeAfter && storeAfter.tables && storeAfter.tables.tasks
+      ? Object.keys(storeAfter.tables.tasks).length
+      : 0;
+    return sendJson(res, 200, { nativeSweep: { ...swept, storeRowsAfter: rowsAfter } });
+  }
   if (body && body.fanoutAuto) {
     const request = body.fanoutAuto && typeof body.fanoutAuto === 'object' ? body.fanoutAuto : {};
     const boardNow = loadBoard();
