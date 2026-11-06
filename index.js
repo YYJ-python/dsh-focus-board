@@ -2809,7 +2809,7 @@ async function hostDispatch() {
       schedReport(job.id, 'failed', `建会话失败：${String((error && error.message) || error)}`);
       return { ok: false, reason: 'create-failed' };
     }
-    const text = textOf(job.prompt) || composeDirectionPrompt(dir, Date.now());
+    const text = directionPromptFor(job, dir, Date.now()).text;
     await labelMachineSession(controller, sessionId, `🤖 机机 · ${dir.id} ${textOf(dir.title)}`.slice(0, 80));
     // 与 auto / rejudge 同一条路：投递优先走宿主自带「自动化任务」（durable、重启不丢、面板可见）。
     const viaSchedule = await fireViaSchedule(sessionId, `方向 ${dir.id}：${String(dir.title || '').slice(0, 50)}`, text, 5);
@@ -9737,6 +9737,20 @@ function composeDiscoverPrompt(fragments, now, utterances = []) {
  * 不为此新建会话：借一条已经在跑的、有宿主会话的方向，把素材塞给它（省一次冷启动）。
  * 门：至少 3 条新素材、距上一次 ≥24h、队列里没有同类任务。
  */
+/**
+ * 方向 job 该发什么提示词（f-235）：job.prompt 是「排队那一刻」按当时状态写好的，
+ * 排久了（>10 分钟）里面的 current 步骤 / 失败次数 / 卡点都已过时 —— 那就是望月说的「不合时宜」。
+ * 陈旧 job 一律按当下的方向状态重写，只有刚排上的才复用原文本。纯函数，便于单测。
+ */
+function directionPromptFor(job, dir, now = Date.now()) {
+  const ageMin = Math.round((now - Number((job && job.at) || 0)) / 60000);
+  const fresh = textOf(job && job.prompt);
+  if (ageMin > 10 || !fresh) {
+    return { text: composeDirectionPrompt(dir, now), recomposed: ageMin > 10 };
+  }
+  return { text: fresh, recomposed: false };
+}
+
 function directionDiscovery(board, cfg, now = Date.now()) {
   const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
   // 机器自己写给方向的那段提示词不算「人的原话」：人只看到标题，派活时喂给会话的却是整段 prompt。
