@@ -86,5 +86,31 @@ ok(
   '跳过 tick 日志时 lastTick 仍照常前进',
 );
 
+// 6) f-169：排队也算「有产出」时不再写 tick —— 排队事件已经有 auto-queued 等条目在记，
+//    再写一条 tick 就是同一件事记两遍（线上 39 条 tick/小时全是这个形状）。
+{
+  const t1 = T0 + 61 * 1000 + 11 * 60 * 1000 + 61 * 1000 + 60 * 1000; // 距上一条 tick 只有 1 分钟
+  const board = readBoard();
+  board.items = [
+    {
+      id: 'f-a',
+      title: '排一条机机任务',
+      status: 'open',
+      lane: 'auto',
+      sessionId: 'session-x',
+      directionId: 'd-1',
+      createdAt: t1 - 60 * 1000,
+      updatedAt: t1 - 60 * 1000,
+    },
+  ];
+  board.sched = { ...board.sched, lastTick: t1 - 120 * 1000, autoAt: t1, scanAt: t1, nativeCheckAt: t1 };
+  writeBoard(board);
+  __tick(t1);
+  const after = readBoard();
+  const autoJobs = (after.sched.jobs || []).filter((job) => job.kind === 'auto');
+  ok(autoJobs.length === 1, '这一轮确实排了一条机机任务', `实际 ${autoJobs.length}`);
+  ok(ticks().length === 2, '只有排队、没有新回答时不写 tick', `实际 ${ticks().length}`);
+}
+
 fs.rmSync(tmpDir, { recursive: true, force: true });
 console.log(`\n${pass} passed`);

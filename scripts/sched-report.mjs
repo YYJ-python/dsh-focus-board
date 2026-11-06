@@ -24,6 +24,19 @@ const home =
   (homeFlag >= 0 && args[homeFlag + 1]) || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const boardFile = path.join(home, 'focus-board', 'board.json');
 
+// 环形缓冲上限从 index.js 里读，别在报告里复制一份常量 —— 复制就会漂移（f-169）。
+function actionLogMax() {
+  try {
+    const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    const hit = /const ACTION_LOG_MAX = (\d+)/.exec(src);
+    if (hit) return Number(hit[1]);
+  } catch {
+    /* 读不到就用默认值 */
+  }
+  return 1200;
+}
+const ACTION_LOG_MAX = actionLogMax();
+
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
 const now = Date.now();
@@ -160,8 +173,18 @@ function main() {
   );
   lines.push(
     `近 1 小时新增 ${recent.actions} 条｜tick ${recent.ticks}（${pct(recent.share)}，心跳保底 ${recent.heartbeat}）` +
-      (recent.share > 0.15 ? '  ← 偏多，日志窗口正被心跳吃掉' : ''),
+      (recent.share > 0.15
+        ? `  ← tick 偏多：心跳只有 ${recent.heartbeat} 条，其余是「有产出」触发的；f-169 已改成只在新回答时写，宿主载入后会回落`
+        : ''),
   );
+  // f-169：窗口多长要按「当前写入速率」算，不是拍脑袋。上限 8000 条，速率按近 1 小时实测算。
+  if (recent.actions > 0) {
+    const windowHours = ACTION_LOG_MAX / recent.actions;
+    lines.push(
+      `日志窗口：${ACTION_LOG_MAX} 条 ÷ 近 1 小时 ${recent.actions} 条 ≈ ${windowHours.toFixed(1)} 小时` +
+        (windowHours < 24 ? '  ← 不到一天，按 f-129 的目标还欠' : ''),
+    );
+  }
   if (idleStop.length) {
     const rows = [...idleStop.entries()]
       .map(([id, value]) => ({ id, ...value }))

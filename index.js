@@ -9931,7 +9931,10 @@ function schedTick(now = Date.now()) {
       }
     }
   }
-  const tickProduced = enqueued.length > 0 || dir.jobs.length > 0 || scan.matched.length > 0;
+  // f-169：排队本身已经有 auto-queued / direction-queued / host-* 这些条目在记，
+  // 再为「这一轮排了 job」写一条 tick 等于同一件事记两遍（实测 39 条 tick/小时全部是
+  // enqueued>0 触发的，占日志 13%）。tick 只留「真的来了新回答」这一种产出信号。
+  const tickProduced = scan.matched.length > 0;
   const tickDue = !lastTickLogAt || now - lastTickLogAt >= TICK_LOG_MIN_GAP_MS;
   if (tickProduced || tickDue) {
     logAction(board, 'scheduler', 'tick', {
@@ -10191,7 +10194,11 @@ async function schedRoute(req, res) {
 /* 动作日志：焦点台里发生的一切都留痕（对话之外的动态也在内）             */
 /* ------------------------------------------------------------------ */
 
-const ACTION_LOG_MAX = 1200;
+// 环形缓冲。f-169 实测（2026-11-06 13:2x）：一条动作约 118B，账本 1.54MB 里动作只占 141KB
+// （大头是 items/runs/seen）；动作总量已涨到 ~256 条/小时，1200 条只够 4.6 小时。
+// 提到 8000 条 → 动作约占 0.9MB、整份账本 ~2.3MB，saveBoard（整份 JSON + rename）实测约 7-10ms，
+// 按当前速率可覆盖 ~30 小时（再叠加 tick 去重后的实际速率更高一些）。
+const ACTION_LOG_MAX = 8000;
 
 /** 记一条动作。actor: human | machine | scheduler。 */
 function logAction(board, actor, type, detail = {}) {
