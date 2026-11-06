@@ -104,6 +104,18 @@ function main() {
     staleSeen.push({ id: entry.id, seq: Number((mark && mark.seq) || 0), at, status: entry.status });
   }
 
+  // 近 1 小时「写入口径」：存量占比会被环形缓冲里的历史拖住（f-129 改完当天，
+  // 存量还是 74%，但实际每小时只写 6 条 —— 只看存量会误判成「没修好」，d-2 会反复重开这条）。
+  const recentRows = actions.filter((entry) => entry && Number(entry.at || 0) >= now - HOUR);
+  const recentTicks = recentRows.filter((entry) => entry && entry.type === 'tick');
+  const recentHeartbeat = recentTicks.filter((entry) => entry && entry.tickHeartbeat === true).length;
+  const recent = {
+    actions: recentRows.length,
+    ticks: recentTicks.length,
+    heartbeat: recentHeartbeat,
+    share: recentRows.length ? recentTicks.length / recentRows.length : 0,
+  };
+
   const stats = {
     home,
     boardFile,
@@ -111,6 +123,7 @@ function main() {
     actions: actions.length,
     byType: Object.fromEntries([...byType.entries()].sort((a, b) => b[1] - a[1])),
     tick: { total: tickRows.length, heartbeat, share: actions.length ? tickRows.length / actions.length : 0 },
+    recent,
     idleStop: [...idleStop.entries()]
       .map(([id, value]) => ({ id, ...value }))
       .sort((a, b) => b.count - a.count),
@@ -133,8 +146,12 @@ function main() {
   lines.push(`焦点台调度体检 · ${new Date(now).toLocaleString('zh-CN')}`);
   lines.push(`账本 ${boardFile}（${(bytes / 1024).toFixed(0)} KB）· 模式 ${stats.mode || '?'} · 上次盘点 ${fmtAgo(stats.lastTickAt)}`);
   lines.push(
-    `动作 ${actions.length} 条｜tick ${tickRows.length}（${pct(stats.tick.share)}，其中心跳保底 ${heartbeat}）` +
-      (tickRows.length / Math.max(1, actions.length) > 0.15 ? '  ← 偏多，日志窗口被心跳吃掉' : ''),
+    `动作 ${actions.length} 条｜存量 tick ${tickRows.length}（${pct(stats.tick.share)}，其中心跳保底 ${heartbeat}）` +
+      ` ← 这是环形缓冲里的历史，改完口径后要几小时才轮换掉，别拿它判断当前节奏`,
+  );
+  lines.push(
+    `近 1 小时新增 ${recent.actions} 条｜tick ${recent.ticks}（${pct(recent.share)}，心跳保底 ${recent.heartbeat}）` +
+      (recent.share > 0.15 ? '  ← 偏多，日志窗口正被心跳吃掉' : ''),
   );
   if (idleStop.length) {
     const rows = [...idleStop.entries()]
