@@ -3177,11 +3177,14 @@ function parseOutlineSections(raw) {
   let pending = null;
   let motto = null;
   for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim().replace(/^[-*+]\s+/, '');
+    const line = rawLine.trim().replace(/^[-*+]\s+/, '').replace(/^\d+[.)]\s+/, '');
     if (/^#{1,2}\s+/.test(line)) {
       pending = null;
       motto = null;
-      if (/灵魂/.test(line)) section = 'creed';
+      // 「信条」是唯一的分节名字：不再把同一批话拆成灵魂 / 格言 / 名言三档
+      // （望月 2026-11-06：他加的那些话没有分级意图，分级是机器自己加的戏）。
+      // 灵魂 / 格言 / 名言 留作历史别名，老文件照样能读。
+      if (/信条|灵魂/.test(line)) section = 'creed';
       else if (/格言/.test(line)) section = 'maxims';
       else if (/名言/.test(line)) {
         section = 'mottos';
@@ -3263,20 +3266,29 @@ function outlineNameKey(text) {
 
 /** 文件还没建时先落一份完整大纲（内容取当前代码里的兜底常量），再从它往后追加。 */
 function outlineSeedText() {
-  const creed = CREED.map((entry) => `**${entry.name}。** ${entry.line}\n判据：${entry.judge}`);
-  const maxims = MAXIMS.map((entry) => `- **${entry.name}。** ${entry.line}`);
+  // 种子文件与运行时一致：只有一节「信条」（不分级）+ 一节「运作机制」。
+  const all = [
+    ...CREED.map((entry) => `**${entry.name}。** ${entry.line}\n判据：${entry.judge}`),
+    ...MAXIMS.map((entry) => `**${entry.name}。** ${entry.line}`),
+  ].map((text, index) => `${index + 1}. ${text}`);
   return [
     '# 焦点台大纲（DSH 级 · 跨工作空间）',
     '',
     '> 这份大纲服务整个 DSH，不属于任何一个阵列；换工作区也是同一份。与各仓的 AI_GUARD 无关。',
     '',
-    OUTLINE_SECTION_HEADINGS.creed,
+    '## 信条（不分级 · 按加入顺序，同一类东西就该放在一处）',
     '',
-    creed.join('\n\n'),
+    '每条 = 一句原话 + 它指挥什么行为。没有「灵魂 / 格言 / 名言」的等级差别：能改变判断的就是信条。',
     '',
-    OUTLINE_SECTION_HEADINGS.maxim,
+    all.join('\n'),
     '',
-    maxims.join('\n'),
+    '## 运作机制（这份大纲怎么真的起作用）',
+    '',
+    `1. 存哪：${OUTLINE_GLOBAL()}（机器级、跨工作空间）。改动即生效，不需要重启。`,
+    '2. 怎么进判断：每步注入的「[项目大纲]」段、机机每轮与方向每轮的提示词开头都带这 N 条（sayingsBlock）。',
+    '3. 会自己改自己：方向节奏由 directionAutoTune 按积压/空闲自动收紧或放松，基准只记一次。',
+    '4. 怎么加/改：用 focus action=outline sub=append（写前备份、留痕、同名去重），不要手改文件；新增条目要带「用法」。',
+    '5. 怎么验：看注入段里有没有它，以及对应行为有没有变。',
     '',
   ].join('\n');
 }
@@ -3398,19 +3410,23 @@ function driftNoteOf(outline) {
 /** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
 function creedBlock(sections) {
   const entries = sections || outlineSectionEntries();
-  const rows = entries.creed.map((entry, index) => `${index + 1}. **${entry.name}**：${entry.line}判据：${entry.judge}`);
-  const maxims = entries.maxims.map((entry) => `- ${entry.name}：${entry.line}`).join('\n');
+  // 一份扁平清单：不再有「灵魂 = 高级、格言 = 心态」这种机器自己编的等级。
+  // 顺序 = 文件里的顺序 = 加入顺序，谁都能再来一条。
+  const all = [
+    ...entries.creed.map((entry) => ({ name: entry.name, line: entry.line, judge: entry.judge })),
+    ...entries.maxims.map((entry) => ({ name: entry.name, line: entry.line, judge: '' })),
+  ];
+  const rows = all.map(
+    (entry, index) => `${index + 1}. ${entry.name}${entry.line ? `：${entry.line}` : ''}`,
+  );
   const mottos = (entries.mottos || []).map((entry) => `【${entry.name}】\n${entry.body}`).join('\n\n');
   return [
-    '【焦点台灵魂（望月 2026-11-06 定）】交付/收尾前先过这三条，任一条过不去就不算干完：',
+    `【焦点台信条（共 ${all.length} 条 · 一次性全给，不分等级）】交付与收尾前逐条过；任何一条过不去就不算干完：`,
     ...rows,
     '',
     '【授权现状（2026-11-06 望月放开）】生产部署已从「必须人发话」移出：可核对、可回滚、可追责三条齐，就直接部署并自己回读结果；',
     '生产库写 / push·tag / 花钱 仍然只按授权台账走，别越界。',
-    '',
-    '【格言（判断歪了就看这几句）】',
-    maxims,
-    ...(mottos ? ['', '【名言（当判断变形时看这一段）】', mottos] : []),
+    ...(mottos ? ['', '【整段引文（当判断变形时看这一段）】', mottos] : []),
   ].join('\n');
 }
 
