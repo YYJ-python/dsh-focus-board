@@ -1,8 +1,8 @@
 # f-129：tick 心跳别把调度证据冲掉（**已应用** 2026-11-06 10:4x）
 
-> 状态：**已应用到 `index.js:9163-9192`**，`node --check index.js` 通过，`test/sched-log-noise.mjs` 7 条断言全绿，
-> `scripts/tick-sim.mjs --hours 24` 快进实测 tick 折算 144 条/天（改前 74% 日志全是 tick）。
-> 只差宿主重载后对真账本复测一次（见 §3）。
+> 状态：**已应用并在宿主生效**（`index.js:9163-9192`，2026-11-06 10:39 起新逻辑生效，10:49 出现第一条心跳标记）。
+> `node --check index.js` 通过，`test/sched-log-noise.mjs` 7 条断言全绿，`scripts/tick-sim.mjs --hours 24`
+> 快进实测 144 条/天（改前 tick 占日志 74%）。真机证据见 §3。
 
 ## 1. 现状（证据，2026-11-06 10:32 实测 `node scripts/sched-report.mjs`）
 
@@ -61,8 +61,18 @@ tick 改为**条件写**：有产出、或距上一条 tick ≥10 分钟（保�
 按 30 秒一步快进 24 小时，直接数出「一天写多少 tick」。真账本一个字节不碰（清理是尽力而为）。
 它把 f-129 的验收从「人等一天」变成「机器 1 分钟出数」，下次任何改动动了 tick 节奏都能拿它回归。
 
-真机复测（宿主重载后）：`node scripts/sched-report.mjs` —— tick 占比应显著下降、`tickHeartbeat` 开始出现、
-真信号（`direction-queued` / `auto-revived` / `auto-stuck` / `host-auto-scheduled`）仍在窗口里。
+真机复测（2026-11-06 11:0x 实测，已生效）：
+
+```
+10:30–10:38  每分钟一条 tick（旧逻辑，tickSec=60）
+10:49:01     tickHeartbeat:true   ← 空轮到点才写，间隔 11 分钟（旧逻辑必写 11 条）
+10:50:01     matched:["f-106#31325(9)"]        ← 有产出，照写
+10:52:01     jobs:["j-207:auto:f-137"]         ← 机机派活，照写
+11:03:01     jobs:["j-209:auto:f-129"]
+```
+
+判据全部命中：心跳只在到期时出现、有产出的轮次一条不少、`tickHeartbeat` 字段只可能由新代码写出
+（宿主里跑的就是新逻辑）。之后 `node scripts/sched-report.mjs` 观察 tick 占比随环形缓冲轮换下降即可。
 
 ## 5. 边界
 
