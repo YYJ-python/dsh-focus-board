@@ -40,10 +40,10 @@ const check = has('check');
 function parseSince(raw) {
   const text = String(raw || '').trim();
   if (!text) return 0;
-  if (/^\d{1,2}:\d{2}$/.test(text)) {
-    const [h, m] = text.split(':').map(Number);
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(text)) {
+    const [h, m, sec] = text.split(':').map(Number);
     const d = new Date();
-    d.setHours(h, m, 0, 0);
+    d.setHours(h, m, sec || 0, 0);
     return d.getTime();
   }
   const t = Date.parse(text);
