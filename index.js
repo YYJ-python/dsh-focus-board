@@ -1557,6 +1557,161 @@ async function fireViaSchedule(sessionId, title, prompt, afterSeconds = 5) {
 }
 
 /**
+ * f-130：会话还活着吗 —— 这条焦点在它会话里最近 6 小时有没有产出过回答（seen.at）。
+ * 注意这只回答「有没有回答」，不回答「会话本身还在不在长」，后者看 sessionFresh。
+ */
+function sessionHealth(board, item, now = Date.now()) {
+  const sid = textOf((item && (item.sessionId || item.sendSessionId)) || '');
+  if (!sid) return { ok: false, why: '没有会话归属' };
+  const sched = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const mark = sched.seen && typeof sched.seen === 'object' ? sched.seen[item.id] : null;
+  const seenAt = Number((mark && mark.at) || 0);
+  if (!mark || !seenAt) return { ok: false, why: '这条焦点在它会话里没有任何回答记录' };
+  const ageMs = now - seenAt;
+  if (ageMs > 6 * 60 * 60 * 1000) {
+    return { ok: false, why: `会话 ${Math.round(ageMs / 3600000)} 小时没有产出` };
+  }
+  return { ok: true, seq: Number(mark.seq || 0) };
+}
+
+/**
+ * f-130：会话文件最近有没有在长。lookup 可注入，单测不用碰真 ~/.dsh/sessions。
+ * 返回 { ok, ageMs, why }。
+ */
+function sessionFresh(
+  sessionId,
+  now = Date.now(),
+  lookup = (sid) => sessionFiles().get(sid),
+  maxAgeMs = 6 * 60 * 60 * 1000,
+) {
+  const sid = textOf(sessionId);
+  if (!sid) return { ok: false, ageMs: 0, why: '空会话 id' };
+  const file = typeof lookup === 'function' ? lookup(sid) : '';
+  if (!file) return { ok: false, ageMs: 0, why: '本机找不到这条会话的文件' };
+  try {
+    const mtime = fs.statSync(file).mtimeMs;
+    const ageMs = now - mtime;
+    return {
+      ok: ageMs <= maxAgeMs,
+      ageMs,
+      why: ageMs <= maxAgeMs ? '' : `会话文件 ${Math.round(ageMs / 3600000)} 小时没更新`,
+    };
+  } catch {
+    return { ok: false, ageMs: 0, why: '读不到会话文件的时间' };
+  }
+}
+
+/**
+ * f-130：这一发要不要换会话？
+ *
+ * 为什么要两个信号一起看（2026-11-06 实测）：
+ * - f-52 钉的会话文件 631 分钟没动、派进去的提示词零回答 → 死会话，换；
+ * - d-2 的会话 0 分钟前还在长，只是「这条焦点还没轮到回答」→ **不能换**：
+ *   换了等于把活从一条活会话里抢走，还会每轮写一条假 auto-rehomed。
+ * 所以：有回答 → 不换；没回答但会话文件还在长 → 不换；既不回答、文件也不长 → 换。
+ */
+function shouldRehome(board, item, sessionId, now = Date.now(), lookup) {
+  const health = sessionHealth(board, item, now);
+  if (health.ok) return { rehome: false, health, fresh: null };
+  const fresh = sessionFresh(sessionId, now, lookup);
+  return { rehome: !fresh.ok, health, fresh };
+}
+
+/**
+ * 把一条机机条目换到新会话：切 sessionId、把 seen 的基线归零（旧会话的序号跟新会话无关）、留痕。
+ * 返回 { from, to }；账本里找不到这条时返回 null（不写日志）。
+ */
+function rehomeDeadSession(board, item, nextSessionId, why, now = Date.now()) {
+  const target = board.items.find((entry) => entry && entry.id === item.id);
+  const to = textOf(nextSessionId);
+  if (!target || !to) return null;
+  const from = textOf(target.sessionId);
+  target.sessionId = to;
+  target.updatedAt = now;
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : null;
+  if (sched && sched.seen && sched.seen[item.id]) {
+    // seq 归零 = 下一轮扫描按新会话重新建基线；why 写清原因，面板「看全貌」能对上。
+    sched.seen[item.id] = {
+      ...sched.seen[item.id],
+      seq: 0,
+      at: 0,
+      matched: false,
+      score: 0,
+      hits: [],
+      why: '换会话后重置基线',
+    };
+  }
+  logAction(board, 'scheduler', 'auto-rehomed', { itemId: item.id, from, to, why: textOf(why) });
+  return { from, to };
+}
+
+/**
+ * f-130：要一个**活的**方向会话。现成的活着就复用；文件已经不长（死会话）就新建一条并落盘。
+ * 与 ensureDirectionSession 的区别：那个只看「cwd 变没变 / 沙箱坏没坏」，不看会话是不是还在产出。
+ */
+async function ensureLiveDirectionSession(controller, board, dir, now = Date.now()) {
+  const existing = textOf(dir.hostSessionId);
+  if (existing && sessionFresh(existing, now).ok) return existing;
+  const wanted = directionWorkspace(dir);
+  const created = await controller.create({ cwd: wanted });
+  const sessionId = textOf(created && created.sessionId);
+  if (!sessionId) throw new Error('宿主没能建出会话');
+  // 写盘用刚读的账本，别拿调用方那份旧 board 整份覆盖（f-60 的教训：会把别人刚写的代次/日志盖回去）。
+  const settled = loadBoard();
+  const fresh = normalizeDirections(settled.directions);
+  const target = fresh.find((entry) => entry.id === dir.id);
+  if (target) {
+    target.hostSessionId = sessionId;
+    target.hostSessionCwd = wanted;
+    settled.directions = fresh;
+    logAction(settled, 'machine', 'direction-session-rebuild', {
+      directionId: dir.id,
+      from: existing,
+      to: sessionId,
+      reason: '方向会话文件不再更新（死会话）',
+    });
+    saveBoard(settled);
+  }
+  return sessionId;
+}
+
+/**
+ * f-130：auto 派发前决定「这一发投给哪条会话」。
+ *
+ * 返回 { sessionId, rehome, skipped }：
+ * - rehome 非空 = 换了会话（已落盘，带 from/to）；
+ * - skipped 有值 = 不该硬发（调用方把 job 出队），比如会话死了又没有可换的大方向；
+ * - 其余情况 sessionId 原样返回。
+ * lookup 可注入（sessionFresh 的会话文件查询），单测不用碰真 ~/.dsh/sessions。
+ */
+async function autoTargetSession(controller, board, item, sessionId, now = Date.now(), lookup) {
+  const from = textOf(sessionId);
+  if (!from) return { sessionId: from, rehome: null };
+  const verdict = shouldRehome(board, item, from, now, lookup);
+  if (!verdict.rehome) return { sessionId: from, rehome: null };
+  const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
+  if (!dir) return { sessionId: from, rehome: null, skipped: `会话不健康（${verdict.health.why}）且没有归属的大方向可换` };
+  let nextSession = '';
+  try {
+    nextSession = await ensureLiveDirectionSession(controller, board, dir, now);
+  } catch (error) {
+    return {
+      sessionId: from,
+      rehome: null,
+      skipped: `会话不健康且建不出新会话：${String((error && error.message) || error)}`,
+    };
+  }
+  // 目标跟当前是同一条 = 不做无意义的「换」，免得每轮写一条假 auto-rehomed。
+  if (!nextSession || nextSession === from) return { sessionId: from, rehome: null };
+  // 用 loadBoard() 重新读一次再写：调用方那份 board 可能已经被别的写盘盖过（f-60 的教训）。
+  const fresh = loadBoard();
+  const moved = rehomeDeadSession(fresh, item, nextSession, verdict.health.why, now);
+  if (!moved) return { sessionId: from, rehome: null };
+  saveBoard(fresh);
+  return { sessionId: moved.to, rehome: moved };
+}
+
+/**
  * 把大方向的周期唤醒交给宿主自带的「自动化任务」（ctx.schedule）。
  *
  * 为什么：焦点台自己那套 directionDue 只有「宿主进程活着 + 调度 tick 在跑」才动；
@@ -1876,6 +2031,16 @@ async function hostDispatch() {
         saveBoard(board);
       }
       const text = resumePromptOf(item);
+      // f-130：投递只认 sessionId，不认它还能不能产出回答。派之前先判一次会话健康：
+      // 真死会话（6 小时没回答 + 文件也不长）才换到这条大方向自己的活会话，其余照发。
+      if (sessionId) {
+        const plan = await autoTargetSession(controller, board, item, sessionId);
+        if (plan.skipped) {
+          schedReport(job.id, 'skipped', plan.skipped);
+          return { ok: true, ran: false };
+        }
+        sessionId = plan.sessionId;
+      }
       // 先用宿主自带的「自动化任务」投递（durable、重启不丢、面板可见）。
       const viaSchedule = await fireViaSchedule(
         sessionId,
