@@ -1960,7 +1960,14 @@ function machineSessionTitle(board, job) {
 }
 
 async function labelMachineSession(controller, sessionId, title) {
-  if (!controller || typeof controller.rename !== 'function') return false;
+  if (!controller || typeof controller.rename !== 'function') {
+    logAction(loadBoard(), 'machine', 'machine-session-label-skipped', {
+      reason: controller ? 'no-rename' : 'no-controller',
+      keys: controller ? Object.keys(controller).slice(0, 12).join(',') : '',
+      sessionId,
+    });
+    return false;
+  }
   if (!textOf(sessionId) || !textOf(title)) return false;
   const board = loadBoard();
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
