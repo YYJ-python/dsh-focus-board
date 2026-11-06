@@ -7145,65 +7145,6 @@ function TraceBlock(props) {
             ],
           );
         })(),
-        // 安静窗口（望月 2026-11-06）：一个按钮决定「机器还跑不跑」。
-        // 为什么放在大方向页：这是唯一会持续产生活的地方；人在下班/重启前就在这一页按一下。
-        // 语义是「不再排新的活」，已经在跑的那一轮照旧跑完 —— 所以按下后等它安静就能安全重启。
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              gap: 8,
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              padding: '8px 10px',
-              borderRadius: 10,
-              border: `1px solid ${schedOff ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-border-l1)'}`,
-              background: 'var(--dsw-alias-bg-base)',
-            },
-          },
-          h(
-            'button',
-            {
-              type: 'button',
-              onClick: async () => {
-                setBusy(true);
-                try {
-                  await fetch(`${API}sched`, {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify({ enabled: schedOff }),
-                  });
-                  say(
-                    schedOff
-                      ? '已恢复派单：机器会继续按大方向的节奏跑'
-                      : '已进入安静窗口：不再派新的活；正在跑的那一轮会跑完，之后就能安全重启/关机',
-                  );
-                  refresh();
-                } catch (error) {
-                  say(`没切成功（${String((error && error.message) || error)}）`);
-                } finally {
-                  setBusy(false);
-                }
-              },
-              style: {
-                ...BUTTON_STYLE,
-                fontWeight: 600,
-                borderColor: schedOff
-                  ? 'var(--dsw-alias-state-success-primary)'
-                  : 'var(--dsw-alias-state-warn-primary)',
-              },
-            },
-            schedOff ? '▶ 恢复派单' : '⏸ 安静窗口（暂停机器）',
-          ),
-          h(
-            'span',
-            { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-            schedOff
-              ? '机器全停：大方向与机机都不会再排新的活。想继续跑就点左边那个按钮。'
-              : '点一下：不再排新的活，正在跑的那一轮跑完就能安全重启/关机。',
-          ),
-        ),
         mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
         h(DirBriefCard, { brief: board && board.dirBrief }),
         list.length
