@@ -215,6 +215,26 @@ function main() {
   } else if (staleSkipped) {
     lines.push(`死会话嫌疑 0 条（还开着的都还在产出）${skippedNote}`);
   }
+  // f-233：原生对账最近一次到底跑成没跑成。以前失败被 `catch(() => {})` 吞掉，
+  // nativeCheckAt 照样前进，看起来永远健康。
+  {
+    const rows = (board.actions || []).filter(
+      (entry) => entry && (entry.type === 'direction-native-reconciled' || entry.type === 'direction-native-reconcile-failed'),
+    );
+    const last = rows.length ? rows[rows.length - 1] : null;
+    if (!last) {
+      lines.push('原生对账：还没有留痕（宿主跑的是没有对账日志的版本）');
+    } else if (last.type === 'direction-native-reconcile-failed') {
+      lines.push(`原生对账：最近一次失败（${fmtAgo(last.at)}）· ${String(last.reason || '').slice(0, 100)}`);
+    } else {
+      const bits = [`ok=${last.ok ? 'true' : 'false'}`];
+      if (Number(last.gone || 0)) bits.push(`gone=${last.gone}`);
+      if (Number(last.drift || 0)) bits.push(`drift=${last.drift}`);
+      if (Number(last.ms || 0)) bits.push(`${last.ms}ms`);
+      if (last.reason) bits.push(String(last.reason).slice(0, 60));
+      lines.push(`原生对账：最近一次 ${fmtAgo(last.at)} · ${bits.join(' · ')}`);
+    }
+  }
   // f-203：宿主到底载入了哪一版代码 —— 不再靠副作用猜。
   {
     const boots = (board.actions || []).filter((entry) => entry && entry.type === 'plugin-boot');
