@@ -10158,12 +10158,16 @@ async function dispatchSubagent({ parentSessionId, item, kind = 'probe', task = 
       delivery: 'parent',
     });
   } catch (error) {
-    logAction(loadBoard(), 'machine', 'subagent-start-failed', {
-      subId,
-      parentItemId: parentId,
-      error: String((error && (error.message || error.code)) || error).slice(0, 160),
-    });
-    return { ok: false, reason: 'start-failed' };
+    const message = String((error && (error.message || error.code)) || error).slice(0, 400);
+    // 失败原因写文件（action 的 detail 在这个宿主版本里不落盘，靠日志查不到，2026-11-06 实测）。
+    try {
+      ensureSubagentDir();
+      fs.writeFileSync(path.join(subagentDir(), 'last-error.txt'), `${new Date().toISOString()} ${subId}\n${message}\n${(error && error.stack) || ''}`, 'utf8');
+    } catch {
+      /* 写不了就算了 */
+    }
+    logAction(loadBoard(), 'machine', 'subagent-start-failed', { subId, parentItemId: parentId, error: message });
+    return { ok: false, reason: 'start-failed', error: message };
   }
 
   const childSessionId = textOf(activation && activation.childId);
