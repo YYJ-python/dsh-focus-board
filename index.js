@@ -2715,6 +2715,14 @@ async function hostDispatch() {
         item.updatedAt = Date.now();
         saveBoard(board);
       }
+      // 发车前再读一次盘：这一 tick 里人可能刚好把条目收尾/删了。
+      // 只靠 tick 开头那次清扫不够（那是上一拍的快照），否则就会出现
+      // 「条目已经 close，隔一会儿又收到它的『继续推进』」——l-299 记的就是这个现象。
+      const freshItem = findItem(loadBoard(), job.itemId);
+      if (!freshItem || !isOpen(freshItem)) {
+        schedReport(job.id, 'dropped', '发车前发现条目已收尾或不存在');
+        return { ok: true, ran: false };
+      }
       const text = resumePromptOf(item);
       // f-130：投递只认 sessionId，不认它还能不能产出回答。派之前先判一次会话健康：
       // 真死会话（6 小时没回答 + 文件也不长）才换到这条大方向自己的活会话，其余照发。
@@ -5221,7 +5229,11 @@ function boardUiHtml() {
     'footer{padding:10px 18px;color:#7a808a;font-size:11px}',
     '</style></head><body>',
     '<header><h1>焦点台</h1><p id="sum">载入中…</p>',
-    '<button id="refresh">刷新</button></header>',
+    '<button id="refresh">刷新</button>',
+    // f-252：大方向的总开关（安静窗口）。点一下机器全停、原生定时任务一起挂起；
+    // 再点一下恢复。宿主没重载时按钮会直接报原因，不静默。
+    '<button id="pauseToggle" style="border-color:#c98a1a">⏸ 安静窗口</button>',
+    '<span id="pauseState" class="muted"></span></header>',
     '<main id="list"></main>',
     '<main id="mirror"></main>',
     '<h2 style="font-size:13px;margin:14px 0 6px;color:#9aa0aa">运维调度（控制台）</h2>',
@@ -5229,6 +5241,40 @@ function boardUiHtml() {
     '<footer>宿主自带的只读清单 + 「重新判断」（由宿主发进该条会话）。完整功能在客户端面板；这一页不依赖客户端插件。</footer>',
     '<script>',
     "var TONE={attention:'#e0736a',active:'#5b8cff',machine:'#8b7cf6',biz:'#3f9c6a',ops:'#c98a1a',idle:'#7a808a'};",
+    '(function(){',
+    '  var btn = document.getElementById("pauseToggle");',
+    '  var state = document.getElementById("pauseState");',
+    '  var API = location.pathname.replace(/\\/ui$/, "");',
+    '  var enabled = true;',
+    '  function paint(data){',
+    '    var cfg = (data && data.cfg) || {};',
+    '    var q = (data && data.queue) || {};',
+    '    enabled = cfg.enabled !== false;',
+    '    btn.textContent = enabled ? "⏸ 安静窗口（暂停机器）" : "▶ 恢复派单";',
+    '    btn.style.borderColor = enabled ? "#c98a1a" : "#3f9c6a";',
+    '    var pending = Number(q.pending || 0);',
+    '    if (enabled) state.textContent = "机器将继续派单" + (pending ? "（在途 " + pending + " 个）" : "");',
+    '    else state.textContent = q.drainReady',
+    '      ? "机器全停 · 队列已空，可以重启/关机"',
+    '      : "机器全停 · 还有 " + pending + " 个在跑来着，等它跑完再关";',
+    '  }',
+    '  function load(){ fetch(API + "/sched").then(function(r){ return r.json(); }).then(paint).catch(function(e){ state.textContent = "读状态失败：" + e.message; }); }',
+    '  btn.addEventListener("click", function(){',
+    '    btn.disabled = true;',
+    '    fetch(API + "/sched", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: !enabled }) })',
+    '      .then(function(r){ return r.json().then(function(j){ return { ok: r.ok, body: j }; }); })',
+    '      .then(function(res){',
+    '        if (!res.ok) { state.textContent = "切换失败：" + ((res.body && res.body.error) || "未知原因"); return; }',
+    '        if (res.body && res.body.native && res.body.native.ok === false) {',
+    '          state.textContent = "焦点台已切换，但原生定时任务没停干净：" + JSON.stringify(res.body.native.failed || []).slice(0, 120);',
+    '        }',
+    '        return fetch(API + "/sched").then(function(r){ return r.json(); }).then(paint);',
+    '      })',
+    '      .catch(function(e){ state.textContent = "切换失败：" + e.message; })',
+    '      .then(function(){ btn.disabled = false; });',
+    '  });',
+    '  load(); setInterval(load, 15000);',
+    '})();',
     "var LABEL={attention:'等你',active:'正在跑',machine:'机器在推',biz:'业务',ops:'运维',idle:'非活跃'};",
     "function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n}",
     '  function mirrorSection(title, head, rows){',
