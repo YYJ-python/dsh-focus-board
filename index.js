@@ -9618,7 +9618,10 @@ function directionAutoTune(board, now = Date.now()) {
   const openAuto = (board.items || []).filter(
     (item) => isOpen(item) && textOf(item.lane) === 'auto',
   ).length;
+  // normalizeDirections 产出的是**副本**：必须按 id 写回 board.directions，
+  // 否则改了内存里的副本、saveBoard 存的是原对象，等于什么都没调（2026-11-06 实测）。
   const dirs = normalizeDirections(board.directions);
+  const byId = new Map((board.directions || []).map((entry) => [textOf(entry.id), entry]));
   let changed = 0;
   for (const dir of dirs) {
     if (!dir.enabled || dir.status !== 'active') continue;
@@ -9630,7 +9633,13 @@ function directionAutoTune(board, now = Date.now()) {
     let target = base;
     if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));
     else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);
+    const raw = byId.get(dir.id);
+    if (raw) raw.baseIntervalMin = base;
     if (target === Number(dir.schedule.intervalMin)) continue;
+    if (raw) {
+      raw.schedule = { ...(raw.schedule || {}), intervalMin: target };
+      raw.updatedAt = now;
+    }
     dir.schedule = { ...dir.schedule, intervalMin: target };
     changed += 1;
     logAction(board, 'machine', 'direction-autotune', {
