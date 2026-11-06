@@ -1839,9 +1839,13 @@ async function autoTargetSession(controller, board, item, sessionId, now = Date.
   const from = textOf(sessionId);
   if (!from) return { sessionId: from, rehome: null };
   const verdict = shouldRehome(board, item, from, now, lookup);
-  if (!verdict.rehome) return { sessionId: from, rehome: null };
+  // f-241：会话没坏但历史太长 → 也换（不换就每轮重发一大坨上下文，token 全花在重复历史上）。
+  const bytes = sessionBytesOf(from);
+  const tooLong = bytes > SESSION_MAX_BYTES;
+  if (!verdict.rehome && !tooLong) return { sessionId: from, rehome: null };
+  const why = verdict.rehome ? verdict.health.why : `会话历史 ${(bytes / 1048576).toFixed(1)}MB 超过上限`;
   const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
-  if (!dir) return { sessionId: from, rehome: null, skipped: `会话不健康（${verdict.health.why}）且没有归属的大方向可换` };
+  if (!dir) return { sessionId: from, rehome: null, skipped: `${why}且没有归属的大方向可换` };
   let nextSession = '';
   try {
     nextSession = await ensureLiveDirectionSession(controller, board, dir, now);
@@ -1856,7 +1860,7 @@ async function autoTargetSession(controller, board, item, sessionId, now = Date.
   if (!nextSession || nextSession === from) return { sessionId: from, rehome: null };
   // 用 loadBoard() 重新读一次再写：调用方那份 board 可能已经被别的写盘盖过（f-60 的教训）。
   const fresh = loadBoard();
-  const moved = rehomeDeadSession(fresh, item, nextSession, verdict.health.why, now);
+  const moved = rehomeDeadSession(fresh, item, nextSession, why, now);
   if (!moved) return { sessionId: from, rehome: null };
   saveBoard(fresh);
   return { sessionId: moved.to, rehome: moved };
@@ -7866,6 +7870,55 @@ async function giteeAutoRoute(req, res) {
 /* 只看会话文件的 mtime（不读内容）：对话动过 → 账本里的结论可能已经过时。 */
 
 let sessionIndexCache = { at: 0, map: new Map() };
+// f-241：会话体积（压缩后字节）。机机会话越跑越长，历史 15.8MB 时每轮输入基本顶到窗口上限。
+let sessionSizeCache = { at: 0, map: new Map() };
+
+function sessionSizes() {
+  if (Date.now() - sessionSizeCache.at < 60000) return sessionSizeCache.map;
+  const map = new Map();
+  // DSH_HOME 优先：单测里用它指到临时目录，别去扫真账本的会话。
+  const root = path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'sessions');
+  try {
+    for (const ws of fs.readdirSync(root)) {
+      let entries = [];
+      try {
+        entries = fs.readdirSync(path.join(root, ws), { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const dir = path.join(root, ws, entry.name);
+        let fileName = '';
+        try {
+          fileName = fs.readdirSync(dir).find((name) => /^session.*\.jsonl\.zstd$/.test(name)) || '';
+        } catch {
+          continue;
+        }
+        if (!fileName) continue;
+        try {
+          map.set(entry.name, fs.statSync(path.join(dir, fileName)).size);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  } catch {
+    /* 没有会话目录就当作 0 */
+  }
+  sessionSizeCache = { at: Date.now(), map };
+  return map;
+}
+
+/** 某条会话的历史体积（压缩后字节；0 = 找不到文件）。 */
+function sessionBytesOf(sessionId) {
+  const id = textOf(sessionId);
+  if (!id) return 0;
+  return Number(sessionSizes().get(id) || 0);
+}
+
+/** 会话历史超过这个体积就换新会话（压缩后 2.5MB ≈ 解压 ~7MB / 上千条记录）。 */
+const SESSION_MAX_BYTES = Math.round(2.5 * 1024 * 1024);
 
 function sessionIndex() {
   if (Date.now() - sessionIndexCache.at < 30000) return sessionIndexCache.map;
