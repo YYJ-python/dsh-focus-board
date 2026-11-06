@@ -1525,9 +1525,24 @@ async function ensureDirectionSession(controller, board, dir, probe = sessionSan
       );
     }
   }
-  const created = await controller.create({
-    cwd: wanted,
-  });
+  // agent preset：焦点台自身优化（调度 / 全自动化 / 灵魂与大纲）这类方向，用「创造模式」
+  // （cordis preset：标准能力 + 运行时检查 + 插件实验），其余方向沿用 profile 默认。
+  // 2026-11-06 望月点出「针对焦点台的优化应该在有更强自省能力的模式里跑」，这里把它落到实处。
+  const wantedPreset = textOf(dir.agentPreset);
+  let created;
+  try {
+    created = await controller.create(
+      wantedPreset ? { cwd: wanted, agentPreset: wantedPreset } : { cwd: wanted },
+    );
+  } catch (error) {
+    // preset 名字写错不该让整条方向废掉：退回默认预设，并留痕。
+    logAction(loadBoard(), 'machine', 'direction-preset-fallback', {
+      directionId: dir.id,
+      agentPreset: wantedPreset,
+      error: String((error && (error.message || error.code)) || error).slice(0, 160),
+    });
+    created = await controller.create({ cwd: wanted });
+  }
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出会话');
   const fresh = normalizeDirections(board.directions);
@@ -3071,6 +3086,10 @@ const MAXIMS = [
     line: '系统和机器只有持续运转才有价值：调度不停、心跳不断、每天有实测产出；停下来就是衰败，别等「有空再推」。',
   },
   { name: '时间就是生命', line: '效率就是命：机器不能等人起床、不能等下一次半夜触发；能现在跑完的别排到明天，能自动的别留给人点。慢一天，问题的代价就多一天。' },
+  {
+    name: 'BE WATER（李小龙）',
+    line: 'Empty your mind. Be formless, shapeless, like water. You put water into a cup, it becomes the cup; into a bottle, it becomes the bottle; into a teapot, it becomes the teapot. Water can flow, or it can crash. Be water, my friend. —— 用法：节奏不定死（有活就收紧、空闲就放松）、规则只定边界不定形状、该流则流该冲击就一次啃完、容器不合适就换容器。',
+  },
   { name: '举一反三', line: '修好一处，顺手问「同类问题还有几处」：一处 bug 往往是一类 bug，把同类一起修掉，别等它换个地方再冒出来。' },
   { name: '物以类聚，人以群分', line: '把同类的东西放在一起：同类条目归并、同类服务分组、同类经验归一节；分类不清就不断长重复，能分组就别摊成一排。' },
 ];
@@ -9572,6 +9591,50 @@ function runsWithinHour(run, now) {
  * 它自己的方向一定有一条宿主会话，所以每轮 tick 先补齐：条目借方向的会话，
  * 不比人工点一次「新起会话」差，而且不需要人。
  */
+/**
+ * BE WATER：方向节奏不写死，按「当前有多忙」自动调。
+ *
+ *   · 有积压（机器条目多、队列里有活）→ 收紧到 base/2（下限 30 分钟），赶紧推。
+ *   · 长时间空闲（没有积压且 3 小时没跑）→ 放松到 base*2（上限 240 分钟），别空转烧 token。
+ *   · 中间态 → 回到 base。
+ *
+ * base 只记一次（dir.baseIntervalMin），所以「被人手动改过节奏」不会被这条逻辑吃掉：
+ * 改了 intervalMin 就等于换了新基准。每次调整都记 action `direction-autotune`，可回看。
+ */
+function directionAutoTune(board, now = Date.now()) {
+  const cfg = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const queued = Array.isArray(cfg.jobs) ? cfg.jobs.length : 0;
+  const openAuto = (board.items || []).filter(
+    (item) => isOpen(item) && textOf(item.lane) === 'auto',
+  ).length;
+  const dirs = normalizeDirections(board.directions);
+  let changed = 0;
+  for (const dir of dirs) {
+    if (!dir.enabled || dir.status !== 'active') continue;
+    if (dir.schedule.type !== 'interval') continue;
+    const base = Math.max(30, Math.min(240, Number(dir.baseIntervalMin || dir.schedule.intervalMin) || 60));
+    dir.baseIntervalMin = base;
+    const lastRun = Number(dir.lastRunAt || 0);
+    const idleHours = lastRun ? (now - lastRun) / 3600000 : 0;
+    let target = base;
+    if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));
+    else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);
+    if (target === Number(dir.schedule.intervalMin)) continue;
+    dir.schedule = { ...dir.schedule, intervalMin: target };
+    changed += 1;
+    logAction(board, 'machine', 'direction-autotune', {
+      directionId: dir.id,
+      from: Number(dir.schedule.intervalMin) || 0,
+      to: target,
+      base,
+      openAuto,
+      queued,
+      why: target < base ? '有积压，收紧' : target > base ? '空闲 3h+，放松' : '回到基准',
+    });
+  }
+  return changed;
+}
+
 function backfillItemSessions(board) {
   const dirs = normalizeDirections(board.directions);
   let changed = 0;
@@ -9597,8 +9660,9 @@ function backfillItemSessions(board) {
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
-  // 先补会话归属，再排活：否则没会话的条目每轮都被跳过，看上去像「自动化停了」。
+  // 先补会话归属，再按当前负载给方向调节奏（BE WATER），最后才排活。
   if (backfillItemSessions(board)) saveBoard(board);
+  if (directionAutoTune(board, now)) saveBoard(board);
   // 已收尾 / 已不存在的条目不该再占着队列：否则每轮都空跑一次，人还会以为「它还在跑」。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
     const known = new Set(board.items.map((item) => item.id));
