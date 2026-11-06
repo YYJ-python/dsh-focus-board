@@ -34,11 +34,11 @@ const boardFile = path.join(home, 'focus-board', 'board.json');
 const T0 = 1_800_000_000_000; // 固定时刻，别依赖当前时间
 const tunes = () => (__load().actions || []).filter((entry) => entry && entry.type === 'direction-autotune');
 
-const seed = (jobs, dirOver = {}) =>
+const seed = (jobs, dirOver = {}, items = []) =>
   __save({
     version: 1,
     seq: 0,
-    items: [],
+    items,
     directions: [
       {
         id: 'd-1',
@@ -129,6 +129,36 @@ ok(
   norm[0].nativeDeliveredAt === T0 - H && norm[0].nativeNextAt === T0 + H,
   'normalize 保留 nativeDeliveredAt/nativeNextAt',
 );
+
+// 9) f-337：blocked 不算积压 —— 10 条 blocked + 原生 4h 空闲，仍然放松到 120
+const blockedItems = Array.from({ length: 10 }, (_, i) => ({
+  id: `f-b${i}`,
+  lane: 'auto',
+  status: 'blocked',
+  directionId: 'd-1',
+  updatedAt: T0,
+}));
+seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H }, blockedItems);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 120), '10 条 blocked 不算积压（仍放松到 120）', JSON.stringify(rows));
+
+// 10) 真正在跑的（doing）≥3 条 → 仍然收紧到 30
+const doingItems = Array.from({ length: 3 }, (_, i) => ({
+  id: `f-d${i}`,
+  lane: 'auto',
+  status: 'doing',
+  directionId: 'd-1',
+  updatedAt: T0,
+}));
+seed([], { lastRunAt: T0, nativeDeliveredAt: T0 }, doingItems);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 30), '3 条 doing 仍算积压（收紧到 30）');
 
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

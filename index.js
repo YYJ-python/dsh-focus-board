@@ -2415,6 +2415,8 @@ async function reconcileNativeSchedules() {
     board.directions = dirs;
     saveBoard(board);
     logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
+    // f-337：logAction 在 saveBoard 之后 —— 不补这一句，动作只活在内存里，下一轮读盘就没了。
+    saveBoard(board);
   }
 
   // f-180：把「原生任务投递了没有」写回方向 —— 否则靠原生任务驱动的方向（d-8）看板上
@@ -2438,6 +2440,7 @@ async function reconcileNativeSchedules() {
         nextAt: one.next,
       });
     }
+    saveBoard(board);
   }
   // f-180 回退：catalog 行不带投递字段（2026-11-06 实测 d-8）→ 读 durable 存储补上。
   // 只在「有方向还缺投递记录」时才碰这个文件，别每 10 分钟白读一次。
@@ -2466,6 +2469,7 @@ async function reconcileNativeSchedules() {
           source: 'store',
         });
       }
+      saveBoard(board);
     }
   }
   // f-277：prompt 也会过期（信条/步骤/方向原话变了），对账时顺带刷 —— 一次只刷一条，
@@ -11191,8 +11195,11 @@ function runsWithinHour(run, now) {
 function directionAutoTune(board, now = Date.now()) {
   const cfg = board.sched && typeof board.sched === 'object' ? board.sched : {};
   const queued = Array.isArray(cfg.jobs) ? cfg.jobs.length : 0;
+  // f-337：只数「还能被派活」的条目。blocked / pending 是不会自己往前走的
+  // （等条件 / 等授权 / 主动搁置），把它们算进积压会让方向永久停在收紧档 ——
+  // 实测 13 条 openAuto 里 10 条 blocked，autotune 因此从没放松过。
   const openAuto = (board.items || []).filter(
-    (item) => isOpen(item) && textOf(item.lane) === 'auto',
+    (item) => textOf(item.lane) === 'auto' && (item.status === 'open' || item.status === 'doing'),
   ).length;
   // normalizeDirections 产出的是**副本**：必须按 id 写回 board.directions，
   // 否则改了内存里的副本、saveBoard 存的是原对象，等于什么都没调（2026-11-06 实测）。
