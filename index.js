@@ -10059,8 +10059,63 @@ function activeSubagentCount(board) {
   return Object.values(all).filter((entry) => entry && entry.status === 'running').length;
 }
 
+/** 载体 Agent 缓存：一个父会话一个，活到宿主退出。 */
+const carrierAgents = new Map();
+
 /**
- * 派一个子代理。parentSessionId 必须是宿主里活的 Agent（子代理挂在它下面）。
+ * 给一个「不在内存里」的父会话造一个载体 Agent：只提供父身份，不跑自己的轮次。
+ * 为什么需要：ctx.subagents.startActivation 要求 request.parent 是 live Agent，
+ * 而方向会话平时是空闲的（2026-11-06 实测：直接传方向 sessionId 得到 parent-agent-not-live）。
+ */
+async function ensureCarrierAgent(parentSessionId, cwd) {
+  const key = textOf(parentSessionId) || 'root';
+  if (carrierAgents.has(key)) return carrierAgents.get(key);
+  const agents = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('agents') : null;
+  const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+  if (!agents || typeof agents.create !== 'function') return null;
+  const workDir = textOf(cwd) || configText('arrayRoot') || process.cwd();
+  let sessionId = '';
+  try {
+    sessionId = await mintSessionId();
+  } catch {
+    return null;
+  }
+  try {
+    const handle = await agents.create({
+      sessionId,
+      meta: { cwd: workDir, origin: 'subagent' },
+    });
+    const agent = handle && handle.agent ? handle.agent : null;
+    if (agent) {
+      carrierAgents.set(key, agent);
+      markMachineSession(textOf(agent.id), { origin: 'carrier' });
+      logAction(loadBoard(), 'machine', 'subagent-carrier-created', {
+        parentSessionId: key,
+        carrierSessionId: textOf(agent.id),
+      });
+    }
+    return agent;
+  } catch (error) {
+    logAction(loadBoard(), 'machine', 'subagent-carrier-failed', {
+      parentSessionId: key,
+      error: String((error && (error.message || error.code)) || error).slice(0, 160),
+    });
+    return null;
+  }
+}
+
+/** 新会话 id：优先用宿主 controller 的生成器，退化为 uuid。 */
+async function mintSessionId() {
+  const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+  if (controller && typeof controller.create === 'function') {
+    // 借一个临时会话拿 id 太重；直接按宿主 id 形状生成即可（宿主只校验形状）。
+  }
+  const { randomUUID } = require('node:crypto');
+  return `session-${randomUUID()}`;
+}
+
+/**
+ * 派一个子代理。parentSessionId 必须能拿到活的 Agent（没有就建载体）。
  * 返回 { ok, subId, childSessionId, fallback? }。
  */
 async function dispatchSubagent({ parentSessionId, item, kind = 'probe', task = '', cwd = '' }) {
@@ -10068,7 +10123,11 @@ async function dispatchSubagent({ parentSessionId, item, kind = 'probe', task = 
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
   const subs = sched.subagents && typeof sched.subagents === 'object' ? sched.subagents : {};
   const parentId = textOf(item && item.id);
-  const parent = agentForSession(parentSessionId);
+  // 子代理要挂在一个**活的** Agent 下面。方向会话平时是空闲的（不在内存里），
+  // 所以这里给每个父会话惰性建一个「载体 Agent」：它只作为父身份存在，不跑轮次。
+  // 好处是子代理获得真实父子关系（可 listChildren / interrupt / 超时回收），
+  // 而父会话（d-X / f-N 的对话）本身不需要被唤醒。
+  const parent = agentForSession(parentSessionId) || (await ensureCarrierAgent(parentSessionId, textOf(cwd) || textOf(item && item.cwd)));
   if (!parent) return { ok: false, reason: 'parent-agent-not-live' };
   const mine = Object.values(subs).filter((entry) => entry.parentItemId === parentId && entry.status === 'running');
   if (mine.length >= SUBAGENT_MAX_PER_PARENT) return { ok: false, reason: 'parent-quota' };
