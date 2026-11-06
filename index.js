@@ -2517,6 +2517,37 @@ async function hostDispatch() {
         schedReport(job.id, 'dropped', '账本里没有这条了');
         return { ok: true, ran: false };
       }
+
+      // 派发子代理（fanout）：**只认条目上明写的 fanout 列表**，不猜。
+      // 机器（或人）在条目里写 `fanout: [{kind, task}, …]` 就等于把这条活拆成了几路；
+      // 这里派出去之后本轮直接结束，父会话不再重复干一遍。
+      if (Array.isArray(item.fanout) && item.fanout.length) {
+        const pending = (item.fanout || []).filter((entry) => entry && textOf(entry.task));
+        const fanoutDir = normalizeDirections(board.directions).find((d) => d.id === textOf(item.directionId));
+        const parentSessionId = textOf(item.sessionId) || textOf(fanoutDir && fanoutDir.hostSessionId);
+        const dispatched = [];
+        for (const task of pending.slice(0, SUBAGENT_MAX_PER_PARENT)) {
+          const result = await dispatchSubagent({
+            parentSessionId,
+            item,
+            kind: textOf(task.kind) || 'probe',
+            task: textOf(task.task),
+            cwd: textOf(item.cwd),
+          });
+          dispatched.push(result);
+        }
+        const okCount = dispatched.filter((entry) => entry && entry.ok).length;
+        if (okCount) {
+          item.fanout = [];
+          item.updatedAt = Date.now();
+          saveBoard(board);
+          schedReport(job.id, 'fanout', `派出 ${okCount} 个子代理`);
+          return { ok: true, ran: true, fanout: dispatched };
+        }
+        schedReport(job.id, 'skipped', `子代理没派出去：${(dispatched[0] && dispatched[0].reason) || 'unknown'}`);
+        return { ok: true, ran: false, fanout: dispatched };
+      }
+
       const sessionId0 = textOf(item.sessionId);
       // 条目自己钉着的会话也可能挂着旧预设（上一轮从坏会话派过活）：先判一下，
       // 坏了就当没有会话归属，重新落到大方向当前健康的宿主会话上（f-129/f-130 的根因）。
