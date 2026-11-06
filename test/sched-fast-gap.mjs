@@ -60,6 +60,9 @@ const makeBoard = () => ({
   actions: [],
   sched: {
     jobs: [],
+    // 本用例只验「机机条目的间隔」，与派活时窗无关：把窗口开成全天（默认 0–9 点，
+    // 白天跑这条测试会因为窗口外而一条都排不出来 —— f-231 的窗口就是这样把老测试打红的）。
+    directionWindow: { startHour: 0, endHour: 24 },
     runs: { 'f-9': { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 } },
     seq: 10,
     lastTick: NOW - 60 * MIN,

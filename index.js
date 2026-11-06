@@ -1541,6 +1541,16 @@ function autoMaintain(board, now = Date.now()) {
   // maintain 是同步函数 → 这里 fire-and-forget，闭包里自己重新 load/save，别复用外层 board。
   const sweepAt = Number((board.sched && board.sched.nativeSweepAt) || 0);
   if (Date.now() - sweepAt > 60 * 60 * 1000) {
+    // f-233：闸门必须**先在盘上写死**再干活。原来只在 async 闭包里写 nativeSweepAt，
+    // await 期间别的路径用旧快照 saveBoard 就把它抹回去 —— 实测同一小时的 sweep
+    // 在 17:50:47 / 17:51:43 / 17:52:49 连跑三次（60 分钟闸门形同虚设）。
+    try {
+      const gate = loadBoard();
+      gate.sched = { ...(gate.sched && typeof gate.sched === 'object' ? gate.sched : {}), nativeSweepAt: Date.now() };
+      saveBoard(gate);
+    } catch {
+      /* 闸门写不进去也不影响这一轮 */
+    }
     Promise.resolve()
       .then(async () => {
         const fresh = loadBoard();
@@ -2258,6 +2268,40 @@ async function sweepStaleNativeTasks(svc, board, now) {
     });
   }
   return { removed: removed.length, total: stale.length };
+}
+
+/**
+ * f-233：对账的留痕条目（成功也要留一条，否则「跑过没有」只能靠 nativeCheckAt 猜）。
+ * 纯函数：单测直接喂 result / error，不碰盘。
+ */
+function reconcileLogEntry(result, startedAt, now, error) {
+  const ms = Math.max(0, Number(now || 0) - Number(startedAt || 0));
+  if (error) {
+    return { type: 'direction-native-reconcile-failed', payload: { reason: errorText(error, 160), ms } };
+  }
+  return {
+    type: 'direction-native-reconciled',
+    payload: {
+      ok: Boolean(result && result.ok),
+      reason: textOf(result && result.reason).slice(0, 120),
+      gone: result && Array.isArray(result.gone) ? result.gone.length : 0,
+      drift: result && Array.isArray(result.drift) ? result.drift.length : 0,
+      ms,
+    },
+  };
+}
+
+/**
+ * 同一个错误 10 分钟内只记一条：对账每 10 分钟一次，失败原因不变时不该把日志刷满。
+ * 纯函数，便于单测。
+ */
+const RECONCILE_FAIL_DEDUPE_MS = 10 * 60 * 1000;
+function shouldLogReconcileFailure(board, reason, now, windowMs = RECONCILE_FAIL_DEDUPE_MS) {
+  const rows = ((board && board.actions) || []).filter((e) => e && e.type === 'direction-native-reconcile-failed');
+  const last = rows[rows.length - 1];
+  if (!last) return true;
+  if (textOf(last.reason) !== textOf(reason)) return true;
+  return Number(now || 0) - Number(last.at || 0) >= windowMs;
 }
 
 async function reconcileNativeSchedules() {
@@ -10039,6 +10083,15 @@ function schedCfg(board) {
     minGapMin: Math.max(1, Math.min(240, Number(ov.minGapMin) || eff.minGapMin)),
     maxPerHour: Math.max(1, Math.min(30, Number(ov.maxPerHour) || eff.maxPerHour)),
     overrides: ov,
+    // 大方向的活跃窗口（f-231）：默认 0–9 点，只在官方空闲时段派活。
+    // 必须从 raw 里透出来 —— saveSched 是 {...cfg}，不进这份 cfg 就会被整段抹掉
+    // （和 intake / subagents 同一个形状的坑）。
+    directionWindow:
+      raw.directionWindow && typeof raw.directionWindow === 'object'
+        ? raw.directionWindow
+        : ov.directionWindow && typeof ov.directionWindow === 'object'
+          ? ov.directionWindow
+          : undefined,
     jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
     runs: normalizeRuns(raw.runs),
     lastTick: Number(raw.lastTick || 0),
@@ -10578,6 +10631,30 @@ async function collectSubagentResults(now = Date.now()) {
   return changed;
 }
 
+/**
+ * 大方向的活跃窗口（望月 2026-11-06）：「0 点开始」，且只在官方「空闲时段」里跑。
+ *
+ * 官方价目表（api-docs.deepseek.com 模型&价格）：北京时间 **周一至周五（非法定节假日）
+ * 9:00–12:00、14:00–18:00 是高峰时段**，其余时段（夜间、午休、周末、节假日）都是空闲时段，
+ * 单价是高峰的一半。所以默认窗口取 00:00–09:00 —— 望月点名的 0 点起点，正好落在最便宜的一段，
+ * 白天 9 点以后整段不派方向活，把贵的时段留给人的对话。
+ *
+ * 要改窗口就写 board.sched.directionWindow = { startHour: 0, endHour: 9 }（小时，本地北京时）。
+ */
+function directionWindowOf(cfg) {
+  const raw = (cfg && cfg.directionWindow) || {};
+  const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 0;
+  const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 9;
+  return { startHour, endHour };
+}
+
+/** 现在是不是大方向窗口内（按北京时间算，不依赖机器时区）。 */
+function inDirectionWindow(now, cfg) {
+  const { startHour, endHour } = directionWindowOf(cfg);
+  const hour = new Date(now + 8 * 60 * 60 * 1000).getUTCHours();
+  return startHour <= endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -10726,6 +10803,19 @@ function schedTick(now = Date.now()) {
   // ── 大方向：到点就是到点，不受 tickSec 拖累（0 点不能拖到 1 点才发）。
   const dir = directionDue(board, cfg, now);
   board.directions = dir.directions;
+  // 窗口外（白天贵时段）不派方向活：nextAt 已经被推到下一个点，所以不会在开窗那一刻一次性炸出来。
+  const windowOpen = inDirectionWindow(now, cfg);
+  if (!windowOpen && dir.jobs.length) {
+    const lastDeferAt = Number((board.sched && board.sched.lastDeferAt) || 0);
+    if (now - lastDeferAt >= 15 * 60 * 1000) {
+      logAction(board, 'scheduler', 'direction-deferred', {
+        dropped: dir.jobs.length,
+        window: directionWindowOf(cfg),
+      });
+      if (board.sched) board.sched.lastDeferAt = now;
+    }
+    dir.jobs = [];
+  }
   const lastDirectionAt = dir.jobs.length ? now : Number((board.sched && board.sched.lastDirectionAt) || 0);
   if (dir.jobs.length) {
     cfg.seq = Number(cfg.seq || 0) + dir.jobs.length;
@@ -10738,7 +10828,7 @@ function schedTick(now = Date.now()) {
   // ── 方向发现：人提的诉求连续几次没被任何方向接住 → 让 AI 归纳出候选方向。
   // 这不是「人忘了建方向」的补丁，而是把「方向该长什么样」交给看过全部原话的 AI 去总结。
   const discover = directionDiscovery(board, cfg, now);
-  if (discover.jobs.length) {
+  if (discover.jobs.length && windowOpen) {
     cfg.seq = Number(cfg.seq || 0) + discover.jobs.length;
     cfg.jobs = [...cfg.jobs, ...discover.jobs];
     logAction(board, 'scheduler', 'direction-discover-queued', {
@@ -10752,7 +10842,32 @@ function schedTick(now = Date.now()) {
   if (now - nativeAt >= 10 * 60 * 1000) {
     board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), nativeCheckAt: now };
     Promise.resolve()
-      .then(() => reconcileNativeSchedules())
+      .then(() => {
+        const t0 = Date.now();
+        return reconcileNativeSchedules().then(
+          (result) => {
+            try {
+              const after = loadBoard();
+              const entry = reconcileLogEntry(result, t0, Date.now(), null);
+              logAction(after, 'scheduler', entry.type, entry.payload);
+              saveBoard(after);
+            } catch {
+              /* 留痕失败不影响调度 */
+            }
+          },
+          (error) => {
+            try {
+              const after = loadBoard();
+              const entry = reconcileLogEntry(null, t0, Date.now(), error);
+              if (!shouldLogReconcileFailure(after, entry.payload.reason, Date.now())) return;
+              logAction(after, 'scheduler', entry.type, entry.payload);
+              saveBoard(after);
+            } catch {
+              /* 同上 */
+            }
+          },
+        );
+      })
       .catch(() => {});
   }
 
@@ -10806,6 +10921,8 @@ function schedTick(now = Date.now()) {
         Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0),
     );
   for (const item of machineQueue) {
+    // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
+    if (!windowOpen) break;
     if (item.lane !== 'auto') continue;
     // 已经停下的条目不再参与（以前这里没挡，结果 blocked 之后每 60 秒继续 +1、
     // 一晚上空转计数涨到 140，日志被刷满 —— 2026-11-05 早上查账时发现）。

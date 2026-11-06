@@ -39,6 +39,8 @@ writeBoard({
   sched: {
     jobs: [],
     runs: {},
+    // 与 sched-fast-gap 同理：这条只验落盘噪音，窗口开成全天（默认 0–9 点会在白天把活全挡掉）。
+    directionWindow: { startHour: 0, endHour: 24 },
     seq: 0,
     lastTick: 0,
     // 跳过自动维护 / 回答扫描这两条重路径：本用例只关心 tick 落盘
