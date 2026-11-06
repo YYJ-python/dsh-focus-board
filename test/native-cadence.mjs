@@ -34,12 +34,15 @@ export {
   loadBoard as __load,
   saveBoard as __save,
   textOf as __text,
+  scheduleCreateCompat as __createCompat,
+  scheduleTimingOf as __timingV2,
+  scheduleDeleteCompat as __deleteCompat,
 };
 export function __setCtx(value) { pluginCtx = value; }
 `,
   'utf8',
 );
-const { __drift, __timing, __norm, __reconcile, __load, __save, __text, __setCtx } = await import(copyPath.href);
+const { __drift, __timing, __norm, __reconcile, __load, __save, __text, __createCompat, __timingV2, __deleteCompat, __setCtx } = await import(copyPath.href);
 
 let pass = 0;
 let fail = 0;
@@ -93,14 +96,21 @@ board.dirSeq = 9;
 __save(board);
 
 const calls = [];
+// 宿主 v2 签名：create({ title, prompt, timing, target }, actorSessionId) / edit({id, action:'delete'})
 const svc = {
   catalog: async () => [{ id: 's1', sessionId: 'sess' }, { id: 's2', sessionId: 'sess' }],
-  delete: async (req) => {
-    calls.push(['delete', __text(req && req.id)]);
+  edit: async (req) => {
+    calls.push(['edit', __text(req && req.action), __text(req && req.id)]);
     return { ok: true };
   },
-  create: async (sessionId, spec) => {
-    calls.push(['create', sessionId, spec.every_seconds || JSON.stringify(spec.daily || spec.weekly || {})]);
+  create: async (spec, sessionId) => {
+    calls.push([
+      'create',
+      sessionId,
+      __text(spec && spec.timing && spec.timing.kind),
+      Number(spec && spec.timing && spec.timing.everySeconds),
+      __text(spec && spec.target && spec.target.kind),
+    ]);
     return { id: 's2' };
   },
 };
@@ -108,8 +118,21 @@ __setCtx({ get: (key) => (key === 'schedule' ? svc : null) });
 
 const result = await __reconcile();
 ok('reconcile 报出 1 条漂移', result && Array.isArray(result.drift) && result.drift.length === 1, JSON.stringify(result));
-ok('reconcile 删掉了旧的原生任务 s1', calls.some((c) => c[0] === 'delete' && c[1] === 's1'), JSON.stringify(calls));
-ok('reconcile 按每 3600 秒新建了原生任务', calls.some((c) => c[0] === 'create' && Number(c[2]) === 3600), JSON.stringify(calls));
+ok(
+  'reconcile 用 v2 的 edit(action=delete) 删掉旧的原生任务 s1',
+  calls.some((c) => c[0] === 'edit' && c[1] === 'delete' && c[2] === 's1'),
+  JSON.stringify(calls),
+);
+ok(
+  'reconcile 用 v2 timing.every/everySeconds=3600 新建原生任务',
+  calls.some((c) => c[0] === 'create' && c[2] === 'every' && c[3] === 3600),
+  JSON.stringify(calls),
+);
+ok(
+  '新建时 target 是 { kind: session }',
+  calls.some((c) => c[0] === 'create' && c[4] === 'session'),
+  JSON.stringify(calls),
+);
 
 const after = __load();
 const fresh = __norm(after.directions).find((entry) => entry.id === 'd-9');
@@ -154,5 +177,48 @@ ok(
   String(lastAct.detail || '').includes('invalid_rule') && String(lastAct.detail || '').includes('SECONDLY'),
   JSON.stringify(lastAct),
 );
+// ---- 兼容层：v2 失败退回 v1；timing 映射；删除两代都试 ----
+const v1Calls = [];
+const v1svc = {
+  create: async (sessionId, spec) => {
+    v1Calls.push([typeof sessionId, spec && spec.every_seconds]);
+    if (typeof sessionId === 'object') throw Object.assign(new Error('v2 unsupported'), { code: 'invalid_input' });
+    return { id: 'old-1' };
+  },
+};
+const v1res = await __createCompat(v1svc, {
+  sessionId: 'sess',
+  title: 't',
+  prompt: 'p',
+  timing: { kind: 'every', everySeconds: 3600 },
+  legacy: { every_seconds: 3600 },
+});
+ok('v2 失败时退回 v1（via=v1, 拿到 id）', v1res.ok === true && v1res.via === 'v1' && v1res.record.id === 'old-1', JSON.stringify(v1res));
+ok('v1 回退用 (sessionId, {every_seconds}) 老签名', v1Calls.length === 2 && v1Calls[1][0] === 'string' && Number(v1Calls[1][1]) === 3600, JSON.stringify(v1Calls));
+
+ok(
+  'timing 映射：interval 60 → every/3600',
+  __timingV2({ type: 'interval', intervalMin: 60 }).kind === 'every' && __timingV2({ type: 'interval', intervalMin: 60 }).everySeconds === 3600,
+);
+ok(
+  'timing 映射：daily 00:30 → daily / 00:30:00.000 + timeZone',
+  __timingV2({ type: 'daily', time: '00:30' }).kind === 'daily' &&
+    __timingV2({ type: 'daily', time: '00:30' }).time === '00:30:00.000' &&
+    Boolean(__timingV2({ type: 'daily', time: '00:30' }).timeZone),
+  JSON.stringify(__timingV2({ type: 'daily', time: '00:30' })),
+);
+ok(
+  'timing 映射：weekly → kind=weekly + weekdays',
+  __timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] }).kind === 'weekly' &&
+    JSON.stringify(__timingV2({ type: 'weekly', time: '09:00', weekdays: [1, 3] }).weekdays) === '[1,3]',
+);
+
+const delCalls = [];
+const v2Del = await __deleteCompat({ edit: async (req) => { delCalls.push(['edit', __text(req.action), __text(req.id)]); return {}; } }, { sessionId: 's', id: 'x' });
+ok('删除优先走 v2 edit(action=delete)', v2Del.ok === true && v2Del.via === 'v2' && delCalls[0][1] === 'delete', JSON.stringify(delCalls));
+const delCalls2 = [];
+const oldDel = await __deleteCompat({ delete: async (req) => { delCalls2.push(['delete', __text(req.id)]); return {}; } }, { sessionId: 's', id: 'y' });
+ok('没有 edit 的老宿主删除退回 v1 delete', oldDel.ok === true && oldDel.via === 'v1' && delCalls2[0][1] === 'y', JSON.stringify(delCalls2));
+
 console.log(`\n${fail ? '✗' : '✓'} native-cadence：${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

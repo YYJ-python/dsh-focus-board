@@ -1573,12 +1573,17 @@ async function fireViaSchedule(sessionId, title, prompt, afterSeconds = 5) {
   const svc = scheduleService();
   if (!svc || typeof svc.create !== 'function') return { ok: false, reason: 'no-schedule-service' };
   try {
-    const record = await svc.create(sessionId, {
+    const secs = Math.max(5, Math.round(Number(afterSeconds) || 5));
+    const created = await scheduleCreateCompat(svc, {
+      sessionId,
       title: String(title || '焦点台').slice(0, 80),
       prompt: String(prompt || ''),
-      after_seconds: Math.max(5, Math.round(Number(afterSeconds) || 5)),
+      timing: { kind: 'after', afterSeconds: secs },
+      legacy: { after_seconds: secs },
     });
-    return { ok: true, id: (record && record.id) || '', scheduledAt: (record && record.scheduledAt) || '' };
+    if (!created.ok) return { ok: false, reason: created.reason };
+    const record = created.record || {};
+    return { ok: true, via: created.via, id: record.id || '', scheduledAt: record.scheduledAt || '' };
   } catch (error) {
     const reason = String((error && (error.code || error.message)) || error).slice(0, 120);
     return { ok: false, reason };
@@ -1756,6 +1761,70 @@ function nativeTimeZone() {
   }
 }
 
+/**
+ * 宿主 schedule 服务的 **v2** 时间表载荷（`@deepseek-ai/dsh-schedule` README：
+ * `create({ title, prompt, timing, target }, actorSessionId?)`，`timing.kind` 取
+ * after / at / every / daily / weekly / cron / rrule，只认对应选择器）。
+ *
+ * 为什么要有这一层（2026-11-06 f-145 实盘）：插件一直用 v1 的
+ * `create(sessionId, { title, prompt, daily|weekly|every_seconds })`，宿主升级到 v2 后
+ * 直接报 `invalid_rule` —— 建不出原生任务，方向的周期唤醒只能退回进程内调度（应用关掉就不跑）。
+ * d-8 的原生任务还在，是因为它是升级前建的（v2 兼容读 v1）。
+ */
+function scheduleTimingOf(schedule) {
+  const s = normalizeDirectionSchedule(schedule);
+  if (s.type === 'interval') return { kind: 'every', everySeconds: Math.max(60, Math.round(s.intervalMin * 60)) };
+  const time = /^\d{2}:\d{2}$/.test(s.time) ? `${s.time}:00.000` : s.time;
+  if (s.type === 'weekly') return { kind: 'weekly', time, timeZone: nativeTimeZone(), weekdays: s.weekdays };
+  return { kind: 'daily', time, timeZone: nativeTimeZone() };
+}
+
+/**
+ * 建任务：先按 v2 签名试，失败再退回 v1（老宿主）。两个都失败时把两边的错误都带出来，
+ * 不再只留一个 `invalid_rule`（看不清到底是签名不对还是输入不合法）。
+ */
+async function scheduleCreateCompat(svc, { sessionId, title, prompt, timing, legacy }) {
+  if (!svc || typeof svc.create !== 'function') return { ok: false, reason: 'no-schedule-service' };
+  let v2Error = null;
+  try {
+    const record = await svc.create({ title, prompt, timing, target: { kind: 'session', sessionId } }, sessionId);
+    return { ok: true, record, via: 'v2' };
+  } catch (error) {
+    v2Error = error;
+  }
+  try {
+    const record = await svc.create(sessionId, { title, prompt, ...legacy });
+    return { ok: true, record, via: 'v1' };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `v2:${errorText(v2Error, 90)} | v1:${errorText(error, 90)}`.slice(0, 220),
+    };
+  }
+}
+
+/** 删任务：v2 走 `edit({id, action:'delete'})`，失败再退回 v1 的 `delete({sessionId,id})`。 */
+async function scheduleDeleteCompat(svc, { sessionId, id }) {
+  const errors = [];
+  if (svc && typeof svc.edit === 'function') {
+    try {
+      await svc.edit({ id, action: 'delete' }, sessionId);
+      return { ok: true, via: 'v2' };
+    } catch (error) {
+      errors.push(errorText(error, 90));
+    }
+  }
+  if (svc && typeof svc.delete === 'function') {
+    try {
+      await svc.delete({ sessionId, id });
+      return { ok: true, via: 'v1' };
+    } catch (error) {
+      errors.push(errorText(error, 90));
+    }
+  }
+  return { ok: false, reason: errors.filter(Boolean).join(' | ').slice(0, 220) || 'no-delete-api' };
+}
+
 function nativeTimingOf(schedule) {
   const s = normalizeDirectionSchedule(schedule);
   if (s.type === 'interval') return { every_seconds: Math.max(60, Math.round(s.intervalMin * 60)) };
@@ -1802,11 +1871,15 @@ async function ensureNativeDirection(dirId) {
     sessionId = textOf(created && created.sessionId);
     if (!sessionId) return { ok: false, reason: 'create-failed' };
   }
-  const record = await svc.create(sessionId, {
+  const created = await scheduleCreateCompat(svc, {
+    sessionId,
     title: `方向 ${dir.id}：${dir.title}`.slice(0, 80),
     prompt: composeDirectionPrompt(dir, Date.now()),
-    ...nativeTimingOf(dir.schedule),
+    timing: scheduleTimingOf(dir.schedule),
+    legacy: nativeTimingOf(dir.schedule),
   });
+  if (!created.ok) throw new Error(created.reason);
+  const record = created.record;
   const board = loadBoard();
   const fresh = normalizeDirections(board.directions);
   const target = fresh.find((entry) => entry.id === dirId);
@@ -1820,9 +1893,9 @@ async function ensureNativeDirection(dirId) {
     saveBoard(board);
   }
   // 新任务已经建成并落盘 → 现在才删旧的（顺序反过来会在建失败时把方向的原生任务弄丢）。
-  if (oldId && oldId !== textOf(record && record.id) && typeof svc.delete === 'function') {
+  if (oldId && oldId !== textOf(record && record.id) && (typeof svc.delete === 'function' || typeof svc.edit === 'function')) {
     try {
-      await svc.delete({ sessionId: oldOwner, id: oldId });
+      await scheduleDeleteCompat(svc, { sessionId: oldOwner, id: oldId });
       logAction(loadBoard(), 'machine', 'direction-native-reschedule', {
         directionId: dirId,
         oldScheduleId: oldId,
@@ -1835,7 +1908,7 @@ async function ensureNativeDirection(dirId) {
   // 扫一遍同名任务：历史上改时间表会留下「幽灵」（旧节奏继续按时触发）。
   // 只保留刚建的那条，其余按 title 前缀 `方向 d-X：` 全删掉。
   try {
-    if (typeof svc.catalog === 'function' && typeof svc.delete === 'function') {
+    if (typeof svc.catalog === 'function' && (typeof svc.delete === 'function' || typeof svc.edit === 'function')) {
       const rows = await svc.catalog();
       const prefix = `方向 ${dir.id}：`;
       for (const row of Array.isArray(rows) ? rows : []) {
@@ -1843,7 +1916,7 @@ async function ensureNativeDirection(dirId) {
         if (!rowId || rowId === textOf(record && record.id)) continue;
         if (!textOf(row.title).startsWith(prefix)) continue;
         try {
-          await svc.delete({ sessionId: textOf(row.sessionId), id: rowId });
+          await scheduleDeleteCompat(svc, { sessionId: textOf(row.sessionId), id: rowId });
           logAction(loadBoard(), 'machine', 'direction-native-sweep', { directionId: dirId, removed: rowId });
         } catch {
           /* 单条删不掉不影响主流程 */
@@ -1974,11 +2047,11 @@ async function reconcileNativeSchedules() {
  */
 async function dropNativeDirection(dir) {
   const svc = scheduleService();
-  if (!svc || typeof svc.delete !== 'function' || !dir || !dir.nativeScheduleId) return { ok: false, reason: 'nothing-to-drop' };
+  if (!svc || !dir || !textOf(dir.nativeScheduleId)) return { ok: false, reason: 'nothing-to-drop' };
   const request = { sessionId: textOf(dir.hostSessionId), id: dir.nativeScheduleId };
   if (!request.sessionId) return { ok: false, reason: 'no-session' };
   try {
-    await svc.delete(request);
+    await scheduleDeleteCompat(svc, request);
     return { ok: true };
   } catch (error) {
     return { ok: false, reason: String((error && (error.code || error.message)) || error).slice(0, 120) };
@@ -1996,7 +2069,7 @@ async function dropNativeSchedulesOfDirection(dir) {
   const directionId = textOf(dir && dir.id);
   if (!directionId) return { ok: false, reason: 'no-direction-id' };
   const svc = scheduleService();
-  if (!svc || typeof svc.catalog !== 'function' || typeof svc.delete !== 'function') {
+  if (!svc || typeof svc.catalog !== 'function') {
     return { ok: false, reason: 'no-schedule-service' };
   }
   const prefix = `方向 ${directionId}：`;
@@ -2010,7 +2083,7 @@ async function dropNativeSchedulesOfDirection(dir) {
   let deleted = 0;
   for (const row of hits) {
     try {
-      await svc.delete({ sessionId: textOf(row.sessionId), id: textOf(row.id) });
+      await scheduleDeleteCompat(svc, { sessionId: textOf(row.sessionId), id: textOf(row.id) });
       deleted += 1;
     } catch {
       /* 下一条 */
