@@ -95,41 +95,28 @@ const RULES_FULL = `## 焦点台（Focus Board）
 30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。
 31. **「加到大纲 / 加一句语录」走 \`focus action=outline sub=append\`，不要手改文件**：它把一条续写进 \`~/.dsh/focus-board/outline.md\` 的「信条」一节（按加入顺序编号 N+1；老文件里的灵魂 / 格言小节仍兼容），同名去空白标点归一后已存在就返回 existed、不重复写；写前留 .bak、留痕 outline-appended。信条**不分级**——没有「灵魂 / 格言」的高低，能改变判断的就进来；每条尽量带一句「用法」。注入与面板都读这一份文件，所以落库即生效（生效时点以宿主载入这段代码为准）。`;
 
-// 每步注入的规则段（f-263）：31 条各压成一句可执行边界，理由 / 案例留在 RULES_FULL。
-// 实测 7219 → 约 1900 字；规则条数不减（编号与全文一一对应），只是不再整段发。
+// 每步注入的规则段（f-263 第 6 步）：只发 14 条核心（不犯错代价最大的那几条），
+// 其余 17 条按编号列出，用 `focus brief topic=rules` 取全文。
+// 实测 1908 → 约 860 字；31 条一条不少（核心 14 + 按需 17 = 31），只是不再每步全量发。
+const RULES_CORE_NUMBERS = [1, 2, 3, 4, 7, 9, 11, 12, 14, 16, 17, 24, 26, 30];
+const RULES_ONDEMAND_NUMBERS = [5, 6, 8, 10, 13, 15, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29, 31];
 const RULES_COMPACT = `## 焦点台（Focus Board）
-\`focus\` 是唯一权威的待办账本，用户和你读同一份清单。守则（每条一句；全文与理由：\`focus brief topic=rules\`）：
-1. 新请求先 \`focus open\`（title + intent），再动手；同一请求不重复 open。
-2. 推进用 \`focus update\`：note 写进展或半成品结论，next 写下一步。
+\`focus\` 是唯一权威账本。每步只发核心；其余编号按需 \`focus brief topic=rules\`：
+1. 新请求先 \`focus open\`（title + intent）；同一请求不重复。
+2. 推进 \`focus update\`：note 写进展，next 写下一步。
 3. 收工 \`focus close\`（conclusion + artifact）；放弃 \`focus drop\` 写原因。
-4. 答复结尾不写焦点台摘要（一行也不写）；要提醒卡点就只说那一件事。
-5. doing 却多轮无进展的项，主动提醒「收尾还是搁置」。
-6. 一个请求一个 item；琐碎单步操作不记账。
-7. 见到 ⟳过期 / ⚠依据已变 / ⚠依据丢失：先核对是否仍成立再推进；核对完 \`focus review\` 重建基线。
-8. \`focus review\` 传 \`base\` 明确相对产物的基准。
-9. 有阶段的请求用 \`plan\` 写全步骤链 + \`step\` 标当前步（走过的步骤也要写）。
-10. 条目间关系用 \`links\`（blocks / relates / parent），变了就重写。
-11. 要望月拍板的事做成 \`kind:'choice'\` + \`options\`（推荐项第一并标 recommended）。
-12. 推进前跑 \`focus auto\` 处理积压选择题；危险动作（push / 部署 / 删除 / 合并 / 打标签 / 花钱 / force）永不自动。
-13. 摆 options、写 note、做 auto 都对齐 [项目大纲]；源于大纲的在 note 写「依据大纲：…」；没大纲先建。
-14. 每条写 \`stall\`（human / machine / authorization / policy），选项写 \`executor\`。
-15. 人要执行而你看不见结果的事：\`verify:'blind'|'human'\` + 3-5 条 checklist；回填 partial / fail 先问清，不推进状态。
-16. 提示词含糊 / 自相矛盾 / 撞项目规则 / 撞代码现状：先 \`focus open kind:'clarify'\` + \`issues\` 逐条问，别猜着做，别动相关代码。
-17. 「下一步建议」里要望月动手的，同时落成有 stall / next 的焦点条目，不许只写在聊天里。
-18. close / drop 只是移出未收尾清单：面板「已收尾」里仍要查得到结论、时间、产物。
-19. 「重新判断」：按初衷 + 过程 + 结论对当下代码重判 —— 推进 / 收尾 / 改写 next 都可以；别硬撑，也别编造工作。
-20. 同一件事散在多个对话：建主焦点 + 用 \`parent\` 挂子焦点，各自保留 sessionId；答复里说明归并。
-21. 新增账本顶层字段读盘后莫名消失，先看 \`loadBoard\` 有没有原样带回。
-22. 判定「接口 / 能力做不到」前：查官方文档 + 换 2 组端点或参数重试 + 贴错误码原文。
-23. 客户端组件所有 hook 必须写在第一个 return 之前，否则整块面板静默消失。
-24. 授权判定同时按 category 与 scope：给了 category 就只比同类目、且该条无 scope 或 scope 命中的记录。
-25. 会话记录里人的原话在 \`agent/inbox/spliced\`，\`user/message\` 是运行时上下文；认来源要累计标记，别只看最近一条。
-26. 机机条目（lane:'auto'）不许向人要东西：继续 / 停下写清绕不过什么 / drop，只有这三种结局。
-27. 经验自动沉淀：动手前扫注入的标题，命中就 \`lesson list\` 读全文；做完有新坑就 \`lesson add\`（带证据）。
-28. 工具用前先 \`toolbox list\` 查参数，别凭记忆拼；新接的命令 \`toolbox add\`。
-29. 动手前 \`grant check\`；凭据只按地址取，不猜值、不写值、不回显。
-30. 命中大方向的事：\`focus open\` 建 lane:'auto' + direction 的机机条目；回话点名「哪几段归方向、哪几段我继续做」。
-31. 加信条走 \`focus action=outline sub=append\`，不手改文件。`;
+4. 答复结尾不写焦点台摘要；提醒卡点只说那一件事。
+7. 见到 ⟳过期 / ⚠依据已变 / ⚠依据丢失：先核对再推进；核对完 \`focus review\`。
+9. 有阶段的事用 \`plan\` 写全步骤链 + \`step\` 标当前步（走过的也要写）。
+11. 要望月拍板的做成 \`kind:'choice'\` + \`options\`（推荐项第一）。
+12. 推进前跑 \`focus auto\`；危险动作（push/部署/删除/合并/tag/花钱/force）永不自动。
+14. 每条写 \`stall\`（human/machine/authorization/policy）；选项写 \`executor\`。
+16. 含糊 / 矛盾 / 撞规则或代码：先 \`focus open kind:'clarify'\` + \`issues\` 逐条问，别猜着做。
+17. 「下一步建议」里要望月动手的，同时落成 stall / next 的焦点，不许只写在聊天里。
+24. 授权判定同时按 category 与 scope：给了 category 只比同类目且 scope 命中。
+26. 机机条目（lane:'auto'）不许向人要东西：继续 / 停下写清绕不过什么 / drop。
+30. 命中大方向：建 lane:'auto' + direction 的机机条目；回话点名哪几段归方向。
+按需（编号：${RULES_ONDEMAND_NUMBERS.join(' ')}）见 \`focus brief topic=rules\`。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
