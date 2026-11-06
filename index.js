@@ -9984,11 +9984,261 @@ function backfillItemSessions(board) {
   return changed;
 }
 
+/* ------------------------------------------------------------------ */
+/* 子代理派发（fanout，2026-11-06）：用宿主原生 ctx.subagents 开子会话。   */
+/*                                                                     */
+/* 硬规矩（写在方案 docs/焦点台-子代理派发.md）：                         */
+/*   · 只有父轮次写 board.json —— 子代理只写一份结果 JSON，              */
+/*     由 collectSubagentResults() 扫回来合并，避免多写手互相覆盖；       */
+/*   · 子代理禁止 push / tag / 生产库写 / 部署（和 _我.md 的 C 类一致）；   */
+/*   · 单父最多 3 个、全局最多 4 个、20 分钟超时即中断。                  */
+/* ------------------------------------------------------------------ */
+
+const SUBAGENT_MAX_PER_PARENT = 3;
+const SUBAGENT_MAX_ACTIVE = 4;
+const SUBAGENT_TIMEOUT_MS = 20 * 60 * 1000;
+
+function subagentDir() {
+  return path.join(path.dirname(boardPath()), 'subagents');
+}
+
+function ensureSubagentDir() {
+  const dir = subagentDir();
+  try {
+    fs.mkdirSync(path.join(dir, 'done'), { recursive: true });
+  } catch {
+    /* 目录建不出来就让调用方失败，别假装成功 */
+  }
+  return dir;
+}
+
+function subagentResultPrompt(subId, resultFile, task) {
+  const file = resultFile.replace(/\\/g, '/');
+  return [
+    `你是焦点台的子代理 ${subId}。只做这一件事：`,
+    task,
+    '',
+    '硬要求：',
+    '1. 不要碰焦点台账（board.json）、不要 push/tag、不要写生产库、不要部署；',
+    '2. 干完（或确认干不了）**必须**把结果写成一份 JSON 到下面这个路径，然后结束本轮：',
+    `   ${file}`,
+    '   schema：{"status":"done"|"failed","conclusion":"一句话结论","artifact":"产出路径或链接","evidence":"命令输出/文件:行/SQL 结果摘录","note":"可选补充"}',
+    '3. 结论只给证据与结论，不写过程感想；`conclusion` 会被直接追加到父条目里。',
+    '4. 如果 20 分钟内做不完，就在 JSON 里写 "status":"failed" 并说明卡在哪，不要留空文件。',
+  ].join('\n');
+}
+
+/** 当前能不能派子代理：服务在不在、有没有 provider。 */
+function subagentAvailability() {
+  if (!pluginCtx || typeof pluginCtx.get !== 'function') return { ok: false, reason: 'no-ctx' };
+  const service = pluginCtx.get('subagents');
+  if (!service || typeof service.startActivation !== 'function') return { ok: false, reason: 'no-service' };
+  let providers = [];
+  try {
+    providers = typeof service.list === 'function' ? service.list() : [];
+  } catch {
+    providers = [];
+  }
+  if (!providers.length) return { ok: false, reason: 'no-provider', service };
+  return { ok: true, service, provider: providers[0], providers };
+}
+
+function agentForSession(sessionId) {
+  if (!pluginCtx || typeof pluginCtx.get !== 'function') return null;
+  const agents = pluginCtx.get('agents');
+  if (!agents || typeof agents.get !== 'function') return null;
+  try {
+    return agents.get(textOf(sessionId)) || null;
+  } catch {
+    return null;
+  }
+}
+
+function activeSubagentCount(board) {
+  const all = (board.sched && board.sched.subagents) || {};
+  return Object.values(all).filter((entry) => entry && entry.status === 'running').length;
+}
+
+/**
+ * 派一个子代理。parentSessionId 必须是宿主里活的 Agent（子代理挂在它下面）。
+ * 返回 { ok, subId, childSessionId, fallback? }。
+ */
+async function dispatchSubagent({ parentSessionId, item, kind = 'probe', task = '', cwd = '' }) {
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const subs = sched.subagents && typeof sched.subagents === 'object' ? sched.subagents : {};
+  const parentId = textOf(item && item.id);
+  const parent = agentForSession(parentSessionId);
+  if (!parent) return { ok: false, reason: 'parent-agent-not-live' };
+  const mine = Object.values(subs).filter((entry) => entry.parentItemId === parentId && entry.status === 'running');
+  if (mine.length >= SUBAGENT_MAX_PER_PARENT) return { ok: false, reason: 'parent-quota' };
+  if (activeSubagentCount(board) >= SUBAGENT_MAX_ACTIVE) return { ok: false, reason: 'global-quota' };
+
+  const avail = subagentAvailability();
+  if (!avail.ok) return { ok: false, reason: avail.reason };
+
+  const seq = Object.keys(subs).filter((id) => id.startsWith(`s-${parentId}-`)).length + 1;
+  const subId = `s-${parentId}-${seq}`;
+  ensureSubagentDir();
+  const resultFile = path.join(subagentDir(), `${subId}.json`);
+  const workDir = textOf(cwd) || textOf(item && item.cwd) || configText('arrayRoot') || process.cwd();
+  const label = `🤖 子 · ${subId} ${kind}`.slice(0, 80);
+
+  let activation;
+  try {
+    activation = await avail.service.startActivation({
+      provider: avail.provider,
+      label,
+      request: {
+        cwd: workDir,
+        prompt: [{ type: 'text', text: subagentResultPrompt(subId, resultFile, task) }],
+        parent,
+        signal: AbortSignal.timeout(SUBAGENT_TIMEOUT_MS),
+        label,
+      },
+      delivery: 'parent',
+    });
+  } catch (error) {
+    logAction(loadBoard(), 'machine', 'subagent-start-failed', {
+      subId,
+      parentItemId: parentId,
+      error: String((error && (error.message || error.code)) || error).slice(0, 160),
+    });
+    return { ok: false, reason: 'start-failed' };
+  }
+
+  const childSessionId = textOf(activation && activation.childId);
+  markMachineSession(childSessionId, { origin: 'subagent', directionId: textOf(item && item.directionId) });
+  const fresh = loadBoard();
+  const fsched = fresh.sched && typeof fresh.sched === 'object' ? fresh.sched : {};
+  const fsubs = fsched.subagents && typeof fsched.subagents === 'object' ? fsched.subagents : {};
+  fsubs[subId] = {
+    id: subId,
+    parentItemId: parentId,
+    parentSessionId: textOf(parentSessionId),
+    childSessionId,
+    kind,
+    task: textOf(task).slice(0, 300),
+    cwd: workDir,
+    status: 'running',
+    startedAt: Date.now(),
+    finishedAt: 0,
+    resultFile,
+    conclusion: '',
+    artifact: '',
+    evidence: '',
+  };
+  fresh.sched = { ...fsched, subagents: fsubs };
+  saveBoard(fresh);
+  logAction(loadBoard(), 'machine', 'subagent-dispatched', {
+    subId,
+    parentItemId: parentId,
+    childSessionId,
+    kind,
+  });
+  return { ok: true, subId, childSessionId };
+}
+
+/**
+ * 把子代理的结果文件扫回账本。只有这里写 items/结论 —— 子代理从不直接写。
+ * 顺带处理超时：running 超过 20 分钟且没回填 → 中断并标 timeout。
+ */
+async function collectSubagentResults(now = Date.now()) {
+  const dir = subagentDir();
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((name) => name.endsWith('.json'));
+  } catch {
+    files = [];
+  }
+  const board = loadBoard();
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const subs = sched.subagents && typeof sched.subagents === 'object' ? { ...sched.subagents } : {};
+  if (!Object.keys(subs).length && !files.length) return 0;
+  let changed = 0;
+
+  for (const name of files) {
+    const subId = name.replace(/\.json$/, '');
+    const meta = subs[subId];
+    // 认不出的文件（可能是别的会话写的垃圾）：留在原地，别静默删。
+    if (!meta) continue;
+    let payload;
+    try {
+      payload = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    const status = textOf(payload.status) === 'failed' ? 'failed' : 'done';
+    meta.status = status;
+    meta.finishedAt = now;
+    meta.conclusion = textOf(payload.conclusion).slice(0, 600);
+    meta.artifact = textOf(payload.artifact).slice(0, 400);
+    meta.evidence = textOf(payload.evidence).slice(0, 800);
+    const item = board.items.find((entry) => entry.id === meta.parentItemId);
+    if (item) {
+      const stamp = new Date(now).toLocaleString('zh-CN');
+      item.note = [
+        textOf(item.note),
+        `【子代理 ${subId} · ${status} · ${stamp}】${meta.conclusion || '（无结论）'}${
+          meta.evidence ? `\n证据：${meta.evidence}` : ''
+        }`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+      item.updatedAt = now;
+      if (status === 'done' && meta.conclusion && !textOf(item.conclusion)) item.conclusion = meta.conclusion;
+    }
+    try {
+      fs.renameSync(path.join(dir, name), path.join(dir, 'done', name));
+    } catch {
+      /* 归档失败不影响合并结果 */
+    }
+    changed += 1;
+    logAction(board, 'machine', 'subagent-collected', { subId, parentItemId: meta.parentItemId, status });
+  }
+
+  // 超时回收：只有 running 且超时才算；回填了的上面已经改过状态了。
+  for (const [subId, meta] of Object.entries(subs)) {
+    if (!meta || meta.status !== 'running') continue;
+    if (now - Number(meta.startedAt || 0) < SUBAGENT_TIMEOUT_MS) continue;
+    const service = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('subagents') : null;
+    if (service && typeof service.interrupt === 'function' && meta.childSessionId) {
+      try {
+        service.interrupt(meta.childSessionId, { kind: 'user', parentSessionId: textOf(meta.parentSessionId) });
+      } catch {
+        /* 中断不到就只记账 */
+      }
+    }
+    meta.status = 'timeout';
+    meta.finishedAt = now;
+    const item = board.items.find((entry) => entry.id === meta.parentItemId);
+    if (item) {
+      item.note = [textOf(item.note), `【子代理 ${subId} · timeout】超过 20 分钟未回填，已中断。`]
+        .filter(Boolean)
+        .join('\n');
+      item.updatedAt = now;
+    }
+    changed += 1;
+    logAction(board, 'machine', 'subagent-timeout', { subId, parentItemId: meta.parentItemId });
+  }
+
+  if (changed) {
+    board.sched = { ...sched, subagents: subs };
+    saveBoard(board);
+  }
+  return changed;
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
   // 先补会话归属，再按当前负载给方向调节奏（BE WATER），最后才排活。
   if (backfillItemSessions(board)) saveBoard(board);
+  // 子代理结果回收（异步：中断走 fire-and-return），每轮都扫一遍。
+  Promise.resolve()
+    .then(() => collectSubagentResults(now))
+    .catch(() => {});
+
   // 一次性迁移（2026-11-06）：登记表刚引入时是空的，历史方向会话全是插件建的，
   // 按 direction.hostSessionId 补登记；**人开的会话绝不补**——它们不在这个列表里。
   {
@@ -10669,6 +10919,31 @@ async function schedRoute(req, res) {
   if (body && body.report) {
     const result = textOf(body.result) || 'done';
     return sendJson(res, 200, schedReport(textOf(body.jobId), result, body.note));
+  }
+  if (body && body.fanout) {
+    const request = body.fanout && typeof body.fanout === 'object' ? body.fanout : {};
+    const boardNow = loadBoard();
+    const item = boardNow.items.find((entry) => entry.id === textOf(request.itemId));
+    if (!item) return sendJson(res, 400, { error: 'unknown item', itemId: textOf(request.itemId) });
+    const parentSessionId = textOf(request.parentSessionId) || textOf(item.sessionId);
+    const tasks = Array.isArray(request.tasks) ? request.tasks.slice(0, SUBAGENT_MAX_PER_PARENT) : [];
+    if (!tasks.length) return sendJson(res, 400, { error: 'tasks 不能为空' });
+    const dispatched = [];
+    for (const task of tasks) {
+      const result = await dispatchSubagent({
+        parentSessionId,
+        item,
+        kind: textOf(task && task.kind) || 'probe',
+        task: textOf(task && task.task),
+        cwd: textOf(request.cwd),
+      });
+      dispatched.push(result);
+    }
+    return sendJson(res, 200, { fanout: { itemId: item.id, parentSessionId, dispatched } });
+  }
+  if (body && body.collectSubagents === true) {
+    const changed = await collectSubagentResults(Date.now());
+    return sendJson(res, 200, { collected: changed, subagents: (loadBoard().sched || {}).subagents || {} });
   }
   if (body && body.relabelMachineSessions === true) {
     const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
