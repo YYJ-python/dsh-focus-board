@@ -177,9 +177,38 @@ function loadBoard() {
   }
 }
 
+// 会话命名是「只加不改」的旁路数据：本条会话的名字一旦记下，别的代码路径拿旧快照
+// saveBoard 时不该把它抹掉（2026-11-06 实测：改名成功、动作也记了，但紧接着的
+// saveBoard(board) 带的是没有 labels 的旧 board，落盘后像「什么都没发生」）。
+const BOARD_MERGE_KEYS = ['sessionLabels'];
+
+function mergeBoardSidecar(board, file) {
+  let disk;
+  try {
+    disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return;
+  }
+  const memo = board.sched && typeof board.sched === 'object' ? board.sched : null;
+  const diskSched = disk && disk.sched && typeof disk.sched === 'object' ? disk.sched : null;
+  if (!memo || !diskSched) return;
+  for (const key of BOARD_MERGE_KEYS) {
+    const fromDisk = diskSched[key];
+    if (!fromDisk || typeof fromDisk !== 'object') continue;
+    memo[key] = { ...fromDisk, ...(memo[key] && typeof memo[key] === 'object' ? memo[key] : {}) };
+  }
+  board.sched = memo;
+}
+
 function saveBoard(board) {
   const file = boardPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
+  // 落盘前把「不该被旧快照覆盖」的旁路字段从磁盘并回来。
+  try {
+    mergeBoardSidecar(board, file);
+  } catch {
+    /* 读不到就当没有：宁可丢旁路，也不要写坏账本 */
+  }
   if (board.items.length > MAX_ITEMS) {
     const kept = board.items
       .slice()
