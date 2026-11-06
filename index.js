@@ -2910,7 +2910,8 @@ function directionAction(board, args, sessionId, now) {
         .slice(0, 20),
       tags: normalizeDirectionTagInput(args.tags),
       cwd,
-      schedule: normalizeDirectionSchedule(args.schedule || { type: 'daily', time: '00:30' }),
+      // 新建方向默认 interval 60：持续型方向一天只醒一次，等于机器整天在睡（2026-11-06 望月：花儿都谢啦）。
+  schedule: normalizeDirectionSchedule(args.schedule || { type: 'interval', intervalMin: 60 }),
       sessionId: textOf(sessionId),
       createdAt: now,
       updatedAt: now,
@@ -7637,7 +7638,7 @@ function clockMinutes(text) {
 
 function normalizeDirectionSchedule(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
-  const type = DIRECTION_TYPES.has(textOf(src.type)) ? textOf(src.type) : 'daily';
+  const type = DIRECTION_TYPES.has(textOf(src.type)) ? textOf(src.type) : 'interval';
   const minutes = clockMinutes(src.time);
   const weekdays = (Array.isArray(src.weekdays) ? src.weekdays : [])
     .map((value) => Number(value))
@@ -7647,7 +7648,7 @@ function normalizeDirectionSchedule(raw) {
     time: minutes >= 0 ? `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)}` : '00:00',
     // 每周几一条都没选就兜底周一：宁可少跑，也别留一条永不触发的记录。
     weekdays: weekdays.length ? [...new Set(weekdays)].sort((a, b) => a - b) : [1],
-    intervalMin: Math.max(30, Math.min(1440, Number(src.intervalMin) || 180)),
+    // 默认 60 分钟：机器车道要「一天醒 24 次」，不是醒一次。`n    intervalMin: Math.max(30, Math.min(1440, Number(src.intervalMin) || 60)),
   };
 }
 
