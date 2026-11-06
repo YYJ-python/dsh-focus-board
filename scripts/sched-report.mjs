@@ -247,6 +247,31 @@ function main() {
     }
     lines.push(freshnessLine(codeFreshness(boot, diskMtime)));
   }
+  // f-278：派活 prompt 的实际字数 —— 从 durable 存储只读（不依赖宿主服务），
+  // 与记下的期望字数（nativePromptChars）并列，让「优化生效没有」不再靠口头说。
+  // 完整预算（固定注入各段 + 过期判定 + 跨段重复句）跑 scripts/prompt-budget.mjs。
+  {
+    let rows = [];
+    try {
+      const store = JSON.parse(fs.readFileSync(path.join(home, 'storages', 'schedule.json'), 'utf8'));
+      const tasks = store && store.tables && store.tables.tasks ? store.tables.tasks : {};
+      rows = (Array.isArray(board.directions) ? board.directions : [])
+        .filter((dir) => dir && dir.nativeScheduleId && tasks[dir.nativeScheduleId])
+        .map((dir) => {
+          const rec = (tasks[dir.nativeScheduleId] && tasks[dir.nativeScheduleId].record) || {};
+          const text = String(rec.prompt || '');
+          const legacy = text.includes('共 15 条 · 一次性全给');
+          const want = Number(dir.nativePromptChars || 0);
+          return { text: `${dir.id} ${text.length} 字${legacy ? '（含旧信条全文）' : ''}${want ? ` / 期望 ${want}` : ''}`, legacy };
+        });
+    } catch {
+      rows = [];
+    }
+    if (rows.length) {
+      const stale = rows.some((row) => row.legacy);
+      lines.push(`提示词：派活 ${rows.map((row) => row.text).join('；')}${stale ? ' ← 等宿主重载后会自动刷新' : ''}`);
+    }
+  }
   // f-180：靠原生「自动化任务」驱动的方向，投递记录只在宿主那边的 schedule 存储里；
   // 插件这边现在把投递时刻回写到方向（nativeDeliveredAt/nativeNextAt），报告把这一行露出来，
   // 让「从没投递」和「投递了但没干活」一眼可分。

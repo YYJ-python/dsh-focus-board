@@ -5131,6 +5131,61 @@ function boardRoute(req, res) {
 }
 
 /**
+ * f-278：提示词预算的只读镜像（面板与巡航脚本读同一份，别各自再算一遍）。
+ * 固定注入各段 + 每个方向的派活 prompt：实际来自 durable 存储，期望用当前 compose 现算。
+ */
+function budgetRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'GET') return sendJson(res, 405, { error: 'method not allowed' });
+  try {
+    const board = loadBoard();
+    const outline = loadOutline();
+    const segments = [
+      { key: 'rules', label: '规则段', chars: RULES_COMPACT.split('望月').join(OWNER).length },
+      { key: 'outline', label: '大纲 + 信条', chars: String(outlineDigest(outline) || '').length },
+      { key: 'open-items', label: '未收尾清单', chars: String(digest(board) || '').length },
+      { key: 'grants', label: '授权摘要', chars: String(grantsDigest() || '').length },
+      { key: 'lessons', label: '经验标题', chars: String(lessonDigest(board) || '').length },
+      { key: 'tools', label: '工具留档', chars: String(toolDigest(board) || '').length },
+    ];
+    const store = readScheduleStore();
+    const tasks = store && store.tables && store.tables.tasks ? store.tables.tasks : {};
+    const promptOf = (id) => {
+      const entry = id ? tasks[id] : null;
+      return entry && entry.record ? String(entry.record.prompt || '') : '';
+    };
+    const directions = normalizeDirections(board.directions)
+      .filter((dir) => dir && dir.id)
+      .map((dir) => {
+        const want = composeDirectionPrompt(dir, Date.now(), { compact: true });
+        const have = promptOf(dir.nativeScheduleId);
+        const brief = String(dir.prompt || '').replace(/\s+/g, ' ').trim();
+        return {
+          id: dir.id,
+          title: dir.title,
+          status: dir.status,
+          nativeScheduleId: dir.nativeScheduleId || '',
+          haveChars: have.length,
+          wantChars: want.length,
+          briefChars: brief.length,
+          fixedChars: Math.max(0, want.length - brief.length),
+          legacy: have.includes('共 15 条 · 一次性全给'),
+          stale: Boolean(dir.nativeScheduleId) && nativePromptNeedsRefresh(dir, { prompt: have }, want),
+        };
+      });
+    return sendJson(res, 200, {
+      at: Date.now(),
+      injection: { total: segments.reduce((sum, seg) => sum + seg.chars, 0), segments },
+      directions,
+      fixedMax: directions.reduce((max, dir) => Math.max(max, dir.fixedChars), 0),
+      stale: directions.filter((dir) => dir.stale).map((dir) => dir.id),
+    });
+  } catch (error) {
+    return sendJson(res, 500, { error: String((error && error.message) || error) });
+  }
+}
+
+/**
  * 连发状态的落盘点。条目级状态走 /item；「整条连发跑没跑完、停在哪、为什么停」
  * 属于账本级，单独一条路，F5 之后也能读到。
  */
@@ -12569,6 +12624,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/rejudge`, handler: rejudgeRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
+    // f-278：提示词预算只读镜像（固定注入各段 + 各方向派活 prompt 的实际/期望）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/budget`, handler: budgetRoute }));
     // 大方向：人类留档的目标 + 运作时间（到点自动发起一轮调查 → 计划 → 落焦点）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/directions`, handler: directionRoute }));
     // 经验库：面板上增删改 / 升级成 skill。
