@@ -8073,6 +8073,11 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
   const queue = [];
   let current = '';
   let index = 0;
+  // 轮次锚点：望月 2026-11-06 要「已收尾的条目点一下就回到那一轮」。
+  // 日志里 agent/inbox/spliced 在 turn/start 之前，所以这条提示词属于**下一个**轮次 ⇒ turnNo + 1。
+  let turnNo = 0;
+  let matchTurn = 0;
+  let promptHead = '';
   const push = (event) => {
     if (wantItem && current !== wantItem) return;
     events.push(event);
@@ -8099,12 +8104,17 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
       const matched = head.match(/【(?:焦点|大方向)\s*(f-\d+|d-\d+)】/) || head.match(/(f-\d+|d-\d+)/);
       const owner = matched ? matched[1] : '';
       if (owner) queue.push(owner);
+      if (wantItem && owner === wantItem && !matchTurn) {
+        matchTurn = turnNo + 1;
+        promptHead = head.replace(/\s+/g, ' ').trim().slice(0, 80);
+      }
       if (!wantItem || owner === wantItem) {
         events.push({ at, kind: 'prompt', text: text.slice(0, 1500), item: owner, seq: index++ });
       }
       continue;
     }
     if (rec.type === 'turn/start') {
+      turnNo += 1;
       current = queue.shift() || current;
       continue;
     }
@@ -8151,6 +8161,10 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
     item: wantItem,
     events: events.slice(-limit),
     total: events.length,
+    // 「去对话 · 第几轮」：这条焦点自己的那一轮（没点名条目时为 0）。
+    turn: matchTurn,
+    turns: turnNo,
+    promptHead,
     file: path.basename(path.dirname(file)),
   };
 }
@@ -10120,6 +10134,27 @@ function activeSubagentCount(board) {
 async function dispatchItemFanout(board, item) {
   const tasks = (Array.isArray(item && item.fanout) ? item.fanout : []).filter((entry) => entry && textOf(entry.task));
   if (!tasks.length) return { okCount: 0, dispatched: [], reason: 'no-fanout' };
+
+  // 同文件冲突拒绝：几路一起改同一个文件，写盘必然互相覆盖（后写者赢，且没人知道丢了什么）。
+  // 约定：任务可声明 `files: ['a.js', …]`；两路声明里出现同一文件就整批拒绝，不做「先派了再说」。
+  // 没声明 files 的任务不参与冲突判定 —— 但改码类（kind=implement/fix）没声明就视为风险，
+  // 用 `undeclared` 提示回去补，不静默放过。
+  const fileOwners = new Map();
+  const conflicts = [];
+  const undeclared = [];
+  for (const task of tasks.slice(0, SUBAGENT_MAX_PER_PARENT)) {
+    const files = (Array.isArray(task.files) ? task.files : []).map((entry) => textOf(entry)).filter(Boolean);
+    if (!files.length && /^(implement|fix|edit|code)$/i.test(textOf(task.kind))) undeclared.push(textOf(task.task).slice(0, 80));
+    for (const file of new Set(files)) {
+      const owner = fileOwners.get(file);
+      if (owner) conflicts.push({ file, tasks: [owner, textOf(task.task).slice(0, 80)] });
+      else fileOwners.set(file, textOf(task.task).slice(0, 80));
+    }
+  }
+  if (conflicts.length) {
+    logAction(loadBoard(), 'machine', 'subagent-file-conflict', { parentItemId: item.id, conflicts });
+    return { okCount: 0, dispatched: [], reason: 'file-conflict', conflicts, undeclared };
+  }
   const fanoutDir = normalizeDirections(board.directions).find((d) => d.id === textOf(item.directionId));
   const parentSessionId = textOf(item.sessionId) || textOf(fanoutDir && fanoutDir.hostSessionId);
   const dispatched = [];
@@ -10139,7 +10174,7 @@ async function dispatchItemFanout(board, item) {
     item.updatedAt = Date.now();
     saveBoard(board);
   }
-  return { okCount, dispatched, parentSessionId };
+  return { okCount, dispatched, parentSessionId, conflicts: [], undeclared };
 }
 
 /** 载体 Agent 缓存：一个父会话一个，活到宿主退出。 */
@@ -11089,7 +11124,11 @@ async function schedRoute(req, res) {
     const tasks = (Array.isArray(request.tasks) ? request.tasks : [])
       .filter((task) => task && textOf(task.task))
       .slice(0, SUBAGENT_MAX_PER_PARENT)
-      .map((task) => ({ kind: textOf(task.kind) || 'probe', task: textOf(task.task).slice(0, 600) }));
+      .map((task) => ({
+        kind: textOf(task.kind) || 'probe',
+        task: textOf(task.task).slice(0, 600),
+        files: (Array.isArray(task.files) ? task.files : []).map((entry) => textOf(entry)).filter(Boolean).slice(0, 20),
+      }));
     item.fanout = tasks;
     item.updatedAt = Date.now();
     saveBoard(boardNow);
