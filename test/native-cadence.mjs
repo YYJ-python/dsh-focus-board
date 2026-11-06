@@ -133,7 +133,7 @@ const svc2 = {
     return { ok: true };
   },
   create: async () => {
-    throw Object.assign(new Error('invalid_rule'), { code: 'invalid_rule' });
+    throw Object.assign(new Error('rrule SECONDLY not allowed'), { code: 'invalid_rule' });
   },
 };
 __setCtx({ get: (key) => (key === 'schedule' ? svc2 : null) });
@@ -149,5 +149,10 @@ ok(
   JSON.stringify(lastAct),
 );
 
+ok(
+  '建失败：detail 同时带 code 与 message（诊断要靠 message）',
+  String(lastAct.detail || '').includes('invalid_rule') && String(lastAct.detail || '').includes('SECONDLY'),
+  JSON.stringify(lastAct),
+);
 console.log(`\n${fail ? '✗' : '✓'} native-cadence：${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

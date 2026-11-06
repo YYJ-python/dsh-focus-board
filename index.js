@@ -1866,7 +1866,7 @@ function syncDirectionNative(dirId) {
   Promise.resolve()
     .then(() => ensureNativeDirection(dirId))
     .catch((error) => {
-      const reason = String((error && (error.code || error.message)) || error).slice(0, 160);
+      const reason = errorText(error, 200);
       const board = loadBoard();
       const fresh = normalizeDirections(board.directions);
       const target = fresh.find((entry) => entry.id === dirId);
@@ -1877,6 +1877,19 @@ function syncDirectionNative(dirId) {
       }
       logAction(board, 'machine', 'direction-native-failed', { directionId: dirId, reason });
     });
+}
+
+/**
+ * 错误对象 → 「code: message」一行。
+ * 别只取 code（`error.code || error.message`）：`invalid_rule` 单看没有信息量，
+ * 真正的原因（例如 rrule 哪个字段不合法）只在 message 里。2026-11-06 f-145 踩到。
+ */
+function errorText(error, max = 200) {
+  if (!error) return 'unknown';
+  const code = String(error.code || '').trim();
+  const message = String(error.message || '').trim();
+  const line = [code, message].filter(Boolean).join(': ') || String(error);
+  return line.slice(0, max);
 }
 
 /**
@@ -1938,7 +1951,7 @@ async function reconcileNativeSchedules() {
     try {
       result = await ensureNativeDirection(target.id);
     } catch (error) {
-      result = { ok: false, reason: String((error && error.message) || error) };
+      result = { ok: false, reason: errorText(error, 200) };
     }
     const after = loadBoard();
     logAction(after, 'scheduler', 'direction-native-reschedule', {
