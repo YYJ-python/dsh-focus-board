@@ -88,7 +88,8 @@ const RULES = `## 焦点台（Focus Board）
 27. **经验自动沉淀、自动用，不问人**：踩过一次的坑、定下来的做法，用 lesson add 自己留一条 —— 标题一句话（会被注入到每一步，必须能一眼看懂）、正文写清「什么时候会遇到 / 怎么判断 / 正确做法 / 为什么」、带证据（文件:行 / commit / 命令输出）。**宿主每小时会自己收**：收尾焦点的结论自动变成经验（够扎实的直接进注入，不够的留草稿），被 lesson list 查过 3 次的经验自动升级成真 skill（写进 ~/.dsh/skills/）。所以你要做的是两件事：**动手前先扫一眼注入的经验标题，命中就先 lesson list 读全文再干**；**做完发现新坑就 add**。不需要望月点采纳，也不用等他批准。
 28. **工具也自动维护，不问人**：本机 PATH 上的常用命令由宿主每天自己探进来，装了的 DSH 插件也自动收；每条 cli 每天验一次还在不在，连续 3 次不在就退役，60 天没人查的自动收的东西也退役。**你要做的是：用前 toolbox list 查（命令 / 目录 / 示例 / 坑），别凭记忆拼；用完发现没登记的就 toolbox add；参数变了就 update。** 不用等望月维护这张表。
 29. **授权与凭据也自动维护，但「值」和「机制」只能人给**：宿主会自动补授权记录（未收尾条目要动的权限项先登记成 ask）、把限时到期的自动退回 ask、点名「授权在引用但取不到值」的凭据。你要做的是：动手前 grant check，别猜；发现引用的变量没值就提醒望月去填（你**永远不猜值、不写值、不回显值**，也不要把别人的授权当默认）。凭据页里那些自动发现的变量名点一下就能填，但值只有人能贴。
-30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。`;
+30. **别架空大方向，但要当面说清接管了哪几段**：某件事落在某条大方向的范围里（哪怕人是在对话里随口提的），**不要在这条对话里直接做完** —— 用 \`focus open\` 建一条 \`lane:'auto'\` + \`direction:'d-X'\` + \`origin:'human'\` 的机机条目，\`intent\` 抄人原话、\`stall:'machine'\`、\`next\` 写清怎么定位怎么验。**人一句话里常有多个需求，只有命中那条方向的那几段才收进去，别的段照旧在对话里做**（焦点台自己也会拆句截流；回话前先 \`focus list\`，看这一轮到底新收进来哪几条）。判断归属看那条方向的标题 / 提示词 / 关键词（可以在 \`/focus-board/directions\` 里读 \`tags\`）。**回话必须点名两件事**：①「已接管：f-N —— 你原话里『…』这一段，归 d-X 推进」；②「其余这几段不归方向，我在这里继续：…」。只回一句「已收进」不算数，人得知道你拿走了哪几段、还留了哪几段。只有两种情况例外：① 这条方向根本不覆盖这件事；② 人明说「急，现在就要」—— 那就当场做完，并说清「这次不走方向，因为…」。人提的条目在焦点页置顶显示（带 🙋 标记），机器推进时优先回它，做完写 conclusion（人靠它看进度）。
+31. **「加到大纲 / 加一句语录」走 \`focus action=outline sub=append\`，不要手改文件**：它把一条写进 \`~/.dsh/focus-board/outline.md\` 的「灵魂 / 格言」小节（同名去空白标点归一后已存在就返回 existed，不重复写；写前留 .bak；留痕 outline-appended）。灵魂 = 带判据的价值判断，格言 = 心态；注入与面板都读这一份文件，所以落库即生效（生效时点以宿主载入这段代码为准）。`;
 
 const TOOL_DESCRIPTION = [
   '维护跨会话任务账本（焦点台）。每个新的用户请求先 open 建条目，推进中 update 追加进展与下一步，',
@@ -98,6 +99,7 @@ const TOOL_DESCRIPTION = [
   '条目跨对话长期存在，是用户和你共用的待办真相；答复结尾不要写焦点台摘要（表和一行的都不要），清单在面板与注入里。',
   '大方向也可以由 AI 生成：你从人最近的提示词里看出「反复出现的诉求」时，用 action=direction mode=propose 写候选（title / prompt / tags / evidence / confidence）；',
   '候选默认不启用，置信度 >= 0.8 且工作空间可用会自动采纳。方向被采纳后由宿主原生「自动化任务」按节奏唤醒；一次性任务不要建方向。',
+  '「加到大纲 / 加一句语录」不要手改文件：用 action=outline sub=append 追加到 ~/.dsh/focus-board/outline.md 的「灵魂 / 格言」小节（同名幂等、写前备份、留痕 outline-appended）。',
 ].join('');
 
 function textOf(value) {
@@ -1996,6 +1998,49 @@ function nativeCadenceDrift(dirs, aliveIds, timingOf = nativeTimingOf) {
  *      回退到焦点台自己的调度，否则那条方向会静默地再也不跑（比报错更糟）；
  *   2) 「原生任务的节奏」和「方向自己的时间表」不一致 → 重排（见 nativeCadenceDrift）。
  */
+/**
+ * f-180：原生任务的「投递快照」——把 catalog 行里可能出现的几种字段名统一成
+ * { deliveredAt, nextAt, sessionId }。
+ *
+ * 为什么要兼容多字段：schedule 服务的 catalog 行到底带不带 lastDelivery/nextRunAt
+ * 没有公开契约（2026-11-06 实测：durable 存储里有 lastDelivery.scheduledAt，但 catalog
+ * 返回什么没人写过）。宁可多认几个字段名，也不要因为字段名猜错就整条链路静默失效。
+ * 纯函数，便于单测注入各种形状。
+ */
+function nativeDeliverySnapshot(row) {
+  if (!row || typeof row !== 'object') return { deliveredAt: 0, nextAt: 0, sessionId: '' };
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const last = row.lastDelivery && typeof row.lastDelivery === 'object' ? row.lastDelivery : {};
+  const deliveredAt =
+    num(last.scheduledAt) ||
+    num(last.deliveredAt) ||
+    num(row.lastDeliveredAt) ||
+    num(row.deliveredAt) ||
+    num(row.lastDeliveryAt);
+  const nextAt =
+    num(row.nextRunAt) || num(row.scheduledAt) || num(row.nextAt) || num(row.next && row.next.scheduledAt);
+  const sessionId = textOf(row.sessionId) || textOf(row.target && row.target.sessionId);
+  return { deliveredAt, nextAt, sessionId };
+}
+
+/**
+ * f-180：把一次「原生投递」写回方向（幂等：同一次投递只记一次）。
+ * 返回 { changed, deliveredAt, nextAt }，不写盘（调用方决定落盘时机）。
+ */
+function applyNativeDelivery(dir, row) {
+  if (!dir || typeof dir !== 'object') return { changed: false, deliveredAt: 0, nextAt: 0 };
+  const snap = nativeDeliverySnapshot(row);
+  if (!snap.deliveredAt) return { changed: false, deliveredAt: 0, nextAt: 0 };
+  const before = Number(dir.nativeDeliveredAt || 0);
+  if (before >= snap.deliveredAt) return { changed: false, deliveredAt: before, nextAt: Number(dir.nativeNextAt || 0) };
+  dir.nativeDeliveredAt = snap.deliveredAt;
+  if (snap.nextAt) dir.nativeNextAt = snap.nextAt;
+  return { changed: true, deliveredAt: snap.deliveredAt, nextAt: Number(dir.nativeNextAt || 0) };
+}
+
 async function reconcileNativeSchedules() {
   const svc = scheduleService();
   if (!svc || typeof svc.catalog !== 'function') return { ok: false, reason: 'no-schedule-service' };
@@ -2015,6 +2060,28 @@ async function reconcileNativeSchedules() {
     board.directions = dirs;
     saveBoard(board);
     logAction(board, 'scheduler', 'native-schedule-gone', { directions: gone });
+  }
+  // f-180：把「原生任务投递了没有」写回方向 —— 否则靠原生任务驱动的方向（d-8）看板上
+  // 永远显示「没跑过」，机器分不清「没投递」和「投递了但没干活」。
+  const delivered = [];
+  for (const dir of dirs) {
+    if (!dir.nativeScheduleId || !alive.has(dir.nativeScheduleId)) continue;
+    const row = (Array.isArray(rows) ? rows : []).find((entry) => textOf(entry && entry.id) === dir.nativeScheduleId);
+    if (!row) continue;
+    const move = applyNativeDelivery(dir, row);
+    if (!move.changed) continue;
+    delivered.push({ id: dir.id, at: move.deliveredAt, next: move.nextAt });
+  }
+  if (delivered.length) {
+    board.directions = dirs;
+    saveBoard(board);
+    for (const one of delivered) {
+      logAction(board, 'scheduler', 'direction-native-delivered', {
+        directionId: one.id,
+        at: one.at,
+        nextAt: one.next,
+      });
+    }
   }
   // 节奏对账：一次只重排一条，别在同一轮里打爆 schedule 服务；剩下的下一轮继续。
   const drift = nativeCadenceDrift(dirs, alive);

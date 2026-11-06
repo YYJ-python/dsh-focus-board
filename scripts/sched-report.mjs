@@ -214,6 +214,21 @@ function main() {
   } else if (staleSkipped) {
     lines.push(`死会话嫌疑 0 条（还开着的都还在产出）${skippedNote}`);
   }
+  // f-180：靠原生「自动化任务」驱动的方向，投递记录只在宿主那边的 schedule 存储里；
+  // 插件这边现在把投递时刻回写到方向（nativeDeliveredAt/nativeNextAt），报告把这一行露出来，
+  // 让「从没投递」和「投递了但没干活」一眼可分。
+  const nativeDirs = (Array.isArray(board.directions) ? board.directions : []).filter(
+    (dir) => dir && dir.nativeScheduleId && Number(dir.nativeDeliveredAt || 0) > 0,
+  );
+  if (nativeDirs.length) {
+    const clock = (ms) => (ms ? new Date(ms).toLocaleTimeString('zh-CN', { hour12: false }) : '—');
+    lines.push(
+      `原生投递：${nativeDirs
+        .slice(0, 6)
+        .map((dir) => `${dir.id} ${clock(Number(dir.nativeDeliveredAt))} 投递、下一轮 ${clock(Number(dir.nativeNextAt))}`)
+        .join('；')}`,
+    );
+  }
   const interesting = ['direction-queued', 'direction-done', 'auto-revived', 'auto-stuck', 'host-auto-scheduled', 'job-stale', 'auto-rehomed'];
   const present = interesting.filter((type) => byType.has(type));
   lines.push(`真信号：${present.length ? present.map((type) => `${type}×${count(type)}`).join('、') : '窗口里一条都没有——先看窗口是不是太短'}`);
