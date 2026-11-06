@@ -3947,16 +3947,25 @@ function directionAction(board, args, sessionId, now) {
   }
 
   if (mode === 'update') {
-    // 只改 AI 提的：人写的方向由人在面板上编辑，AI 不越权改人的目标。
-    if (dir.origin !== 'ai') return { ok: false, text: '只改 AI 提的方向；人的方向请人在面板上编辑。' };
+    // 人写的方向也允许改：方向是「望月要什么」的载体，机器代改必须留痕（actor=machine + 改了哪几项）。
+    // 只有删除仍限 AI 候选（见 remove）——改标题/提示词/关键词不具破坏性，且随时可改回。
+    // （2026-11-06 望月：从未定过「AI 不能改人写的方向」，那是本插件早期实现里的一道越权，已拆。）
+    const changed = []
+    if (args.title !== undefined && textOf(args.title).slice(0, 120)) changed.push('title')
+    if (args.prompt !== undefined && textOf(args.prompt).slice(0, 8000)) changed.push('prompt')
+    if (args.tags !== undefined) changed.push('tags')
+    if (args.confidence !== undefined) changed.push('confidence')
     if (args.title !== undefined) dir.title = textOf(args.title).slice(0, 120) || dir.title;
     if (args.prompt !== undefined) dir.prompt = textOf(args.prompt).slice(0, 8000) || dir.prompt;
     if (args.tags !== undefined) dir.tags = normalizeDirectionTagInput(args.tags);
     if (args.confidence !== undefined) dir.confidence = Math.max(0, Math.min(1, Number(args.confidence) || 0));
+    dir.lastEditBy = 'machine';
+    dir.lastEditedAt = now;
     dir.updatedAt = now;
     board.directions = dirs;
     saveBoard(board);
-    return { ok: true, id: dir.id, text: `已更新 ${dir.id}「${dir.title}」。` };
+    logAction(board, 'machine', 'direction-update', { directionId: dir.id, origin: dir.origin, changed });
+    return { ok: true, id: dir.id, text: `已更新 ${dir.id}「${dir.title}」（${changed.join(' / ') || '无字段变更'}）：派活从下一个调度点按新文本执行。` };
   }
 
   if (mode === 'remove') {
@@ -10223,6 +10232,14 @@ function schedCfg(board) {
         : ov.directionWindow && typeof ov.directionWindow === 'object'
           ? ov.directionWindow
           : undefined,
+    // 机器车道的静默窗口（f-251 / f-247）：默认全天（0–24）＝行为不变；
+    // 人设成 {startHour:9,endHour:19} 就只在工作时段派机机活，夜里彻底安静。
+    machineWindow:
+      raw.machineWindow && typeof raw.machineWindow === 'object'
+        ? raw.machineWindow
+        : ov.machineWindow && typeof ov.machineWindow === 'object'
+          ? ov.machineWindow
+          : undefined,
     // 部署窗口（f-237/f-240）：默认全天；真正的约束是串行 + 同服务 20 分钟冷却。
     deployWindow:
       raw.deployWindow && typeof raw.deployWindow === 'object'
@@ -10804,6 +10821,24 @@ function inDirectionWindow(now, cfg) {
  *   ② 部署冷却：同一服务 20 分钟内不重复重启（防止连环重启把线上搅乱）。
  * 时钟窗口保留成配置口子（`board.sched.deployWindow`），真需要收紧时填小时区间即可。
  */
+/**
+ * 机器车道的静默窗口（f-251 / f-247）：望月下班要能关电脑，夜里就不该有机器活被派出来。
+ * 默认 0–24（全天）＝现状不变；他设 `board.sched.machineWindow = { startHour: 9, endHour: 19 }`
+ * 就只在工作时段派机机活。窗口判定与方向窗口同一套小时逻辑（北京时间，不依赖机器时区）。
+ */
+function machineWindowOf(cfg) {
+  const raw = (cfg && cfg.machineWindow) || {};
+  const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 0;
+  const endHour = Number.isInteger(raw.endHour) ? raw.endHour : 24;
+  return { startHour, endHour };
+}
+
+function inMachineWindow(now, cfg) {
+  const { startHour, endHour } = machineWindowOf(cfg);
+  const hour = new Date(now + 8 * 60 * 60 * 1000).getUTCHours();
+  return startHour <= endHour ? hour >= startHour && hour < endHour : hour >= startHour || hour < endHour;
+}
+
 function deployWindowOf(cfg) {
   const raw = (cfg && cfg.deployWindow) || {};
   const startHour = Number.isInteger(raw.startHour) ? raw.startHour : 0;
@@ -11109,6 +11144,17 @@ function schedTick(now = Date.now()) {
     return Boolean(target && looksLikeDeploy(target));
   }).length;
   for (const item of machineQueue) {
+    // 机器车道静默窗口（f-251）：默认全天；人设了窗口就只在窗口内派机机活。
+    // 用 break 而不是 continue：窗口外整轮都不该派，别在循环里反复算。
+    if (!inMachineWindow(now, cfg)) {
+      const lastQuietAt = Number((board.sched && board.sched.machineQuietAt) || 0);
+      if (now - lastQuietAt >= 30 * 60 * 1000) {
+        logAction(board, 'scheduler', 'machine-quiet', { window: machineWindowOf(cfg) });
+        if (board.sched) board.sched.machineQuietAt = now;
+        machineDirty = true;
+      }
+      break;
+    }
     // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
     if (!windowOpen) break;
     if (item.lane !== 'auto') continue;
@@ -11587,12 +11633,71 @@ async function actionsRoute(req, res) {
   return sendJson(res, 200, { total: rows.length, rows: rows.slice(-limit).reverse() });
 }
 
+/**
+ * f-249：大方向页的「安静窗口」按钮必须把**原生「自动化任务」也一起停掉**——那是一条独立通道，
+ * 焦点台 enabled=false 挡不住它（每 45 分钟一次的定时唤醒由宿主调度器投递）。
+ *
+ * 宿主 schedule 服务的 edit 契约没有正式文档，所以按「能停就行」试三种形状并留痕：
+ *   {id, action:'pause'|'resume'} → {id, action:'suspend'|'resume'} → {id, active:!paused}
+ * 全失败也不抛：把失败写进 actions（native-paused / native-resumed 里带 failed），
+ * 面板上能看到「哪些方向没停住」，不会静默。
+ */
+async function setNativePaused(paused) {
+  const svc = scheduleService();
+  if (!svc || typeof svc.edit !== 'function') {
+    const board = loadBoard();
+    logAction(board, 'machine', 'native-paused', { ok: false, reason: 'no-schedule-service' });
+    saveBoard(board);
+    return { ok: false, reason: 'no-schedule-service', results: [] };
+  }
+  const board0 = loadBoard();
+  const targets = normalizeDirections(board0.directions).filter((dir) => textOf(dir.nativeScheduleId));
+  const results = [];
+  for (const dir of targets) {
+    const id = textOf(dir.nativeScheduleId);
+    const sessionId = textOf(dir.hostSessionId);
+    const attempts = paused
+      ? [{ id, action: 'pause' }, { id, action: 'suspend' }, { id, active: false }]
+      : [{ id, action: 'resume' }, { id, active: true }];
+    let ok = false;
+    let last = '';
+    for (const payload of attempts) {
+      try {
+        await svc.edit(payload, sessionId || undefined);
+        ok = true;
+        break;
+      } catch (error) {
+        last = String((error && (error.message || error.code)) || error).slice(0, 160);
+      }
+    }
+    results.push({ directionId: dir.id, scheduleId: id, ok, error: ok ? '' : last });
+  }
+  const board = loadBoard();
+  logAction(board, 'machine', paused ? 'native-paused' : 'native-resumed', {
+    ok: results.every((row) => row.ok),
+    count: results.filter((row) => row.ok).length,
+    total: results.length,
+    failed: results.filter((row) => !row.ok).map((row) => `${row.directionId}:${row.error}`),
+  });
+  saveBoard(board);
+  return { ok: results.every((row) => row.ok), count: results.length, results };
+}
+
 async function schedRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   if (req.method === 'GET') {
     const board = loadBoard();
     // 客户端执行 direction 任务时要用到这里的目标会话与标题，所以随队列一起下发。
-    return sendJson(res, 200, { cfg: schedCfg(board), directions: publicDirections(board) });
+    const cfgNow = schedCfg(board);
+    const pending = Array.isArray(board.sched && board.sched.jobs) ? board.sched.jobs.length : 0;
+    return sendJson(res, 200, {
+      cfg: cfgNow,
+      directions: publicDirections(board),
+      // f-250：关门判据——暂停后队列清空才算 drain 完，此时重启/关机不会丢活。
+      queue: { pending, drainReady: cfgNow.enabled === false && pending === 0 },
+      // f-251：机器车道窗口（默认全天）与「此刻是否在窗口内」，面板与 curl 共用。
+      machine: { window: machineWindowOf(cfgNow), inWindow: inMachineWindow(Date.now(), cfgNow) },
+    });
   }
   let body = {};
   try {
@@ -11751,7 +11856,9 @@ async function schedRoute(req, res) {
   };
   logAction(board, 'human', 'sched-config', { enabled: board.sched.enabled, overrides: Object.keys(overrides) });
   saveBoard(board);
-  return sendJson(res, 200, { cfg: schedCfg(board) });
+  // f-249：按「安静窗口」时把各方向的原生定时任务一起停/启（否则它们照旧每 45 分钟叫一次机器）。
+  const native = body.enabled !== undefined ? await setNativePaused(board.sched.enabled === false) : null;
+  return sendJson(res, 200, { cfg: schedCfg(board), native });
 }
 
 /* ------------------------------------------------------------------ */
