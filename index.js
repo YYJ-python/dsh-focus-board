@@ -10002,17 +10002,20 @@ function schedCfg(board) {
   // 只有望月显式设过的才写进 overrides；节奏本身由当期模式推导，别把推出来的数当配置存回去。
   const ov = raw.overrides && typeof raw.overrides === 'object' ? raw.overrides : {};
   const activity = activityState(board);
+  // f-225：总闸从「collab 60 次/小时、最小间隔 1 分钟」收紧。实测机机轮次约 15 次/小时、
+  // 方向约 10 次/小时，60 的上限等于不设防；改成 20 次/小时 + 5 分钟最小间隔，
+  // 让「同一件事刚派完又被叫起来」这类空转先冷却。空闲态比协作态更轻，不是更松。
   const eff =
     activity.mode === 'collab'
-      ? { tickSec: 30, minGapMin: 1, maxPerHour: 60, maxPerTick: 4 }
-      : { tickSec: 60, minGapMin: 2, maxPerHour: 30, maxPerTick: 4 };
+      ? { tickSec: 30, minGapMin: 5, maxPerHour: 20, maxPerTick: 4 }
+      : { tickSec: 60, minGapMin: 8, maxPerHour: 12, maxPerTick: 4 };
   return {
     enabled: raw.enabled !== false,
     cascade: raw.cascade !== false,
     tickSec: Math.max(15, Math.min(7200, Number(ov.tickSec) || eff.tickSec)),
     maxPerTick: Math.max(1, Math.min(20, Number(ov.maxPerTick) || eff.maxPerTick)),
     minGapMin: Math.max(1, Math.min(240, Number(ov.minGapMin) || eff.minGapMin)),
-    maxPerHour: Math.max(1, Math.min(50, Number(ov.maxPerHour) || eff.maxPerHour)),
+    maxPerHour: Math.max(1, Math.min(30, Number(ov.maxPerHour) || eff.maxPerHour)),
     overrides: ov,
     jobs: Array.isArray(raw.jobs) ? raw.jobs : [],
     runs: normalizeRuns(raw.runs),
