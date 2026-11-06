@@ -8568,9 +8568,11 @@ const DIRECTION_MAX_PENDING = 1;
 // 机机车道（lane=auto）：大方向派出来的活由机器自己往下推。
 // 这些上限不是为了省事，是为了「跑飞了能停」：单条最多 6 轮、一天最多 24 轮、
 // 连续两轮没带来新回答就判空转停下，把条目交回人看（但不进人的待办）。
-const AUTO_MAX_ROUNDS = 40;
+// f-236：单条机机活每天最多推 12 轮（原 40）——40 轮 × 6 条方向 ≈ 240 轮/天，是 token 账单的主项。
+const AUTO_MAX_ROUNDS = 12;
 const AUTO_IDLE_STOP = 5;
-const AUTO_PER_DAY = 240;
+// f-236：全机机车道每天最多 60 轮（原 240）。240 轮/天 ≈ 每 6 分钟一轮，远超「有事才跑」。
+const AUTO_PER_DAY = 60;
 // 一条大方向手头积压太多活就不再派新的：不然每 6 小时一轮、每轮 3 条，
 // 队列会越堆越长，机器反而哪条都推不动（背压）。
 const AUTO_ITEMS_PER_DIRECTION = 6;
@@ -10749,7 +10751,9 @@ function schedTick(now = Date.now()) {
   // （2026-11-06 之前实测：j-24/j-25 两条 rejudge 躺了 2 小时多，晨报点名「队列有货却没人执行」）。
   // 判据与客户端一致：direction 24 小时（0 点排的活，人早上打开照样该跑）、其余 30 分钟。
   if (Array.isArray(cfg.jobs) && cfg.jobs.length) {
-    const staleLimitOf = (job) => (job && job.kind === 'direction' ? 24 * 60 * 60 * 1000 : 30 * 60 * 1000);
+    // f-235：非方向 job 的「还能不能发」窗口从 30 分钟收到 10 分钟。提示词是排队那一刻按当时状态写好的，
+    // 排队半小时再发，内容多半已经不合时宜（望月 2026-11-06 的原话）。方向 job 仍留 24 小时（0 点排、早上发的场景）。
+    const staleLimitOf = (job) => (job && job.kind === 'direction' ? 24 * 60 * 60 * 1000 : 10 * 60 * 1000);
     const stale = cfg.jobs.filter((job) => job && now - Number(job.at || 0) > staleLimitOf(job));
     if (stale.length) {
       const keptLive = cfg.jobs.filter((job) => !stale.includes(job));

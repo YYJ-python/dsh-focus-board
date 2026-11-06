@@ -19,8 +19,8 @@ const src = new URL('../index.js', import.meta.url);
 const tmp = new URL('./.tmp/', import.meta.url);
 fs.mkdirSync(tmp, { recursive: true });
 const copy = new URL(`./index-throttle-${Date.now()}.mjs`, tmp);
-fs.writeFileSync(copy, `${fs.readFileSync(src, 'utf8')}\nexport { schedCfg as __cfg };\n`, 'utf8');
-const { __cfg } = await import(copy.href);
+fs.writeFileSync(copy, `${fs.readFileSync(src, 'utf8')}\nexport { schedCfg as __cfg, AUTO_PER_DAY as __perDay, AUTO_MAX_ROUNDS as __maxRounds };\n`, 'utf8');
+const { __cfg, __perDay, __maxRounds } = await import(copy.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -46,6 +46,10 @@ ok(over.minGapMin === 1, 'override 的 minGapMin 仍生效（人显式设置优�
 // 空闲态比协作态更轻
 const idle = __cfg({ sched: {}, items: [], schedIdleHint: true });
 ok(idle.maxPerHour <= collab.maxPerHour, '非协作态不比协作态更松');
+
+// f-236：每日预算与单条轮次上限（token 账单的主项）
+ok(__perDay === 60, `机机车道每天上限 60 轮（实际 ${__perDay}）`);
+ok(__maxRounds === 12, `单条机机活每天最多 12 轮（实际 ${__maxRounds}）`);
 
 fs.rmSync(tmp, { recursive: true, force: true });
 console.log(`\n${pass} passed`);
