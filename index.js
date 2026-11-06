@@ -3375,25 +3375,23 @@ function outlineAction(args) {
  */
 function outlineDriftOf(text) {
   const parsed = parseOutlineSections(text || '');
-  const missingInFile = [
-    ...CREED.filter((c) => !parsed.creed.some((e) => outlineNameKey(e.name) === outlineNameKey(c.name))).map(
-      (c) => `灵魂：${c.name}`,
-    ),
-    ...MAXIMS.filter((m) => !parsed.maxims.some((e) => outlineNameKey(e.name) === outlineNameKey(m.name))).map(
-      (m) => `格言：${m.name}`,
-    ),
-  ];
+  // 结构已经统一成「信条」一节（灵魂/格言是历史别名），所以这里按**名字集合**比，
+  // 不再按 creed / maxims 两段分别比 —— 否则信条-only 的文件会被误报成「整段都缺」。
+  const present = [...parsed.creed, ...parsed.maxims];
+  const missingInFile = [...CREED, ...MAXIMS]
+    .filter((entry) => !present.some((row) => outlineNameKey(row.name) === outlineNameKey(entry.name)))
+    .map((entry) => entry.name);
   const fallbackSections = [];
-  if (!parsed.creed.length) fallbackSections.push('creed');
-  if (!parsed.maxims.length) fallbackSections.push('maxims');
+  if (!present.length) fallbackSections.push('creed');
   return {
-    fromFile: parsed.creed.length > 0 || parsed.maxims.length > 0 || parsed.mottos.length > 0,
+    fromFile: present.length > 0 || parsed.mottos.length > 0,
     fallbackSections,
     missingInFile,
     counts: {
-      creed: parsed.creed.length || CREED.length,
-      maxims: parsed.maxims.length || MAXIMS.length,
+      creed: parsed.creed.length,
+      maxims: parsed.maxims.length,
       mottos: parsed.mottos.length,
+      total: present.length || CREED.length + MAXIMS.length,
     },
   };
 }
@@ -3998,6 +3996,15 @@ function machinePrompt(item) {
   const next = textOf(item.next);
   lines.push(next ? `下一步：${next}` : '下一步：先 focus list 核对账本，再决定下一步。');
   if (Number(item.rounds || 0) > 0) lines.push(`这是自动持续推进的第 ${Number(item.rounds) + 1} 轮。`);
+  // f-190：收口三选一。以前这条只写在「方向派活」的提示词里（MACHINE 规则 5），单条续跑时
+  // 不出现 —— 结果 f-183 第 1 轮就写清「绕不过：需授权」，之后 4 轮只复述 note、不把状态改
+  // 成 blocked，白烧到 auto-idle-stop 打停，还留下「可能它认为做完了但没 close」的错误提示。
+  lines.push(
+    '收口（本轮结束前必须做到，三选一）：① 继续 —— 状态不动，只把进展追加进 note；' +
+      '② 停下 —— `focus update status=blocked`，把「绕不过什么、等哪个条件」写进 stallNote 与 next；' +
+      '③ 收尾 —— `focus close` 写 conclusion + artifact。' +
+      '**只写 note 不改状态 = 空转，会被计入 idle，连续 5 轮自动停掉。**',
+  );
   // 以前这里还列了 5 条「本轮交付要求」，其实只是复述已经注入的规则（RULES 2/3/5/11）。
   // 重复的话不会让人更听话，只会让提示词更长、更像模板 —— 删掉（望月 2026-11-04）。
   return lines.join('\n');
