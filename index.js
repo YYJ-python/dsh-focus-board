@@ -2242,6 +2242,7 @@ function openAction(board, args, sessionId, now) {
 function updateAction(board, args, now) {
   const item = findItem(board, args.id);
   if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}，先用 focus list 看现有 id。` };
+  const prevStatus = item.status;
   const status = textOf(args.status);
   if (status) {
     if (!ALL_STATUSES.has(status) || status === 'done' || status === 'dropped') {
@@ -2307,6 +2308,15 @@ function updateAction(board, args, now) {
   touch(item);
   // 机机条目：任何一次 update 之后都按机器车道的规矩收敛（不建选择题 / 不挂等授权 / 不进待定）。
   enforceMachineLane(item);
+  // f-139：把停住的机器条目重新打开时同步清 idle 代次，否则下一轮又被 auto-idle-stop 打回。
+  if (
+    item.lane === 'auto' &&
+    (item.status === 'open' || item.status === 'doing') &&
+    prevStatus !== 'open' &&
+    prevStatus !== 'doing'
+  ) {
+    rearmMachineRun(board, item, now, { reason: 'manual-reopen' });
+  }
   saveBoard(board);
   // 声明了授权项却不在台账里 → 先补一条，卡片里才有东西可改。
   if (args.grant !== undefined) {
@@ -4089,12 +4099,22 @@ async function itemRoute(req, res) {
     while (roundLog.length > 6) roundLog.shift();
     item.roundLog = roundLog;
   } else if (status && ALL_STATUSES.has(status)) {
+    const prevStatus = item.status;
     // 从「已收尾」重开：结论留着会让人以为已经做完，动之前先清空。
     if ((item.status === 'done' || item.status === 'dropped') && (status === 'open' || status === 'doing')) {
       item.reopenedFrom = item.status;
       item.conclusion = '';
     }
     item.status = status;
+    // f-139：面板上重开机器条目同样要清 idle 代次（同一个坑的两条入口）。
+    if (
+      item.lane === 'auto' &&
+      (status === 'open' || status === 'doing') &&
+      prevStatus !== 'open' &&
+      prevStatus !== 'doing'
+    ) {
+      rearmMachineRun(board, item, Date.now(), { reason: 'panel-reopen' });
+    }
   }
   const next = textOf(body.next);
   if (next) item.next = next.slice(0, 400);
@@ -7508,6 +7528,36 @@ const SCAN_EVERY_MS = 5 * 60 * 1000;
 const AUTO_REVIVE_MAX = 2;
 
 /**
+ * 机机条目「重新武装」：把上一轮的 idle 代次清零，让下一次调度真的再发得出去。
+ *
+ * 为什么需要（f-139）：手动把 blocked 改回 open 时若不清这些值，schedTick 会按旧代次
+ * 立刻判「又空转一轮」，5 轮后再被打回 blocked —— 阻塞原因已经修好也救不回来。
+ * 四个值缺一不可（历史见 reviveIdleStoppedItems）；revive 路径额外计 revives 封顶，
+ * 手动重开不算 revive，不消耗那个额度。
+ */
+function rearmMachineRun(board, item, now = Date.now(), opts = {}) {
+  if (!item || item.lane !== 'auto') return false;
+  const sched = board.sched && typeof board.sched === "object" ? board.sched : {};
+  const runs = sched.runs && typeof sched.runs === "object" ? { ...sched.runs } : {};
+  const run = runs[item.id] && typeof runs[item.id] === "object" ? runs[item.id] : {};
+  runs[item.id] = {
+    ...run,
+    autoIdle: 0,
+    autoGeneration: 0,
+    autoRounds: 0,
+    autoNextAt: 0,
+    autoStuck: "",
+    rearmedAt: now,
+    rearmReason: textOf(opts.reason).slice(0, 80),
+    revivedFrom: textOf(opts.from) || textOf(run.revivedFrom),
+  };
+  if (opts.revive) item.revives = Number(item.revives || 0) + 1;
+  item.rearmedAt = now;
+  board.sched = { ...sched, runs };
+  return true;
+}
+
+/**
  * 机机复活：把「因 idle 停住」的机器条目重新武装一轮。
  *
  * 为什么需要：schedTick 对 blocked 直接 continue，而 idle 闸门用 generation 判断
@@ -7525,7 +7575,7 @@ const AUTO_REVIVE_MAX = 2;
 function reviveIdleStoppedItems(board, directionId, now = Date.now()) {
   const wanted = textOf(directionId);
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
-  const runs = sched.runs && typeof sched.runs === 'object' ? { ...sched.runs } : {};
+  const runs = sched.runs && typeof sched.runs === 'object' ? sched.runs : {};
   const items = Array.isArray(board.items) ? board.items : [];
   const revived = [];
   for (const item of items) {
@@ -7537,27 +7587,20 @@ function reviveIdleStoppedItems(board, directionId, now = Date.now()) {
     if (Number(item.revives || 0) >= AUTO_REVIVE_MAX) continue;
     const before = textOf(item.next);
     item.status = 'open';
-    item.revives = Number(item.revives || 0) + 1;
     item.revivedAt = now;
     item.updatedAt = now;
     const note =
       `方向 ${wanted || '—'} 又起了一轮，上一轮停在 idle：先按现状重新评估（该做 / 已做完 / 绕不过什么），再决定继续或收尾。` +
       `${before ? `原下一步：${before}` : ''}`;
     item.next = note.slice(0, 400);
-    runs[item.id] = {
-      ...run,
-      autoIdle: 0,
-      autoGeneration: 0,
-      autoRounds: 0,
-      autoNextAt: 0,
-      autoStuck: '',
-      revivedAt: now,
-      revivedFrom: textOf(run.lastResult) || '',
-    };
+    rearmMachineRun(board, item, now, {
+      revive: true,
+      reason: `direction:${wanted || '-'}`,
+      from: textOf(run.lastResult) || '',
+    });
     revived.push(item.id);
   }
   if (!revived.length) return revived;
-  board.sched = { ...sched, runs };
   logAction(board, 'scheduler', 'auto-revived', { directionId: wanted, items: revived, max: AUTO_REVIVE_MAX });
   return revived;
 }
