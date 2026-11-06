@@ -3185,13 +3185,16 @@ function useBoard() {
         setText(next.text || '');
       };
 
-      const creed = (data && Array.isArray(data.creed) ? data.creed : []);
-      const maxims = (data && Array.isArray(data.maxims) ? data.maxims : []);
+      // 信条：一份扁平清单，不分「灵魂 / 格言 / 名言」三档（2026-11-06 望月：
+      // 他加的那些话没有分级意图，分级是面板自己加的戏）。
+      const sayings = [
+        ...(data && Array.isArray(data.creed) ? data.creed.map((e) => ({ name: e.name, line: e.line, judge: e.judge })) : []),
+        ...(data && Array.isArray(data.maxims) ? data.maxims.map((e) => ({ name: e.name, line: e.line, judge: '' })) : []),
+      ];
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-        // 灵魂：三条哲理排在第一位。它们不是说明文字，是这面板做判断的依据。
-        creed.length
+        sayings.length
           ? h(
               'div',
               {
@@ -3208,52 +3211,25 @@ function useBoard() {
               h(
                 'div',
                 { style: { fontWeight: 600, color: 'var(--dsw-alias-brand-primary)' } },
-                '焦点台灵魂（驱动每一条判断）',
+                `信条（${sayings.length} 条 · 不分级 · 每轮都过一遍）`,
               ),
-              ...creed.map((entry, index) =>
+              ...sayings.map((entry, index) =>
                 h(
                   'div',
-                  { key: `creed-${index}`, style: { lineHeight: '20px' } },
+                  { key: `saying-${index}`, style: { lineHeight: '20px' } },
                   h('span', { style: { fontWeight: 600 } }, `${index + 1}. ${entry.name}：`),
                   h('span', null, entry.line),
-                  h(
-                    'span',
-                    { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
-                    `判据：${entry.judge}`,
-                  ),
+                  entry.judge
+                    ? h(
+                        'span',
+                        { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
+                        `判据：${entry.judge}`,
+                      )
+                    : null,
                 ),
               ),
             )
-          : null,
-        maxims.length
-          ? h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                  padding: '10px 12px',
-                  borderRadius: 10,
-                  border: '1px solid var(--dsw-alias-border-l1)',
-                },
-              },
-              h(
-                'div',
-                { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)' } },
-                '格言（判断歪了就看这几句）',
-              ),
-              ...maxims.map((entry, index) =>
-                h(
-                  'div',
-                  { key: `maxim-${index}`, style: { lineHeight: '20px', fontSize: 13 } },
-                  h('span', { style: { fontWeight: 600 } }, `${entry.name}：`),
-                  h('span', null, entry.line),
-                ),
-              ),
-            )
-          : null,
-        data && data.drift && (!data.drift.fromFile || (data.drift.missingInFile || []).length)
+          : null,        data && data.drift && (!data.drift.fromFile || (data.drift.missingInFile || []).length)
           ? h(
               'div',
               {
@@ -3272,7 +3248,7 @@ function useBoard() {
         h(
           'div',
           { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' } },
-          '上面是灵魂与格言；下面是它的落地依据（目标 / 原则 / 禁区 / 当前阶段 / 成功标准）。这份大纲是机器级的：服务整个 DSH，换工作区也是同一份，与各仓的 AI_GUARD 无关。',
+          '上面是信条（不分级）；下面是它的落地依据（目标 / 原则 / 禁区 / 当前阶段 / 成功标准）。这份大纲是机器级的：服务整个 DSH，换工作区也是同一份，与各仓的 AI_GUARD 无关。',
         ),
         h(
           'div',
@@ -3293,8 +3269,8 @@ function useBoard() {
           h(
             'select',
             { value: appendSection, onChange: (event) => setAppendSection(event.target.value), style: pickStyle },
-            h('option', { value: 'maxim' }, '格言'),
-            h('option', { value: 'creed' }, '灵魂'),
+            h('option', { value: 'maxim' }, '信条（续）'),
+            h('option', { value: 'creed' }, '信条'),
           ),
           h('input', {
             value: appendName,
