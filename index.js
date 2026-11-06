@@ -9899,6 +9899,42 @@ function schedTick(now = Date.now()) {
       saveBoard(board);
       logAction(loadBoard(), 'machine', 'machine-sessions-bootstrapped', { added });
     }
+    // 亡羊补牢（2026-11-06）：登记表之前不存在，人的对话被当成机机会话改过名。
+    // 原名没法从宿主反查（rename 覆盖了），所以退回**人自己的话**（条目 intent 优先），
+    // 至少让人一眼认回来；并且从命名表里摘掉，今后不再动它。
+    if (!sched.humanSessionsRestored && pluginCtx) {
+      const controller = typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+      const labels = sched.sessionLabels && typeof sched.sessionLabels === 'object' ? sched.sessionLabels : {};
+      const machine = sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {};
+      const byItem = new Map(
+        (board.items || [])
+          .filter((item) => textOf(item.sessionId) && labels[textOf(item.sessionId)])
+          .map((item) => [textOf(item.sessionId), item]),
+      );
+      const restored = [];
+      for (const sid of Object.keys(labels)) {
+        if (machine[sid]) continue;
+        const item = byItem.get(sid);
+        const title = textOf(item && (item.intent || item.title)).slice(0, 80);
+        if (controller && typeof controller.rename === 'function' && title) {
+          Promise.resolve()
+            .then(() => controller.rename({ sessionId: sid, title }))
+            .then(() => {
+              logAction(loadBoard(), 'machine', 'human-session-title-restored', { sessionId: sid, title });
+            })
+            .catch(() => {});
+        }
+        delete labels[sid];
+        restored.push(sid);
+      }
+      board.sched = {
+        ...(board.sched && typeof board.sched === 'object' ? board.sched : sched),
+        sessionLabels: labels,
+        humanSessionsRestored: true,
+      };
+      saveBoard(board);
+      logAction(loadBoard(), 'machine', 'human-sessions-untouched', { count: restored.length });
+    }
   }
 
   if (directionAutoTune(board, now)) saveBoard(board);
