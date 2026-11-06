@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+/**
+ * 焦点台调度体检（只读）。
+ *
+ * 为什么有这个：d-2 每轮都要「读调度日志与面板数据，找空转 / 漏判 / 拥堵 / 撞车」，
+ * 以前每轮都靠人肉 grep board.json 数条数，既慢又容易数错（f-129 就是这么发现的）。
+ * 现在一条命令给结论，谁接手都先跑它，不用再重新推导。
+ *
+ * 用法：
+ *   node scripts/sched-report.mjs            # 人看的摘要
+ *   node scripts/sched-report.mjs --json     # 给机器/断言用的原始统计
+ *   node scripts/sched-report.mjs --home D:\tmp\dsh-home   # 指定 DSH_HOME（默认读环境变量或 ~/.dsh）
+ *
+ * 它只读账本，不写任何东西；对 board.json 的结构只做「有就统计、没有就跳过」的宽容处理。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const wantJson = args.includes('--json');
+const homeFlag = args.indexOf('--home');
+const home =
+  (homeFlag >= 0 && args[homeFlag + 1]) || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+const boardFile = path.join(home, 'focus-board', 'board.json');
+
+const HOUR = 3600 * 1000;
+const DAY = 24 * HOUR;
+const now = Date.now();
+
+function readBoard() {
+  const raw = fs.readFileSync(boardFile, 'utf8');
+  return { board: JSON.parse(raw), bytes: Buffer.byteLength(raw) };
+}
+
+function fmtAgo(ms) {
+  if (!ms) return '—';
+  const delta = now - ms;
+  if (delta < 0) return `+${Math.round(-delta / 60000)} 分钟（未来）`;
+  if (delta < HOUR) return `${Math.round(delta / 60000)} 分钟前`;
+  if (delta < DAY) return `${(delta / HOUR).toFixed(1)} 小时前`;
+  return `${(delta / DAY).toFixed(1)} 天前`;
+}
+
+function main() {
+  let loaded;
+  try {
+    loaded = readBoard();
+  } catch (error) {
+    console.error(`读不到账本：${boardFile}\n${error && error.message ? error.message : error}`);
+    process.exitCode = 2;
+    return;
+  }
+  const { board, bytes } = loaded;
+  const actions = Array.isArray(board.actions) ? board.actions : [];
+  const items = Array.isArray(board.items) ? board.items : [];
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const byType = new Map();
+  for (const entry of actions) {
+    const type = entry && typeof entry.type === 'string' ? entry.type : '?';
+    byType.set(type, (byType.get(type) || 0) + 1);
+  }
+  const count = (type) => byType.get(type) || 0;
+
+  // 心跳占比：tick 是不是把日志窗口吃掉了
+  const tickRows = actions.filter((entry) => entry && entry.type === 'tick');
+  const heartbeat = tickRows.filter((entry) => entry && entry.tickHeartbeat === true).length;
+
+  // 空转：idle-stop 残留 + 每条被停了多久
+  const idleStop = new Map();
+  for (const entry of actions) {
+    if (!entry || entry.type !== 'auto-idle-stop' || !entry.itemId) continue;
+    const prev = idleStop.get(entry.itemId) || { count: 0, idle: 0, lastAt: 0 };
+    idleStop.set(entry.itemId, {
+      count: prev.count + 1,
+      idle: Math.max(prev.idle, Number(entry.idle || 0)),
+      lastAt: Math.max(prev.lastAt, Number(entry.at || 0)),
+    });
+  }
+
+  // 机机车道
+  const machine = items.filter((entry) => entry && entry.lane === 'auto');
+  const machineByStatus = {};
+  for (const entry of machine) {
+    const key = String(entry.status || '?');
+    machineByStatus[key] = (machineByStatus[key] || 0) + 1;
+  }
+
+  // 队列：谁在排、最老多久
+  const jobs = Array.isArray(sched.jobs) ? sched.jobs : [];
+  const oldestJob = jobs.reduce(
+    (oldest, job) => (!oldest || Number(job.at || 0) < Number(oldest.at || 0) ? job : oldest),
+    null,
+  );
+
+  // 死会话嫌疑：seen 里的 at 已经很久没动（auto 条目还在 awaiting 的话很难推进）
+  const seen = sched.seen && typeof sched.seen === 'object' ? sched.seen : {};
+  const staleSeen = [];
+  for (const entry of items) {
+    if (!entry || entry.lane !== 'auto') continue;
+    const mark = seen[entry.id];
+    const at = Number((mark && mark.at) || 0);
+    if (!at || now - at < 6 * HOUR) continue;
+    staleSeen.push({ id: entry.id, seq: Number((mark && mark.seq) || 0), at, status: entry.status });
+  }
+
+  const stats = {
+    home,
+    boardFile,
+    bytes,
+    actions: actions.length,
+    byType: Object.fromEntries([...byType.entries()].sort((a, b) => b[1] - a[1])),
+    tick: { total: tickRows.length, heartbeat, share: actions.length ? tickRows.length / actions.length : 0 },
+    idleStop: [...idleStop.entries()]
+      .map(([id, value]) => ({ id, ...value }))
+      .sort((a, b) => b.count - a.count),
+    machine: { total: machine.length, byStatus: machineByStatus },
+    jobs: jobs.map((job) => ({ id: job.id, kind: job.kind, at: Number(job.at || 0), executor: job.executor || '' })),
+    oldestJob: oldestJob ? { id: oldestJob.id, kind: oldestJob.kind, at: Number(oldestJob.at || 0) } : null,
+    staleSeen,
+    autoDay: sched.autoDay || null,
+    mode: sched.mode || '',
+    lastTickAt: Number(sched.lastTick || 0),
+  };
+
+  if (wantJson) {
+    console.log(JSON.stringify(stats, null, 2));
+    return;
+  }
+
+  const pct = (value) => `${(value * 100).toFixed(0)}%`;
+  const lines = [];
+  lines.push(`焦点台调度体检 · ${new Date(now).toLocaleString('zh-CN')}`);
+  lines.push(`账本 ${boardFile}（${(bytes / 1024).toFixed(0)} KB）· 模式 ${stats.mode || '?'} · 上次盘点 ${fmtAgo(stats.lastTickAt)}`);
+  lines.push(
+    `动作 ${actions.length} 条｜tick ${tickRows.length}（${pct(stats.tick.share)}，其中心跳保底 ${heartbeat}）` +
+      (tickRows.length / Math.max(1, actions.length) > 0.15 ? '  ← 偏多，日志窗口被心跳吃掉' : ''),
+  );
+  if (idleStop.length) {
+    const rows = [...idleStop.entries()]
+      .map(([id, value]) => ({ id, ...value }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+    lines.push(`空转残留 ${rows.reduce((sum, row) => sum + row.count, 0)} 条：${rows.map((row) => `${row.id}×${row.count}(idle 到 ${row.idle})`).join('、')}`);
+  } else {
+    lines.push('空转残留 0 条');
+  }
+  lines.push(
+    `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
+      (stats.autoDay ? `  · 今日已排 ${Number(stats.autoDay.count || 0)} 轮（${stats.autoDay.day || '?'}）` : ''),
+  );
+  lines.push(
+    jobs.length
+      ? `队列 ${jobs.length} 条，最老 ${oldestJob.kind}:${oldestJob.id} 排于 ${fmtAgo(Number(oldestJob.at || 0))}`
+      : '队列空',
+  );
+  if (staleSeen.length) {
+    lines.push(
+      `死会话嫌疑 ${staleSeen.length} 条（seen.at 超 6 小时没动）：${staleSeen
+        .slice(0, 6)
+        .map((row) => `${row.id}(seq ${row.seq}, ${fmtAgo(row.at)})`)
+        .join('、')}`,
+    );
+  }
+  const interesting = ['direction-queued', 'direction-done', 'auto-revived', 'auto-stuck', 'host-auto-scheduled', 'job-stale', 'auto-rehomed'];
+  const present = interesting.filter((type) => byType.has(type));
+  lines.push(`真信号：${present.length ? present.map((type) => `${type}×${count(type)}`).join('、') : '窗口里一条都没有——先看窗口是不是太短'}`);
+  console.log(lines.join('\n'));
+}
+
+main();

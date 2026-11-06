@@ -1,0 +1,298 @@
+{
+  "home": "C:\\Users\\tieshou\\.dsh",
+  "boardFile": "C:\\Users\\tieshou\\.dsh\\focus-board\\board.json",
+  "bytes": 1243127,
+  "actions": 1200,
+  "byType": {
+    "tick": 883,
+    "intake": 78,
+    "auto-queued": 55,
+    "auto-scheduled": 50,
+    "auto-maintain": 30,
+    "lesson-add": 21,
+    "rejudge": 20,
+    "auto-done": 14,
+    "auto-idle-stop": 7,
+    "followup-queued": 6,
+    "mode-change": 4,
+    "direction-discover-queued": 4,
+    "discover-scheduled": 4,
+    "job-dropped": 3,
+    "direction-queued": 3,
+    "direction-scheduled": 3,
+    "auto-revived": 3,
+    "gitee-audit": 2,
+    "toolbox-add": 2,
+    "item-session-rehome": 2,
+    "downstream-rejudge": 1,
+    "sched-config": 1,
+    "auto-stuck": 1,
+    "dependency-boost": 1,
+    "lesson-update": 1,
+    "direction-session-rebuild": 1
+  },
+  "tick": {
+    "total": 883,
+    "heartbeat": 0,
+    "share": 0.7358333333333333
+  },
+  "idleStop": [
+    {
+      "id": "f-101",
+      "count": 2,
+      "idle": 2,
+      "lastAt": 1793873542308
+    },
+    {
+      "id": "f-54",
+      "count": 2,
+      "idle": 5,
+      "lastAt": 1793898102902
+    },
+    {
+      "id": "f-123",
+      "count": 1,
+      "idle": 5,
+      "lastAt": 1793895017458
+    },
+    {
+      "id": "f-53",
+      "count": 1,
+      "idle": 5,
+      "lastAt": 1793896602688
+    },
+    {
+      "id": "f-52",
+      "count": 1,
+      "idle": 5,
+      "lastAt": 1793899723113
+    }
+  ],
+  "machine": {
+    "total": 52,
+    "byStatus": {
+      "blocked": 13,
+      "done": 29,
+      "dropped": 7,
+      "open": 2,
+      "doing": 1
+    }
+  },
+  "jobs": [],
+  "oldestJob": null,
+  "staleSeen": [
+    {
+      "id": "f-6",
+      "seq": 16905,
+      "at": 1793892718016,
+      "status": "blocked"
+    },
+    {
+      "id": "f-48",
+      "seq": 1422,
+      "at": 1793894873761,
+      "status": "blocked"
+    },
+    {
+      "id": "f-49",
+      "seq": 1422,
+      "at": 1793894873761,
+      "status": "blocked"
+    },
+    {
+      "id": "f-50",
+      "seq": 1422,
+      "at": 1793894873761,
+      "status": "blocked"
+    },
+    {
+      "id": "f-51",
+      "seq": 300,
+      "at": 1793810108396,
+      "status": "done"
+    },
+    {
+      "id": "f-52",
+      "seq": 300,
+      "at": 1793810108396,
+      "status": "blocked"
+    },
+    {
+      "id": "f-53",
+      "seq": 300,
+      "at": 1793810108396,
+      "status": "blocked"
+    },
+    {
+      "id": "f-54",
+      "seq": 1144,
+      "at": 1793853752624,
+      "status": "blocked"
+    },
+    {
+      "id": "f-55",
+      "seq": 1144,
+      "at": 1793853752624,
+      "status": "blocked"
+    },
+    {
+      "id": "f-60",
+      "seq": 691,
+      "at": 1793852062923,
+      "status": "done"
+    },
+    {
+      "id": "f-64",
+      "seq": 516,
+      "at": 1793856501959,
+      "status": "done"
+    },
+    {
+      "id": "f-65",
+      "seq": 20779,
+      "at": 1793845712387,
+      "status": "done"
+    },
+    {
+      "id": "f-67",
+      "seq": 12962,
+      "at": 1793845820105,
+      "status": "done"
+    },
+    {
+      "id": "f-76",
+      "seq": 803,
+      "at": 1793895174250,
+      "status": "blocked"
+    },
+    {
+      "id": "f-79",
+      "seq": 1530,
+      "at": 1793857795665,
+      "status": "open"
+    },
+    {
+      "id": "f-81",
+      "seq": 1349,
+      "at": 1793857187138,
+      "status": "done"
+    },
+    {
+      "id": "f-83",
+      "seq": 1439,
+      "at": 1793857667755,
+      "status": "dropped"
+    },
+    {
+      "id": "f-93",
+      "seq": 24956,
+      "at": 1793866426090,
+      "status": "done"
+    },
+    {
+      "id": "f-94",
+      "seq": 25147,
+      "at": 1793866642292,
+      "status": "done"
+    },
+    {
+      "id": "f-95",
+      "seq": 25147,
+      "at": 1793866642292,
+      "status": "done"
+    },
+    {
+      "id": "f-97",
+      "seq": 25672,
+      "at": 1793867174167,
+      "status": "done"
+    },
+    {
+      "id": "f-101",
+      "seq": 15540,
+      "at": 1793872944646,
+      "status": "done"
+    },
+    {
+      "id": "f-103",
+      "seq": 25779,
+      "at": 1793868927402,
+      "status": "done"
+    },
+    {
+      "id": "f-104",
+      "seq": 26019,
+      "at": 1793869224060,
+      "status": "done"
+    },
+    {
+      "id": "f-106",
+      "seq": 30949,
+      "at": 1793895948139,
+      "status": "blocked"
+    },
+    {
+      "id": "f-112",
+      "seq": 869,
+      "at": 1793884738295,
+      "status": "done"
+    },
+    {
+      "id": "f-115",
+      "seq": 819,
+      "at": 1793882937345,
+      "status": "done"
+    },
+    {
+      "id": "f-117",
+      "seq": 16625,
+      "at": 1793891889120,
+      "status": "done"
+    },
+    {
+      "id": "f-118",
+      "seq": 869,
+      "at": 1793884738295,
+      "status": "dropped"
+    },
+    {
+      "id": "f-120",
+      "seq": 1299,
+      "at": 1793894894655,
+      "status": "done"
+    },
+    {
+      "id": "f-121",
+      "seq": 1299,
+      "at": 1793894894655,
+      "status": "done"
+    },
+    {
+      "id": "f-122",
+      "seq": 1105,
+      "at": 1793894752815,
+      "status": "done"
+    },
+    {
+      "id": "f-123",
+      "seq": 803,
+      "at": 1793895174250,
+      "status": "blocked"
+    },
+    {
+      "id": "f-131",
+      "seq": 326,
+      "at": 1793895730529,
+      "status": "done"
+    },
+    {
+      "id": "f-133",
+      "seq": 1018,
+      "at": 1793910738817,
+      "status": "done"
+    }
+  ],
+  "autoDay": null,
+  "mode": "collab",
+  "lastTickAt": 1793932326407
+}
