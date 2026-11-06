@@ -1778,43 +1778,19 @@ async function ensureNativeDirection(dirId) {
   if (dir.nativeScheduleId && textOf(dir.nativeTiming) === timingKey) {
     return { ok: true, skipped: 'already', id: dir.nativeScheduleId };
   }
-  if (dir.nativeScheduleId) {
+  // 旧任务先记下、**不要先删**：2026-11-06 实测「先删后建、建失败（invalid_rule）」会把方向的
+  // 原生任务直接弄丢（d-9 就这么丢的），之后只能退回进程内调度 —— 应用一关就再也不跑。
+  // 建成新的再删旧的，最坏只是短暂两条同时存在（同名清扫也会兜底）。
+  const oldId = textOf(dir.nativeScheduleId);
+  let oldOwner = textOf(dir.hostSessionId);
+  if (oldId && typeof svc.catalog === 'function') {
     try {
-      // delete 的请求体要同时带 sessionId 与 id（只给 id 会 schedule_not_found，旧任务删不掉 →
-      // 旧节奏继续按时触发，等于留下一条幽灵任务）。2026-11-05 实测：d-8 的 daily 任务就是这样残留的。
-      if (svc && typeof svc.delete === 'function') {
-        // 用 catalog 把这条任务真正的 sessionId 取回来（宿主会话可能是新建的，dir 上不一定记着），
-        // 否则 delete 会 schedule_not_found，旧节奏留下幽灵任务继续按时触发。
-        let ownerSession = textOf(dir.hostSessionId);
-        try {
-          if (typeof svc.catalog === 'function') {
-            const rows = await svc.catalog();
-            const rec = (Array.isArray(rows) ? rows : []).find((row) => textOf(row && row.id) === dir.nativeScheduleId);
-            if (rec && textOf(rec.sessionId)) ownerSession = textOf(rec.sessionId);
-          }
-        } catch {
-          /* 拿不到就用 dir 上的 */
-        }
-        await svc.delete({ sessionId: ownerSession, id: dir.nativeScheduleId });
-      }
-      logAction(loadBoard(), 'machine', 'direction-native-reschedule', {
-        directionId: dirId,
-        oldScheduleId: dir.nativeScheduleId,
-        reason: '时间表变了',
-      });
+      const rows = await svc.catalog();
+      const rec = (Array.isArray(rows) ? rows : []).find((row) => textOf(row && row.id) === oldId);
+      if (rec && textOf(rec.sessionId)) oldOwner = textOf(rec.sessionId);
     } catch {
-      /* 删不掉就继续建新的，最多留一条多余的，后面对账会清 */
+      /* 拿不到就用 dir 上的 */
     }
-    const board0 = loadBoard();
-    const dirs0 = normalizeDirections(board0.directions);
-    const t0 = dirs0.find((entry) => entry.id === dirId);
-    if (t0) {
-      t0.nativeScheduleId = '';
-      t0.nativeTiming = '';
-      board0.directions = dirs0;
-      saveBoard(board0);
-    }
-    dir.nativeScheduleId = '';
   }
   const check = workspaceCheck(dir.cwd);
   if (!check.ok) return { ok: false, reason: `cwd:${check.reason}` };
@@ -1842,6 +1818,19 @@ async function ensureNativeDirection(dirId) {
     target.updatedAt = Date.now();
     board.directions = fresh;
     saveBoard(board);
+  }
+  // 新任务已经建成并落盘 → 现在才删旧的（顺序反过来会在建失败时把方向的原生任务弄丢）。
+  if (oldId && oldId !== textOf(record && record.id) && typeof svc.delete === 'function') {
+    try {
+      await svc.delete({ sessionId: oldOwner, id: oldId });
+      logAction(loadBoard(), 'machine', 'direction-native-reschedule', {
+        directionId: dirId,
+        oldScheduleId: oldId,
+        reason: '时间表变了（建成新的再删旧的）',
+      });
+    } catch {
+      /* 删不掉就留给下面的同名清扫 */
+    }
   }
   // 扫一遍同名任务：历史上改时间表会留下「幽灵」（旧节奏继续按时触发）。
   // 只保留刚建的那条，其余按 title 前缀 `方向 d-X：` 全删掉。

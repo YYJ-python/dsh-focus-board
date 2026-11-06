@@ -121,5 +121,33 @@ ok(
   (after.actions || []).some((a) => a && a.type === 'direction-native-reschedule' && a.directionId === 'd-9'),
 );
 
+// ---- 反面：建新任务失败时必须保住旧任务（2026-11-06 d-9 就是这样把原生任务弄丢的）----
+const board2 = __load();
+board2.directions = __norm([dir({ nativeTiming: wantDaily })]);
+__save(board2);
+const calls2 = [];
+const svc2 = {
+  catalog: async () => [{ id: 's1', sessionId: 'sess', title: '方向 d-9：焦点台灵魂与大纲自治' }],
+  delete: async (req) => {
+    calls2.push(['delete', __text(req && req.id)]);
+    return { ok: true };
+  },
+  create: async () => {
+    throw Object.assign(new Error('invalid_rule'), { code: 'invalid_rule' });
+  },
+};
+__setCtx({ get: (key) => (key === 'schedule' ? svc2 : null) });
+const r2 = await __reconcile();
+const after2 = __norm(__load().directions).find((entry) => entry.id === 'd-9');
+const lastAct = (__load().actions || []).filter((a) => a && a.type === 'direction-native-reschedule').pop() || {};
+ok('建失败：reconcile 仍报出漂移（不吞掉）', Boolean(r2 && r2.drift && r2.drift.length === 1), JSON.stringify(r2));
+ok('建失败：没有删旧任务', !calls2.some((c) => c[0] === 'delete' && c[1] === 's1'), JSON.stringify(calls2));
+ok('建失败：nativeScheduleId 仍是旧的 s1', Boolean(after2 && after2.nativeScheduleId === 's1'), after2 && after2.nativeScheduleId);
+ok(
+  '建失败：动作日志记 ok=false + 原因',
+  lastAct.ok === false && String(lastAct.detail || '').includes('invalid_rule'),
+  JSON.stringify(lastAct),
+);
+
 console.log(`\n${fail ? '✗' : '✓'} native-cadence：${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
