@@ -182,7 +182,10 @@ function loadBoard() {
 // 会话命名是「只加不改」的旁路数据：本条会话的名字一旦记下，别的代码路径拿旧快照
 // saveBoard 时不该把它抹掉（2026-11-06 实测：改名成功、动作也记了，但紧接着的
 // saveBoard(board) 带的是没有 labels 的旧 board，落盘后像「什么都没发生」）。
-const BOARD_MERGE_KEYS = ['sessionLabels', 'machineSessions'];
+// subagents 也是「只加不改」的增长型旁路：并发/陈旧快照 saveBoard 会把刚派出的子代理抹掉
+// （2026-11-06 实测：并行派 s-f-201-2/-3 后，台账里只剩 s-f-201-1）。
+// 这里并回按 id 合并，memo 优先，避免结果写入被旧快照覆盖。
+const BOARD_MERGE_KEYS = ['sessionLabels', 'machineSessions', 'subagents'];
 
 /**
  * 「这条会话是谁开的」——决定焦点台有没有资格改它的标题。
