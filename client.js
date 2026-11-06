@@ -2884,6 +2884,7 @@ function useBoard() {
             ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `在等：${item.stall.note}`)
             : null,
           item.next ? h('div', { style: { fontSize: 12, lineHeight: '18px' } }, `下一步：${item.next}`) : null,
+        h(SubagentStrip, { list: item.subagents }),
           busy
             ? h(
                 'div',

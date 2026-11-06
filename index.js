@@ -4611,6 +4611,8 @@ function panelPayload() {
         reviewChanged: state.changed.slice(0, 3),
         reviewedAt: Number((item.review && item.review.at) || 0),
         sessionId: item.sessionId || '',
+        // 这条活派了几路子代理、各到哪一步（面板卡片上直接可见）。
+        subagents: subagentsOf(item),
         // 主焦点没有自己的对话上下文：默认发到「最近一次提到它的那个子焦点」的会话。
         sendSessionId: newestChild && newestChild.sessionId ? newestChild.sessionId : item.sessionId || '',
         parentId: item.parentId || '',
