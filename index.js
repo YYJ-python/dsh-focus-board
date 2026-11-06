@@ -2632,6 +2632,9 @@ function creedBlock() {
     '【焦点台灵魂（望月 2026-11-06 定）】交付/收尾前先过这三条，任一条过不去就不算干完：',
     ...rows,
     '',
+    '【授权现状（2026-11-06 望月放开）】生产部署已从「必须人发话」移出：可核对、可回滚、可追责三条齐，就直接部署并自己回读结果；',
+    '生产库写 / push·tag / 花钱 仍然只按授权台账走，别越界。',
+    '',
     '【格言（判断歪了就看这几句）】',
     maxims,
   ].join('\n');
@@ -9160,12 +9163,35 @@ function schedTick(now = Date.now()) {
       runs[item.id] = { ...run, nextAt: coolUntil };
     }
   }
-  logAction(board, 'scheduler', 'tick', {
-    mode: cfg.mode,
-    enqueued: enqueued.length,
-    matched: scan.matched.map((hit) => `${hit.itemId}#${hit.seq}(${hit.score})`),
-    jobs: enqueued.map((job) => `${job.id}:${job.kind}:${job.itemId}`),
-  });
+  // f-129：心跳别把证据冲掉。只在「有产出 / 心跳到期 / 第一次」时写，其余跳过。
+  // 10 分钟保底是为了面板与排障仍能确认「调度还活着」，同时一天最多 144 条。
+  const TICK_LOG_MIN_GAP_MS = 10 * 60 * 1000;
+  let lastTickLogAt = 0;
+  {
+    const log = Array.isArray(board.actions) ? board.actions : [];
+    for (let i = log.length - 1; i >= 0; i -= 1) {
+      if (log[i] && log[i].type === 'tick') {
+        lastTickLogAt = Number(log[i].at || 0);
+        break;
+      }
+    }
+  }
+  const tickProduced = enqueued.length > 0 || dir.jobs.length > 0 || scan.matched.length > 0;
+  const tickDue = !lastTickLogAt || now - lastTickLogAt >= TICK_LOG_MIN_GAP_MS;
+  if (tickProduced || tickDue) {
+    logAction(board, 'scheduler', 'tick', {
+      // 记「盘点时刻」而不是「落盘时刻」：心跳判定与它同源，单测才能用固定时钟复现。
+      // logAction 默认 at=Date.now()，这里显式覆盖（默认参数 now 在生产里就是 Date.now()）。
+      at: now,
+      mode: cfg.mode,
+      enqueued: enqueued.length + dir.jobs.length,
+      matched: scan.matched.map((hit) => `${hit.itemId}#${hit.seq}(${hit.score})`),
+      jobs: enqueued.map((job) => `${job.id}:${job.kind}:${job.itemId}`),
+      // 被心跳保底触发的标一下，回查时一眼分得清「真跑出了东西」和「只是还活着」。
+      // 第一次（没有历史 tick）不算心跳。
+      ...(tickProduced || !lastTickLogAt ? {} : { tickHeartbeat: true }),
+    });
+  }
   saveSched({ lastTick: now });
   // 排完就派：机器转机器不许等到下一次 tick、更不许等人点「派发」（2026-11-05 望月）。
   // 用 setImmediate 避免和本次 tick 的写盘互相踩；hostDispatch 自己有 hostBusy 锁。
