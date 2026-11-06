@@ -9675,8 +9675,13 @@ function composeDirectionPrompt(dir, now) {
   const day = localDayKey(now);
   const brief = dir.prompt.replace(/\s+/g, ' ').trim();
   const ws = directionWorkspace(dir);
+  // f-236：同一条方向今天已经跑过，就换紧凑守则（全文 1293 字，每天重复十几次纯属烧钱）。
+  // 首轮仍给全文——新一天的第一轮最需要完整判据。
+  const ranToday = (Array.isArray(dir.runs) ? dir.runs : []).some(
+    (run) => run && run.at && localDayKey(Number(run.at)) === day,
+  );
   return [
-    creedBlock(),
+    creedBlock(undefined, { compact: ranToday }),
     '',
     `【大方向 ${dir.id}】${dir.title}`,
     '',
