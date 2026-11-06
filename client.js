@@ -4906,7 +4906,79 @@ function useBoard() {
      * 看全貌：把某条会话最近发生的事摊开 —— 发了什么提示词、调了哪些工具、回了什么。
      * 只读；按需拉一次，不轮询。
      */
-    function TraceBlock(props) {
+    /**
+ * 子代理小条：一条活派出去几路、各自到哪一步，直接在卡片上看得见。
+ * 数据来自 host 的 board.open[].subagents / board.machine[].subagents（sched.subagents 的投影）。
+ */
+function SubagentStrip(props) {
+  const list = Array.isArray(props.list) ? props.list : [];
+  if (!list.length) return null;
+  const toneOf = (status) => {
+    if (status === 'running') return { text: '推进中', color: '#0a7', bg: 'rgba(0,170,119,0.10)' };
+    if (status === 'done') return { text: '已回填', color: '#2563eb', bg: 'rgba(37,99,235,0.10)' };
+    if (status === 'timeout') return { text: '超时中断', color: '#b45309', bg: 'rgba(180,83,9,0.12)' };
+    if (status === 'failed') return { text: '失败', color: '#b91c1c', bg: 'rgba(185,28,28,0.10)' };
+    return { text: status || '未知', color: 'var(--dsw-alias-label-secondary)', bg: 'transparent' };
+  };
+  return h(
+    'div',
+    { style: { display: 'flex', flexDirection: 'column', gap: 4, margin: '2px 0 2px' } },
+    h(
+      'div',
+      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+      `子代理 ${list.length} 路`,
+    ),
+    ...list.map((entry) =>
+      h(
+        'div',
+        {
+          key: entry.id,
+          style: {
+            display: 'flex',
+            gap: 6,
+            alignItems: 'baseline',
+            fontSize: 11,
+            lineHeight: 1.5,
+            padding: '3px 6px',
+            borderRadius: 5,
+            background: 'var(--dsw-alias-bg-base)',
+            border: '1px solid var(--dsw-alias-border-l1)',
+          },
+        },
+        h(
+          'span',
+          {
+            style: {
+              flex: '0 0 auto',
+              padding: '0 5px',
+              borderRadius: 4,
+              color: toneOf(entry.status).color,
+              background: toneOf(entry.status).bg,
+              fontWeight: 600,
+            },
+          },
+          toneOf(entry.status).text,
+        ),
+        h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } }, entry.kind || 'probe'),
+        h(
+          'span',
+          {
+            style: {
+              flex: '1 1 auto',
+              color: 'var(--dsw-alias-label-primary)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            },
+            title: entry.task || '',
+          },
+          entry.conclusion || entry.task || entry.id,
+        ),
+      ),
+    ),
+  );
+}
+function TraceBlock(props) {
       const [data, setData] = React.useState(null);
       const [busy, setBusy] = React.useState(true);
       const [failed, setFailed] = React.useState('');
@@ -5376,6 +5448,7 @@ function useBoard() {
                             `它最后一轮说：${item.lastAnswer}`,
                           )
                         : null,
+                      h(SubagentStrip, { list: item.subagents }),
                       h(
                         'div',
                         { style: { display: 'flex', gap: 8 } },

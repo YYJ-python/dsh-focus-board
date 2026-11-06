@@ -4480,6 +4480,25 @@ function panelPayload() {
       live: Boolean(liveAt && now - liveAt < LIVE_WINDOW_MS),
     };
   };
+  // 子代理投影：面板卡片上要能看见「这条活派了几路、各到哪一步」。
+  // 只给最小可读形状，不把整份台账丢给前端。
+  const subagentsOf = (item) =>
+    Object.values((board.sched && board.sched.subagents) || {})
+      .filter((entry) => entry && textOf(entry.parentItemId) === item.id)
+      .sort((a, b) => Number(b.startedAt || 0) - Number(a.startedAt || 0))
+      .slice(0, 6)
+      .map((entry) => ({
+        id: textOf(entry.id),
+        status: textOf(entry.status) || 'running',
+        kind: textOf(entry.kind) || 'probe',
+        task: textOf(entry.task).slice(0, 180),
+        conclusion: textOf(entry.conclusion).slice(0, 200),
+        startedAt: Number(entry.startedAt || 0),
+        childSessionId: textOf(entry.childSessionId),
+      }));
+  const subagentPool = Object.values((board.sched && board.sched.subagents) || {}).filter(
+    (entry) => entry && textOf(entry.status) === 'running',
+  ).length;
   const graph = linkGraph(open);
   // 收尾过的条目不能从面板上凭空消失：留一份可翻的归档（最近的在前）。
   const closedItems = board.items
@@ -4492,6 +4511,7 @@ function panelPayload() {
       blocked: open.filter((item) => item.status === 'blocked').length,
       closed: closedItems.length,
       machine: machine.length,
+      subagentRunning: subagentPool,
       total: board.items.length,
       // 按调计数：面板顶上那一排色块就是它（先看哪一类，由人自己定节奏）。
       tone: open.reduce((acc, item) => {
@@ -4698,6 +4718,7 @@ function panelPayload() {
         lastAnswer,
         resumePrompt: resumePromptOf(item),
         lastNote: textOf(notes.length ? notes[notes.length - 1].text : '').slice(0, 160),
+        subagents: subagentsOf(item),
       };
     }),
     // 经验：踩过的坑 / 定下的做法，攒够了可以升级成真正的 skill。
