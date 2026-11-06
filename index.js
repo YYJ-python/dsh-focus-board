@@ -9902,10 +9902,12 @@ function schedTick(now = Date.now()) {
     // 亡羊补牢（2026-11-06）：登记表之前不存在，人的对话被当成机机会话改过名。
     // 原名没法从宿主反查（rename 覆盖了），所以退回**人自己的话**（条目 intent 优先），
     // 至少让人一眼认回来；并且从命名表里摘掉，今后不再动它。
-    if (!sched.humanSessionsRestored && pluginCtx) {
-      const controller = typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
-      const labels = sched.sessionLabels && typeof sched.sessionLabels === 'object' ? sched.sessionLabels : {};
-      const machine = sched.machineSessions && typeof sched.machineSessions === 'object' ? sched.machineSessions : {};
+    if (!sched.humanSessionsRestored) {
+      const controller =
+        pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
+      const live = board.sched && typeof board.sched === 'object' ? board.sched : sched;
+      const labels = { ...(live.sessionLabels && typeof live.sessionLabels === 'object' ? live.sessionLabels : {}) };
+      const machine = live.machineSessions && typeof live.machineSessions === 'object' ? live.machineSessions : {};
       const byItem = new Map(
         (board.items || [])
           .filter((item) => textOf(item.sessionId) && labels[textOf(item.sessionId)])
@@ -9927,11 +9929,7 @@ function schedTick(now = Date.now()) {
         delete labels[sid];
         restored.push(sid);
       }
-      board.sched = {
-        ...(board.sched && typeof board.sched === 'object' ? board.sched : sched),
-        sessionLabels: labels,
-        humanSessionsRestored: true,
-      };
+      board.sched = { ...live, sessionLabels: labels, humanSessionsRestored: true };
       saveBoard(board);
       logAction(loadBoard(), 'machine', 'human-sessions-untouched', { count: restored.length });
     }
