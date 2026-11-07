@@ -1160,22 +1160,51 @@ function lessonValueScore(lesson) {
   return Number((lesson && lesson.hits) || 0) + Number((lesson && lesson.injected) || 0) * 2;
 }
 
-function trimLessons(list, max = LESSON_MAX) {
+// f-570：刚写入的那条经验必须免于淘汰 —— 刚学的教训 hits/injected 天然是 0，按分数排必然先死
+// （实测：lesson add 刚沉淀 l-640，同一次调用就把它按「价值分 0」淘汰掉了，等于白写）。
+
+/**
+ * 淘汰时先挑噪声：retired → 自检链式条目 → 从未被引用的 → 其余的按价值分。
+ * 这样「价值分 0 但刚写」不会排在「价值分 0 的 200 条自检噪声」前面。
+ */
+function lessonNoiseRank(lesson) {
+  const status = textOf(lesson && lesson.status);
+  if (status === 'retired') return 0;
+  const title = textOf(lesson && lesson.title);
+  if (/^自检[：:]/.test(title)) return 1;
+  const hits = Number((lesson && lesson.hits) || 0);
+  const injected = Number((lesson && lesson.injected) || 0);
+  if (!hits && !injected) return 2;
+  return 3;
+}
+
+function trimLessons(list, max = LESSON_MAX, opts = {}) {
   const arr = Array.isArray(list) ? list : [];
   if (arr.length <= max) return { kept: arr, evicted: [] };
-  const ranked = arr
-    .map((lesson, index) => ({
-      lesson,
-      index,
-      score: lessonValueScore(lesson),
-      at: Number((lesson && lesson.updatedAt) || 0),
-    }))
-    .sort((a, b) => a.score - b.score || a.at - b.at || a.index - b.index);
+  // 只保护「这一次刚写进去的」那一条：72 小时窗口会把整库都算成新的（实测：刚 add 的 l-640
+  // 因为价值分 0 被自己淘汰；但如果按「3 天内都保护」，库满时反而会退化成按时间淘汰）。
+  const protectId = textOf(opts && opts.protectId);
+  const isFresh = (lesson) => protectId && textOf(lesson && lesson.id) === protectId;
+  const rows = arr.map((lesson, index) => ({
+    lesson,
+    index,
+    fresh: isFresh(lesson),
+    rank: lessonNoiseRank(lesson),
+    score: lessonValueScore(lesson),
+    at: Number((lesson && lesson.updatedAt) || 0),
+  }));
+  const byVictimOrder = (a, b) => a.rank - b.rank || a.score - b.score || a.at - b.at || a.index - b.index;
+  // 保护期内的条目排在候选队尾：只有在「非保护的都不够淘汰数」时才动它们，且最老的先走。
+  const candidates = [
+    ...rows.filter((row) => !row.fresh).sort(byVictimOrder),
+    ...rows.filter((row) => row.fresh).sort((a, b) => a.at - b.at || a.index - b.index),
+  ];
   const dropCount = arr.length - max;
-  const keepIdx = new Set(ranked.slice(dropCount).map((row) => row.index));
+  const victims = candidates.slice(0, dropCount);
+  const dropIdx = new Set(victims.map((row) => row.index));
   return {
-    kept: arr.filter((_, index) => keepIdx.has(index)),
-    evicted: ranked.slice(0, dropCount).map((row) => row.lesson),
+    kept: arr.filter((_, index) => !dropIdx.has(index)),
+    evicted: victims.map((row) => row.lesson),
   };
 }
 
@@ -1341,7 +1370,7 @@ function lessonAction(board, args, sessionId, now) {
       status: 'active',
     });
     lessons.push(lesson);
-    const trimmed = trimLessons(lessons);
+    const trimmed = trimLessons(lessons, LESSON_MAX, { protectId: lesson.id });
     board.lessons = trimmed.kept;
     // f-488：淘汰必须留痕，不许静默丢 —— 否则「哪条经验被挤掉了」永远查不出来。
     if (trimmed.evicted.length) {
@@ -1354,7 +1383,7 @@ function lessonAction(board, args, sessionId, now) {
           score: lessonValueScore(row),
           status: textOf(row.status),
         })),
-        why: '按价值淘汰：retired 先走 → hits+injected×2 升序 → 更老先走',
+        why: '按价值淘汰（f-570 口径）：刚写入的这条受保护 → 其余先挑噪声（retired → 自检链式 → 从未引用 → hits+injected×2 升序）→ 更老先走',
       });
     }
     return {
@@ -13957,6 +13986,19 @@ function schedTick(now = Date.now()) {
     // 把自己洗白成有进展。autoProgressOf 里同时给出 rewritten / substantive / noteOnly。
     const progress = autoProgressOf(item, run);
     const noteOnly = progress.noteOnly;
+    // f-564：等外部（人 / 授权 / 策略 / 非机器可验）的条目根本不参与空转判定 ——
+    // 实测 f-551（blocked，stall.owner=human，等 PR 合并）30 秒一轮烧了 10 条 no-write 样本、
+    // idle 从 1 涨到 5。它们不派发是设计如此，不是「机器空转」。等机器条件的（owner=machine）
+    // 仍按原逻辑走，别把 f-61 那类真的卡住的漏掉。
+    const waitOwner = textOf(item.stall && item.stall.owner);
+    const verifyMode = textOf(item.verify && item.verify.mode);
+    const waitsOnOthers =
+      waitOwner === 'human' ||
+      waitOwner === 'authorization' ||
+      waitOwner === 'policy' ||
+      (verifyMode && verifyMode !== 'machine') ||
+      (item.status === 'blocked' && waitOwner !== 'machine');
+    if (waitsOnOthers) continue;
     // 有实质进展 = 这一轮真的动了活 → 当成「有新回答」，走到下面正常派发；
     // 只有「没实质进展且没新回答」才进空转分支（含只写 note 的那类）。
     if (rounds > 0 && !progress.substantive && generation <= lastGeneration) {

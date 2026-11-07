@@ -116,6 +116,32 @@ const ok = (cond, name) => {
   ok(logged && Array.isArray(logged.evicted) && logged.evicted.length === 1, '留痕里写了淘汰了哪条');
   ok(logged && logged.evicted[0] && logged.evicted[0].id === 'l-4', '留痕写明被淘汰的是 l-4');
   ok(/按价值淘汰/.test(String(logged && logged.why)), '留痕写了为什么淘汰它');
+  // f-570：刚写进去的那条不许被自己淘汰（实测事故：l-640 写入即被按「价值分 0」挤掉）
+  ok(result.ok === true && result.id && after.lessons.some((row) => row.id === result.id), '新写入的那条还在库里（不受「价值分 0」误伤）');
+}
+
+// ③ f-570：淘汰优先挑噪声 —— 自检链式条目先走，别动「从未引用但正经」的经验
+{
+  const list = Array.from({ length: MAX + 2 }, (_, idx) => {
+    const i = idx + 1;
+    // l-1 是自检噪声（历史最多的那一类），l-2 是正经但对齐度低的新经验
+    if (i === 1) return mkLesson(i, { title: '自检：自检：f-99「某条已收尾」已收尾，但 plan 还有 todo' });
+    // 正经经验取「最近写的」：桶内再按 at 排，老的才先走 —— 这里要验的是「噪声优先」，不是「新的优先」
+    if (i === 2) return mkLesson(i, { title: '正经经验：先读实现再断言机制缺失', createdAt: NOW, updatedAt: NOW });
+    return mkLesson(i, { title: `经验 ${i}` });
+  });
+  const { kept, evicted } = __trim(list, MAX);
+  ok(evicted.length === 2, '超 2 条 → 淘汰 2 条', `实际 ${evicted.length}`);
+  ok(evicted.some((row) => row.id === 'l-1'), '自检链式噪声先被淘汰', evicted.map((r) => r.id).join(','));
+  ok(kept.some((row) => row.id === 'l-2'), '正经经验被保住', evicted.map((r) => r.id).join(','));
+}
+
+// ④ f-570：protectId 指向的那条永不被淘汰（即使它是全库分数最低的）
+{
+  const list = Array.from({ length: MAX + 3 }, (_, idx) => mkLesson(idx + 1));
+  const { kept, evicted } = __trim(list, MAX, { protectId: `l-${MAX + 3}` });
+  ok(kept.some((row) => row.id === `l-${MAX + 3}`), 'protectId 指定的条目被保住');
+  ok(evicted.length === 3 && !evicted.some((row) => row.id === `l-${MAX + 3}`), '淘汰名单里没有它');
 }
 
 // ③ 没满时不淘汰、不留痕
