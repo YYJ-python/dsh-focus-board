@@ -379,6 +379,50 @@ function mergeWasteRecent(a, b) {
   return out.slice(-WASTE_RECENT_MAX);
 }
 
+/**
+ * 条目的「实质进展指纹」（f-563）。
+ *
+ * 为什么不用 updatedAt：写一条 note 也会刷新 updatedAt，于是「只写 note 不改状态」的空转轮
+ * 会被下一轮判成「有进展」，空转台账自己把自己洗白（实测有效轮次率因此虚高）。
+ * 只把真正让活往前走、或决策状态变了的字段算进指纹：status / plan 步骤状态 / conclusion /
+ * artifacts 数量 / rollback / stall.owner。
+ */
+function itemSubstanceSig(item) {
+  if (!item || typeof item !== 'object') return '';
+  const plan = Array.isArray(item.plan)
+    ? item.plan.map((step) => `${textOf(step && step.title)}:${textOf(step && step.state)}`).join('|')
+    : '';
+  const artifacts = Array.isArray(item.artifacts) ? item.artifacts.length : 0;
+  const artifact = textOf(item.artifact).length > 0 ? 1 : 0;
+  const owner = textOf(item.stall && item.stall.owner);
+  const conclusion = textOf(item.conclusion);
+  return [
+    textOf(item.status),
+    plan,
+    `${artifacts}/${artifact}`,
+    textOf(item.rollback).length > 0 ? 1 : 0,
+    owner,
+    // conclusion 只看长度 + 头尾，避免把「微调标点」也当实质进展
+    `${conclusion.length}:${conclusion.slice(0, 24)}:${conclusion.slice(-24)}`,
+  ].join('#');
+}
+
+/**
+ * 判定「上一轮到底有没有推进」（f-563）。抽成纯函数便于单测，逻辑只在这里一处。
+ *   rewritten   —— 账本被改过（含只写 note）
+ *   substantive —— 实质指纹变过（status / plan / conclusion / artifacts / rollback / stall.owner）
+ *   noteOnly    —— 改了，但只改了 note / 时间戳
+ * 老 run 没有 autoSig（升级前数据）时退回 rewritten，避免把历史条目全判成空转。
+ */
+function autoProgressOf(item, run) {
+  const rows = run && typeof run === 'object' ? run : {};
+  const rewritten = Number((item && item.updatedAt) || 0) > Number(rows.autoUpdatedAt || 0);
+  const sigNow = itemSubstanceSig(item);
+  const hasSig = Object.prototype.hasOwnProperty.call(rows, 'autoSig') && typeof rows.autoSig === 'string';
+  const substantive = hasSig ? sigNow !== rows.autoSig : rewritten;
+  return { rewritten, substantive, noteOnly: rewritten && !substantive, sigNow };
+}
+
 /** 往 waste 里记一条空转明细（返回新的 waste 对象，不改入参）。 */
 function pushWasteNoop(waste, entry) {
   const base = waste && typeof waste === 'object' ? waste : {};
@@ -13909,12 +13953,13 @@ function schedTick(now = Date.now()) {
     const mark = seen[item.id];
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);
-    // 进度判定：不只看扫描序号（会话写了 note 但没被扫到就会被误判成空转）。
-    // 只要条目本身被改写过（updatedAt 比发出去时新），就算这一轮有进展。
-    const rewritten = Number(item.updatedAt || 0) > Number(run.autoUpdatedAt || 0);
-    // 有改写 = 这一轮真的动了账本 → 当成「有新回答」，走到下面正常派发；
-    // 只有「没改写且没新回答」才进空转分支（之前只看扫描序号，写 note 也会被误判空转）。
-    if (rounds > 0 && !rewritten && generation <= lastGeneration) {
+    // 进度判定：以「实质指纹」为准（f-563）—— 只看 updatedAt 会让「只写 note」的空转轮
+    // 把自己洗白成有进展。autoProgressOf 里同时给出 rewritten / substantive / noteOnly。
+    const progress = autoProgressOf(item, run);
+    const noteOnly = progress.noteOnly;
+    // 有实质进展 = 这一轮真的动了活 → 当成「有新回答」，走到下面正常派发；
+    // 只有「没实质进展且没新回答」才进空转分支（含只写 note 的那类）。
+    if (rounds > 0 && !progress.substantive && generation <= lastGeneration) {
       // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
       // f-558：闸门对超焦也生效 —— 原来这里的 `!isSuperItem` 让超焦不看自己排的下一轮时间，
@@ -13940,8 +13985,9 @@ function schedTick(now = Date.now()) {
         board.sched.waste = pushWasteNoop(board.sched.waste, {
           itemId: item.id,
           at: now,
-          // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；跟上了但账本没被改写 = no-write。
-          kind: generation < lastGeneration ? 'no-scan' : 'no-write',
+          // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；账本被改但只改了 note = note-only；
+          // 连 note 都没写 = no-write（f-563 新增 note-only，否则「只写 note」会把自己洗白成有进展）。
+          kind: generation < lastGeneration ? 'no-scan' : noteOnly ? 'note-only' : 'no-write',
           idle,
           // f-549：超焦也进浪费台账时标出来，报告里能单独看见「超焦占了几个空转样本」。
           super: isSuperItem,
@@ -14068,6 +14114,9 @@ function schedTick(now = Date.now()) {
       // 超级焦点零等待：下一轮就在下一次 tick（10 秒后探），别的条目按自己的节奏。
       autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)),
       autoUpdatedAt: Number(item.updatedAt || 0),
+      // f-563：派车时存下「实质指纹」，下一轮用它判断这一轮到底有没有让活往前走
+      // （只写 note 不算 —— updatedAt 会被 note 刷新，那是假进展）。
+      autoSig: itemSubstanceSig(item),
       autoStuck: '',
       lastKind: 'auto',
     };
