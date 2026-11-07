@@ -29,14 +29,34 @@ const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z
 const args = process.argv.slice(2);
 const APPLY = args.includes('--apply');
 const CHECK = args.includes('--check');
+// f-500：两种新模式 ——
+//   --verify     只读判定「现在载入的是不是磁盘这份」，退出 0（一致）/ 2（落后）/ 1（没有留痕），
+//                给别的条目当闸门用（别再靠人眼看「宿主代码」那一行）。
+//   --wait <分>   不追加 trigger，只轮询 plugin-boot，等宿主自己重组合（实测它约每小时会来一次），
+//                超时退出 3 并打印四个时间点。
+const VERIFY = args.includes('--verify');
+const waitFlag = args.indexOf('--wait');
+const WAIT_MIN = waitFlag >= 0 ? Math.max(0, Number(args[waitFlag + 1] || 30)) : 0;
 const profileFlag = args.indexOf('--profile');
 const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
 const profile = profileFlag >= 0 ? args[profileFlag + 1] : path.join(home, 'profiles', 'desktop');
 const patchFile = path.join(profile, 'cordis.patch.yml');
 const boardFile = path.join(home, 'focus-board', 'board.json');
 const indexFile = path.join(here, '..', 'index.js');
+// 计数落在旁路 jsonl，不写 board.actions：账本有 1.2 次/秒的整份回写，读改写它的 action
+// 会跟那些写者互相覆盖（f-407 的教训）。jsonl 是追加写，不会互相踩。
+const reloadLog = path.join(home, 'focus-board', 'reload-log.jsonl');
 
 const fmt = (ms) => (ms ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '—');
+
+function logReload(entry) {
+  try {
+    fs.mkdirSync(path.dirname(reloadLog), { recursive: true });
+    fs.appendFileSync(reloadLog, `${JSON.stringify({ at: Date.now(), ...entry })}\n`, 'utf8');
+  } catch {
+    // 记不上计数不该让重载本身失败
+  }
+}
 
 function readBoard() {
   try {
@@ -84,6 +104,52 @@ step(Boolean(bootMtime), '有 plugin-boot 留痕（能判断载入版本）', bo
 const staleMin = bootMtime && diskMtime > bootMtime ? Math.max(1, Math.round((diskMtime - bootMtime) / 60000)) : 0;
 console.log(`     磁盘 ${fmt(diskMtime)} · ${staleMin ? `落后 ${staleMin} 分钟，需要一次 recompose` : '已是磁盘这份'}`);
 
+// --verify / --wait 的裁决码：有它就以它为准，别被后面「预演」那段覆盖掉。
+let verdict = null;
+
+// 2.5) --verify：只读闸门，别的脚本/条目直接看退出码
+if (VERIFY) {
+  const lastBootAt = Number((boot && boot.at) || 0);
+  if (!bootMtime) {
+    console.log(`VERDICT no-boot · 没有 plugin-boot 留痕，无法判断载入版本`);
+    verdict = 1;
+  } else if (staleMin > 0) {
+    console.log(`VERDICT stale · 载入 ${fmt(bootMtime)} / 磁盘 ${fmt(diskMtime)} / 上次 boot ${lastBootAt ? fmt(lastBootAt) : '—'}`);
+    verdict = 2;
+  } else {
+    console.log(`VERDICT fresh · 载入 ${fmt(bootMtime)} 与磁盘一致（上次 boot ${lastBootAt ? fmt(lastBootAt) : '—'}）`);
+    verdict = 0;
+  }
+}
+
+// 2.6) --wait：不触发，只等宿主自己重组合（实测约每小时一次）
+if (WAIT_MIN > 0 && verdict !== 2 && !APPLY) {
+  const startedAt = Date.now();
+  const deadline = startedAt + WAIT_MIN * 60 * 1000;
+  logReload({ type: 'reload-wait-started', minutes: WAIT_MIN, loaded: bootMtime, disk: diskMtime });
+  let fresh = null;
+  while (Date.now() < deadline) {
+    const now = readBoard();
+    const last = lastBoot(now);
+    const codeMtime = Number((last && last.codeMtime) || 0);
+    if (codeMtime >= diskMtime && diskMtime > 0) {
+      fresh = last;
+      break;
+    }
+    spawnSync(process.execPath, ['-e', 'setTimeout(()=>{},20000)'], { timeout: 25000 });
+  }
+  const waitedMs = Date.now() - startedAt;
+  if (fresh) {
+    logReload({ type: 'reload-wait-succeeded', ms: waitedMs, loaded: Number(fresh.codeMtime || 0), disk: diskMtime });
+    console.log(`\n等到了：载入 ${fmt(Number(fresh.codeMtime || 0))}（等了 ${Math.round(waitedMs / 1000)} 秒）`);
+    verdict = 0;
+  } else {
+    logReload({ type: 'reload-wait-timeout', ms: waitedMs, loaded: bootMtime, disk: diskMtime });
+    console.log(`\n${WAIT_MIN} 分钟内没有重组合。四个时间点：载入 ${fmt(bootMtime)} / 磁盘 ${fmt(diskMtime)} / 上次 boot ${fmt(Number((boot && boot.at) || 0))} / 已等 ${Math.round(waitedMs / 1000)} 秒`);
+    verdict = 3;
+  }
+}
+
 // 3) 代码能加载 + 关键测试（--check）
 if (CHECK) {
   const syntax = spawnSync(process.execPath, ['--check', indexFile], { encoding: 'utf8', timeout: 60000 });
@@ -97,11 +163,13 @@ if (CHECK) {
 }
 
 if (!APPLY) {
-  console.log('\n预演：没有改任何文件。真要生效跑 `--check --apply`（会 recompose，插件停启几秒）。');
-  process.exitCode = failures.length ? 1 : 0;
+  if (!VERIFY && !WAIT_MIN) console.log('\n预演：没有改任何文件。真要生效跑 `--check --apply`（会 recompose，插件停启几秒）。');
+  process.exitCode = verdict !== null ? verdict : failures.length ? 1 : 0;
 } else {
   // 4) 触发：**必须让 patch 内容变**。2026-11-06 实测：只改 mtime（utimes）不触发 recompose
   //（app-boot 对 patch 内容做 diff，没变化就跳过）；追加一行注释即可，无副作用、可回滚。
+  const requestAt = Date.now();
+  logReload({ type: 'reload-requested', loaded: bootMtime, disk: diskMtime, staleMin });
   const before = fs.readFileSync(patchFile, 'utf8');
   const marker = `# dsh-focus-board recompose trigger ${new Date().toISOString()}`;
   fs.appendFileSync(patchFile, `\n${marker}\n`, 'utf8');
@@ -127,5 +195,12 @@ if (!APPLY) {
     step(behind === 0, '新载入的版本 = 磁盘这份', behind ? `仍落后 ${behind} 分钟` : '一致');
   }
   console.log(failures.length ? `\n${failures.length} 项不过：看上面 FAIL 行` : '\n全部通过：新代码已在不重启宿主的情况下生效');
+  logReload({
+    type: failures.length ? 'reload-failed' : 'reload-succeeded',
+    ms: Date.now() - requestAt,
+    loaded: Number((fresh && fresh.codeMtime) || bootMtime),
+    disk: diskMtime,
+    behind: fresh ? Math.max(0, Math.round((diskMtime - Number(fresh.codeMtime || 0)) / 60000)) : null,
+  });
   process.exitCode = failures.length ? 1 : 0;
 }
