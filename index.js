@@ -943,7 +943,42 @@ function normalizeLesson(raw) {
 
 function normalizeLessons(raw) {
   if (!Array.isArray(raw)) return [];
-  return raw.filter((entry) => entry && typeof entry.id === 'string').slice(-LESSON_MAX).map(normalizeLesson);
+  const valid = raw.filter((entry) => entry && typeof entry.id === 'string');
+  return trimLessons(valid).kept.map(normalizeLesson);
+}
+
+/**
+ * f-488：经验库到上限时，淘汰谁？
+ * 原来 normalizeLessons 用 `.slice(-LESSON_MAX)` = 保留最后 300 条，纯 FIFO：新经验进来挤掉**最老那条**，
+ * 完全不看它被引用过几次、有没有升级成机制。结果是噪声活下来、资产被删（自我进化被自己的噪声吃掉）。
+ * 现在的尺子（越小越先淘汰）：
+ *   ① retired 最先走（它已经「不再注入」，留着只是备查）；
+ *   ② 用得越少越先走：hits + injected×2（injected 是「它真的进过注入」的硬证据，权重更高）；
+ *   ③ 同分更老先走（updatedAt 升序），再同分按原顺序。
+ * 返回值保留原始顺序，避免每次载入把列表洗牌。
+ */
+function lessonValueScore(lesson) {
+  if (textOf(lesson && lesson.status) === 'retired') return -1;
+  return Number((lesson && lesson.hits) || 0) + Number((lesson && lesson.injected) || 0) * 2;
+}
+
+function trimLessons(list, max = LESSON_MAX) {
+  const arr = Array.isArray(list) ? list : [];
+  if (arr.length <= max) return { kept: arr, evicted: [] };
+  const ranked = arr
+    .map((lesson, index) => ({
+      lesson,
+      index,
+      score: lessonValueScore(lesson),
+      at: Number((lesson && lesson.updatedAt) || 0),
+    }))
+    .sort((a, b) => a.score - b.score || a.at - b.at || a.index - b.index);
+  const dropCount = arr.length - max;
+  const keepIdx = new Set(ranked.slice(dropCount).map((row) => row.index));
+  return {
+    kept: arr.filter((_, index) => keepIdx.has(index)),
+    evicted: ranked.slice(0, dropCount).map((row) => row.lesson),
+  };
 }
 
 /** 标题归一：去掉空白与标点，用于判断「同一个坑」。 */
@@ -1108,8 +1143,27 @@ function lessonAction(board, args, sessionId, now) {
       status: 'active',
     });
     lessons.push(lesson);
-    board.lessons = lessons;
-    return { ok: true, id: lesson.id, text: `已沉淀经验 ${lesson.id}：${lesson.title}` };
+    const trimmed = trimLessons(lessons);
+    board.lessons = trimmed.kept;
+    // f-488：淘汰必须留痕，不许静默丢 —— 否则「哪条经验被挤掉了」永远查不出来。
+    if (trimmed.evicted.length) {
+      logAction(board, 'lesson', 'lesson-evicted', {
+        entered: lesson.id,
+        count: trimmed.evicted.length,
+        evicted: trimmed.evicted.map((row) => ({
+          id: textOf(row.id),
+          title: textOf(row.title).slice(0, 40),
+          score: lessonValueScore(row),
+          status: textOf(row.status),
+        })),
+        why: '按价值淘汰：retired 先走 → hits+injected×2 升序 → 更老先走',
+      });
+    }
+    return {
+      ok: true,
+      id: lesson.id,
+      text: `已沉淀经验 ${lesson.id}：${lesson.title}${trimmed.evicted.length ? `（库满，按价值淘汰了 ${trimmed.evicted.map((row) => textOf(row.id)).join('/')}，已留痕 lesson-evicted）` : ''}`,
+    };
   }
   const lesson = lessons.find((entry) => entry.id === textOf(args.id));
   if (!lesson) return { ok: false, text: `找不到经验 ${textOf(args.id)}，先用 lesson list 看现有 id。` };
@@ -11256,7 +11310,11 @@ function composeDirectionPrompt(dir, now, opts = {}) {
       (run) => run && run.at && localDayKey(Number(run.at)) === day,
     );
   return [
-    creedBlock(undefined, { compact: ranToday }),
+    // f-484：不再把「守则 4 条 + 授权现状」贴进方向提示词 —— 每步固定注入已经给了同一段
+    // （creedBlock compact 314 字 + 授权摘要，`/focus-board/budget` 可核）。实测每个方向
+    // 的定时任务 prompt 里这部分原样重复 314 字（d-18 占 10.6%，d-16 占 21.2%，d-19 占 13.8%），
+    // d-19 每 30 分钟一轮 ≈ 15k 字/天纯重复。这里只留一句指针。
+    '【规则与授权】见每步固定注入（守则 16 条摘要 + 授权台账），此处不重复。',
     '',
     `【大方向 ${dir.id}】${dir.title}`,
     '',

@@ -56,9 +56,12 @@ const dir = {
 const compact = __compose(dir, Date.now(), { compact: true });
 const first = __compose(dir, Date.now());
 
-// 1) 原生任务（compact）不再带 15 条信条全文
+// 1) f-484：方向提示词不再带守则/授权两段（每步固定注入已经给了），只留一句指针
 ok(!compact.includes('共 15 条 · 一次性全给'), 'compact 不带「共 15 条 · 一次性全给」');
-ok(compact.length < first.length, `compact 比首轮全文短（${compact.length} < ${first.length}）`);
+ok(!compact.includes('本轮只需守这几条'), '方向提示词不带「守则 4 条」（每步注入已有）');
+ok(!compact.includes('【授权现状（2026-11-06'), '方向提示词不带「授权现状」段（每步注入已有）');
+ok(compact.includes('见每步固定注入'), '留一句指针说明规则/授权从哪来');
+ok(compact.length === first.length, `首轮与 compact 等长（都不再贴守则）：${compact.length} / ${first.length}`);
 // 2) 预算：目标 ≤1500 字（旧版实测约 3.1k）
 console.log(`     字数：compact ${compact.length} / 首轮 ${first.length} / 目标 ≤1500`);
 ok(compact.length <= 1500, `compact 预算 ≤1500 字（实际 ${compact.length}）`);
@@ -73,8 +76,8 @@ for (const [needle, label] of [
 ]) {
   ok(compact.includes(needle), `compact 保留「${label}」`);
 }
-// 4) 首轮（当天第一次、非原生路径）仍给全文 —— f-236 的行为不能被 f-277 改掉
-ok(first.includes('共 15 条 · 一次性全给'), '首轮仍给信条全文');
+// 4) f-484：首轮也不再贴守则全文 —— 每步固定注入恒定带 compact 守则，方向提示词里重复一份是纯浪费
+ok(!first.includes('共 15 条 · 一次性全给'), '首轮也不再贴信条全文（由每步注入承担）');
 
 // 5) 刷新判据
 ok(
