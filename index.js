@@ -624,7 +624,19 @@ function pickSuperFocus(board, now = Date.now()) {
   // 「最高调度优先权」给了一个推不动的东西（实测两次补选都落在 blocked 的 f-229，
   // 而当时 f-541/f-540 都是 open）。只有一条能推的都没有时，才回落到 blocked —— 那也比没有超焦好。
   const active = items.filter((item) => item.status === 'open' || item.status === 'doing');
-  const pool = active.length ? active : items.filter((item) => item.status === 'blocked');
+  const blocked = items.filter((item) => item.status === 'blocked');
+  // f-559：聚光灯是给人的 —— 机器活（lane='auto'）不许抢人的 ★。层次：
+  //   ① 人的 open/doing → ② 机机 open/doing（人的事都清空了）→ ③ 人的 blocked → ④ 机机的 blocked。
+  // ② 排在 ③ 前，是为了不和 f-556 打架：★ 不挂在推不动的条目上，哪怕那条是人的。
+  const humanActive = active.filter((item) => item.lane !== 'auto');
+  const humanBlocked = blocked.filter((item) => item.lane !== 'auto');
+  const pool = humanActive.length
+    ? humanActive
+    : active.length
+      ? active
+      : humanBlocked.length
+        ? humanBlocked
+        : blocked;
   let best = null;
   let bestScore = -1;
   for (const item of pool) {
@@ -667,7 +679,9 @@ function normalizeSuperFocus(board, now = Date.now()) {
     reason:
       (current && current.id ? `${current.id} 已不在未收尾清单，机器补选` : '没有超级焦点，机器自选') +
       // f-556：回落也要说清楚 —— 不是因为「只剩受阻的」而选它，才会有人去改它。
-      (next.status === 'blocked' ? '（没有能推的了，只剩受阻条目）' : ''),
+      (next.status === 'blocked' ? '（没有能推的了，只剩受阻条目）' : '') +
+      // f-559：人的事都清空了才轮到机器活，写清楚免得人以为 ★ 被机器抢了。
+      (next.lane === 'auto' ? '（人的事都清空了，暂用机机条目）' : ''),
   };
   return board.superFocus;
 }

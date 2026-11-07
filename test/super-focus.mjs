@@ -107,6 +107,32 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
   ok(kept && kept.id === 'f-1', '人指定的受阻条目仍然保留（人选的机器不许换）');
 }
 
+// ④d f-559：聚光灯是给人的 —— 机器活不许抢 ★
+{
+  const b8 = m.__load();
+  for (const item of b8.items) item.status = item.id === 'f-2' || item.id === 'f-3' ? 'open' : item.status;
+  const picked8 = m.__norm(b8, NOW);
+  ok(picked8 && picked8.id === 'f-2', `同时有人条目与机机条目时选人的（实得 ${picked8 && picked8.id}）`);
+  ok(!/人的事都清空了/.test(picked8.reason || ''), '选人的时候不该出现「暂用机机条目」', picked8.reason);
+}
+{
+  const b9 = m.__load();
+  for (const item of b9.items) {
+    if (item.id === 'f-2') item.status = 'done'; // 人的活清空
+    if (item.id === 'f-3') item.status = 'open'; // 只剩机机的 open
+  }
+  const picked9 = m.__norm(b9, NOW);
+  ok(picked9 && picked9.id === 'f-3', `人的事清空了才轮到机机条目（实得 ${picked9 && picked9.id}）`);
+  ok(/人的事都清空了/.test(picked9.reason || ''), 'reason 写明「人的事都清空了，暂用机机条目」', picked9.reason);
+}
+{
+  const b10 = m.__load();
+  b10.items.find((i) => i.id === 'f-2').status = 'done';
+  b10.items.find((i) => i.id === 'f-3').status = 'blocked'; // 人的 f-1 也 blocked
+  const picked10 = m.__norm(b10, NOW);
+  ok(picked10 && picked10.id === 'f-1', `全都 blocked 时仍优先人的受阻条目（实得 ${picked10 && picked10.id}）`);
+}
+
 // ⑤ 交还机器
 const b4 = m.__load();
 m.__set(b4, 'f-3', NOW);
