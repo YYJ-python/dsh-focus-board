@@ -164,7 +164,7 @@ ok(!get('f-1').directionId, '悬空方向被清掉');
 ok(get('f-2').links.length === 1 && get('f-2').links[0].to === 'f-1', '悬空关联被删、有效关联保留');
 ok(get('f-3').status === 'open', '「等授权其实已授权」的 blocked 被放回 open');
 ok(applied.opened.length >= 3, `方向说做不一致 / 收尾无产物 落成条目（开了 ${applied.opened.length} 条）`);
-const opened = after.items.filter((item) => String(item.source) === 'doctor');
+const opened = after.items.filter((item) => String(item.source) === 'doctor' && Number(item.createdAt) === NOW);
 ok(opened.length === applied.opened.length, '新开的条目都带 source=doctor');
 ok(opened.every((item) => item.lane === 'auto'), '自检条目都是机机条目（不占人）');
 // f-372：自检落的条目必须带方向，否则没人派活

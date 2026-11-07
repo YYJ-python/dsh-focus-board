@@ -200,6 +200,21 @@ function main() {
   } else {
     lines.push('空转残留 0 条');
   }
+  // f-488：经验库容量与「下一批会被淘汰的是谁」—— 淘汰按价值（retired 先走 → 用得少的先走），
+  // 不按时间，所以这里要把「谁在候选名单上」显出来：是噪声还是资产，一眼可判断。
+  {
+    const lessons = Array.isArray(board.lessons) ? board.lessons : [];
+    const max = 300;
+    const scored = lessons
+      .map((lesson) => ({
+        id: String((lesson && lesson.id) || '?'),
+        score: (lesson && String(lesson.status) === 'retired') ? -1 : Number((lesson && lesson.hits) || 0) + Number((lesson && lesson.injected) || 0) * 2,
+        title: String((lesson && lesson.title) || '').slice(0, 24),
+      }))
+      .sort((a, b) => a.score - b.score);
+    const head = scored.slice(0, 3).map((row) => `${row.id}(分=${row.score})`);
+    lines.push(`经验 ${lessons.length}/${max}${lessons.length >= max ? '（已满：再来一条就按价值淘汰最上面的）' : ''}${head.length ? ` · 下一个被淘汰会是：${head.join('、')}` : ''}`);
+  }
   lines.push(
     `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
       (stats.autoDay ? `  · 今日已排 ${Number(stats.autoDay.count || 0)} 轮（${stats.autoDay.day || '?'}）` : '') +
