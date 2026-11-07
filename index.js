@@ -328,7 +328,9 @@ function mergeBoardSidecar(board, file) {
   // f-601：autoAt / scanAt 也是「单调增」的节流标记 —— 不在保护名单里时，任何一次
   // 旧快照回写都会把它们抹成 null，于是 autoMaintain（1 小时）与 scanAnswers 的节流失效、
   // 七品质「主动」探针也会读成「从没派发」。与 doctorAt / machineQuietAt 同一口径。
-  for (const key of ['doctorAt', 'doctorTriedAt', 'machineQuietAt', 'autoAt', 'scanAt']) {
+  // f-632：自动重载的节流键也必须跨写者保留 —— 实测 4 分钟内同 pair 连发 4 次、真账本里
+  // 一个 reload 键都留不下来，就是被并发旧快照整份覆盖掉了（白名单坑的文件级版本）。
+  for (const key of ['doctorAt', 'doctorTriedAt', 'machineQuietAt', 'autoAt', 'scanAt', 'autoReloadAt', 'autoReloadFails', 'autoReloadCount']) {
     const merged = maxNum(diskSched[key], memo[key]);
     if (merged) memo[key] = merged;
   }
@@ -13733,6 +13735,11 @@ function autoReloadIfStale(board, now = Date.now()) {
   if (now - AUTO_RELOAD_ATTEMPT_AT < MIN_INTERVAL_MS) return;
   if (AUTO_RELOAD_ATTEMPTS >= MAX_FAILS) return;
   if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) return;
+  // f-632：同一 (磁盘版本@载入版本) 组合 30 分钟内只试一次；一小时最多 3 次，超了就熔断。
+  // 理由：重载失败时 pair 不变，重试同一个 pair 只会反复抖动（实测 23:08–23:12 连发 4 次同 pair）。
+  const PAIR_INTERVAL_MS = 30 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+  const reloadPair = `${Math.round(Number(sched.autoReloadPairDisk || 0))}@${Math.round(Number(sched.autoReloadPairLoaded || 0))}`;
 
   let diskMtime = 0;
   try {
@@ -13753,12 +13760,43 @@ function autoReloadIfStale(board, now = Date.now()) {
   }
   if (!loadedMtime) return;
   if (diskMtime - loadedMtime < MIN_STALE_MS) return;
+  // 同 pair 保护：磁盘与载入都没变过 → 30 分钟内不重复试（否则重载失败就变成抖动）。
+  const thisPair = `${Math.round(diskMtime)}@${Math.round(loadedMtime)}`;
+  if (thisPair === reloadPair && now - Number(sched.autoReloadAt || 0) < PAIR_INTERVAL_MS) return;
+  // 小时熔断：窗口内已试 3 次就停手，并把「需要人跑 reload-plugin.mjs --apply」写进报告。
+  const hourBase = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? 0 : Number(sched.autoReloadCount || 0);
+  if (hourBase >= 3) {
+    if (Number(sched.autoReloadBlockedAt || 0) < now - HOUR_MS) {
+      sched.autoReloadBlockedAt = now;
+      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadBlockedAt: now };
+      logAction(board, 'scheduler', 'reload-blocked', {
+        attemptsInHour: hourBase,
+        diskMtime: Math.round(diskMtime),
+        loadedMtime: Math.round(loadedMtime),
+        staleMin: Math.round((diskMtime - loadedMtime) / 60000),
+        hint: '自动重载已熔断：请手工 node scripts/reload-plugin.mjs --apply',
+      });
+      saveBoard(board);
+    }
+    return;
+  }
 
   // 到这一步才动手：先落盘「要重载了」，再 spawn（失败也能看出是它触发的）。
   AUTO_RELOAD_ATTEMPT_AT = now;
   AUTO_RELOAD_ATTEMPTS += 1;
   sched.autoReloadAt = now;
-  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadAt: now };
+  sched.autoReloadPairDisk = Math.round(diskMtime);
+  sched.autoReloadPairLoaded = Math.round(loadedMtime);
+  sched.autoReloadHourAt = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? now : Number(sched.autoReloadHourAt || now);
+  sched.autoReloadCount = hourBase + 1;
+  board.sched = {
+    ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
+    autoReloadAt: now,
+    autoReloadPairDisk: Math.round(diskMtime),
+    autoReloadPairLoaded: Math.round(loadedMtime),
+    autoReloadHourAt: sched.autoReloadHourAt,
+    autoReloadCount: sched.autoReloadCount,
+  };
   logAction(board, 'scheduler', 'reload-auto', {
     diskMtime,
     loadedMtime,

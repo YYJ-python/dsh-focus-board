@@ -493,6 +493,17 @@ function main() {
       diskMtime = 0;
     }
     lines.push(freshnessLine(codeFreshness(boot, diskMtime)));
+    // f-632：自动重载熔断时别静默循环 —— 报告里直接说「需要人跑一次」。
+    const st = (board.sched && typeof board.sched === 'object' ? board.sched : {});
+    const blockedAt = Number(st.autoReloadBlockedAt || 0);
+    if (blockedAt && Date.now() - blockedAt < 60 * 60 * 1000) {
+      lines.push(
+        `⚠ 自动重载已熔断（最近一次 ${new Date(blockedAt).toLocaleTimeString('zh-CN', { hour12: false })}，一小时 3 次上限已用尽）：` +
+          `请手工跑 node scripts/reload-plugin.mjs --apply，别等它自己恢复`,
+      );
+    } else if (st.autoReloadOff) {
+      lines.push('⚠ 自动重载已关闭（sched.autoReloadOff）：改动不会自动生效，需手工重载');
+    }
   }
   // f-278：派活 prompt 的实际字数 —— 从 durable 存储只读（不依赖宿主服务），
   // 与记下的期望字数（nativePromptChars）并列，让「优化生效没有」不再靠口头说。
