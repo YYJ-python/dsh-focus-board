@@ -3654,6 +3654,8 @@ function openAction(board, args, sessionId, now) {
     item.fast = true;
   }
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
+  // 题类可以显式给（同类题跨标题时用）；不给就按标题前 12 字 + 选项 id 自动归（见 choiceClassOf）。
+  if (textOf(args.choiceClass)) item.choiceClass = textOf(args.choiceClass).slice(0, 48);
   // 机机条目一建出来就按机器车道的规矩收敛（否则一个 choice 就能把整条路堵死）。
   enforceMachineLane(item);
   board.items.push(item);
@@ -3709,6 +3711,8 @@ function updateAction(board, args, now) {
   }
   if (args.fast === true) item.fast = true;
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
+  // 题类可以显式给（同类题跨标题时用）；不给就按标题前 12 字 + 选项 id 自动归（见 choiceClassOf）。
+  if (textOf(args.choiceClass)) item.choiceClass = textOf(args.choiceClass).slice(0, 48);
   if (textOf(args.kind)) item.kind = normalizeKind(args.kind);
   if (textOf(args.stall)) {
     const stall = normalizeStall(args.stall, args.stallNote);
@@ -4025,7 +4029,15 @@ function recordChoice(board, item, option, auto, now, reason) {
   touch(item);
   // 偏好账本只记「这道题最后的答案」：同一道题点第二次是在改主意，不是又做了一次决策。
   const log = (Array.isArray(board.choiceLog) ? board.choiceLog : []).filter((entry) => entry.itemId !== item.id);
-  log.push({ at: now, itemId: item.id, label: option.label, auto: Boolean(auto), executor });
+  log.push({
+    at: now,
+    itemId: item.id,
+    label: option.label,
+    optionId: textOf(option.id),
+    choiceClass: choiceClassOf(item),
+    auto: Boolean(auto),
+    executor,
+  });
   board.choiceLog = log.slice(-200);
 }
 
@@ -4040,20 +4052,55 @@ function dedupeChoiceLog(log) {
 }
 
 /** 历史偏好：这组选项里，我过去最常选哪个。 */
-function preference(board, options) {
-  const log = dedupeChoiceLog(board.choiceLog);
-  if (log.length === 0 || options.length === 0) return null;
-  const counts = new Map();
-  for (const entry of log) counts.set(entry.label, (counts.get(entry.label) || 0) + 1);
+/**
+ * 题类：「同一类选择题」在账本里的身份。
+ * 只看标题不够（标题是每题一句散文），只看 label 更不行（f-370 实测：永远不重复）。
+ * 口径 = 显式 choiceClass 优先；否则「归一后标题前 12 字 + 选项 id 组合」。
+ * 为什么带选项 id：同一个标题下换成 3 个选项和 2 个选项，不是同一道题。
+ */
+function choiceClassOf(item) {
+  const explicit = textOf(item && item.choiceClass);
+  if (explicit) return explicit.slice(0, 48);
+  const base = normalizePit(item && item.title).slice(0, 12) || textOf(item && item.id) || 'anon';
+  const ids = (Array.isArray(item && item.options) ? item.options : [])
+    .map((option) => textOf(option && option.id))
+    .filter(Boolean)
+    .sort()
+    .join('');
+  return `${base}#${ids}`.slice(0, 60);
+}
+
+/** 老账本的 choiceLog 没有 choiceClass：按 itemId 找回那道题，现算一次题类。 */
+function choiceClassOfEntry(board, entry) {
+  const given = textOf(entry && entry.choiceClass);
+  if (given) return given;
+  const item = (Array.isArray(board.items) ? board.items : []).find((row) => row.id === textOf(entry && entry.itemId));
+  return item ? choiceClassOf(item) : '';
+}
+
+/** 历史偏好：这一类题里，我过去最常选哪个选项。 */
+function preference(board, item) {
+  const options = item && Array.isArray(item.options) ? item.options : [];
+  if (options.length === 0) return null;
+  const cls = choiceClassOf(item);
+  const log = dedupeChoiceLog(board.choiceLog).filter((entry) => choiceClassOfEntry(board, entry) === cls);
+  if (log.length === 0) return null;
+  const byId = new Map();
+  const byLabel = new Map();
+  for (const entry of log) {
+    const id = textOf(entry.optionId);
+    if (id) byId.set(id, (byId.get(id) || 0) + 1);
+    const label = textOf(entry.label);
+    if (label) byLabel.set(label, (byLabel.get(label) || 0) + 1);
+  }
   let best = null;
-  let total = 0;
   for (const option of options) {
-    const hits = counts.get(option.label) || 0;
-    total += hits;
+    const hits = byId.get(textOf(option.id)) || byLabel.get(textOf(option.label)) || 0;
     if (!best || hits > best.hits) best = { option, hits };
   }
   if (!best || best.hits === 0) return null;
-  return { option: best.option, hits: best.hits, total, ratio: total ? best.hits / total : 0 };
+  // total = 这一类题一共答过几次（不是「选中过的次数之和」）—— 未选它也是这道题的答案。
+  return { option: best.option, hits: best.hits, total: log.length, ratio: log.length ? best.hits / log.length : 0, cls };
 }
 
 function matchOption(options, wanted) {
@@ -4109,9 +4156,9 @@ function autoAction(board, now) {
       suspended.push({ item, why: '结果机器查不到（blind）：必须你亲手执行并回填' });
       continue;
     }
-    const pref = preference(board, item.options);
+    const pref = preference(board, item);
     if (!pref) {
-      suspended.push({ item, why: '没有历史偏好' });
+      suspended.push({ item, why: `没有同类题的历史（题类 ${choiceClassOf(item)}）` });
       continue;
     }
     if (optionIsRisky(pref.option)) {
@@ -4119,7 +4166,12 @@ function autoAction(board, now) {
       continue;
     }
     if (pref.hits < cfg.minHits || pref.ratio < cfg.ratio) {
-      suspended.push({ item, why: `历史仅 ${pref.hits}/${pref.total}，低于阈值`, pref });
+      const gap = Math.max(0, cfg.minHits - pref.hits);
+      suspended.push({
+        item,
+        why: `这类题历史 ${pref.hits}/${pref.total}（${Math.round(pref.ratio * 100)}%），还差 ${gap} 次同向才到 ${cfg.minHits} 次 / ${Math.round(cfg.ratio * 100)}%`,
+        pref,
+      });
       continue;
     }
     recordChoice(board, item, pref.option, true, now, `历史 ${pref.hits}/${pref.total} 次选同类方案`);
@@ -5774,7 +5826,7 @@ function panelPayload() {
         })),
         decision: item.decision || null,
         preference:
-          Array.isArray(item.options) && item.options.length > 0 ? preference(board, item.options) : null,
+          Array.isArray(item.options) && item.options.length > 0 ? preference(board, item) : null,
         artifacts: Array.isArray(item.artifacts) ? item.artifacts.length : 0,
         artifactList: [...new Set(shortList(item.artifacts))].slice(0, 4),
         review: state.state,
