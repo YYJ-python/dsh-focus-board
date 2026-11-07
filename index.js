@@ -949,14 +949,26 @@ function samePit(a, b) {
 function lessonDigest(board) {
   const rows = normalizeLessons(board && board.lessons).filter((lesson) => lesson.status === 'active');
   if (!rows.length) return '';
-  // 用得多的排前面：命中次数高的先注入，机器每次都能先看到被验证过的那几条。
+  // 用得多的排前面：命中次数高的先注入；同样没被读过的按「露过面的次数」升序轮转，
+  // 否则 300 条里永远只有最新的 12 条被注入（f-371 实测：全部 hits=0，排序退化成比 updatedAt）。
   const ranked = rows
     .slice()
-    .sort((a, b) => Number(b.hits || 0) - Number(a.hits || 0) || Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    .sort(
+      (a, b) =>
+        Number(b.hits || 0) - Number(a.hits || 0) ||
+        Number(a.injected || 0) - Number(b.injected || 0) ||
+        Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+    );
   const shown = ranked.slice(0, LESSON_DIGEST);
-  const lines = shown.map((lesson) => `- ${lesson.id} ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}`);
+  const lines = shown.map((lesson) => {
+    const marks = [];
+    if (Number(lesson.hits || 0) > 0) marks.push(`读过${lesson.hits}次`);
+    if (Number(lesson.repeated || 0) > 0) marks.push(`同坑${Number(lesson.repeated) + 1}次`);
+    const suffix = marks.length ? ` · ${marks.join(' · ')}` : '';
+    return `- ${lesson.id} ${lesson.title}${lesson.tags.length ? `（${lesson.tags.join('/')}）` : ''}${suffix}`;
+  });
   const more = rows.length > shown.length ? `\n- …另有 ${rows.length - shown.length} 条，用 lesson list 查` : '';
-  return `[经验] 已沉淀 ${rows.length} 条（自动收的，不用你采纳）。动手前先扫一眼标题，命中就先 lesson list 读全文再干；同一个坑第二次出现就 lesson add 留一条；一条经验被用满 3 次会自动升级成 skill。\n${lines.join('\n')}${more}`;
+  return `[经验] 已沉淀 ${rows.length} 条（自动收的，不用你采纳）。动手前先扫一眼标题，命中就先 lesson list 读全文再干；同一个坑再出现会自动并进同一条并计「同坑第几次」（≥2 次要升级成机制）；被读满 3 次会自动升级成 skill。\n${lines.join('\n')}${more}`;
 }
 
 function lessonLine(lesson) {
@@ -1037,6 +1049,28 @@ function lessonAction(board, args, sessionId, now) {
   if (action === 'add') {
     const title = textOf(args.title);
     if (!title) return { ok: false, text: 'add 需要 title（一句话说清这条经验）。' };
+    // 同一个坑再出现：不建第二条，给旧条目记 repeated + 把新证据补进 notes。
+    // 判据是「标题归一后相等 / 互相包含」（samePit），不是前 N 个字相同 —— 后者会把
+    // 「自检：f-108…」和「自检：f-171…」判成一条，历史上真发生过。
+    const samePitLesson = lessons.find((lesson) => lesson.status === 'active' && samePit(lesson.title, title));
+    if (samePitLesson) {
+      samePitLesson.repeated = Number(samePitLesson.repeated || 0) + 1;
+      samePitLesson.updatedAt = now;
+      samePitLesson.notes = Array.isArray(samePitLesson.notes) ? samePitLesson.notes : [];
+      const extra = [
+        textOf(args.body) ? `再次遇到：${textOf(args.body).slice(0, 300)}` : '',
+        textOf(args.evidence) ? `证据：${textOf(args.evidence).slice(0, 300)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      if (extra) samePitLesson.notes.push({ at: now, text: extra });
+      board.lessons = lessons;
+      return {
+        ok: true,
+        id: samePitLesson.id,
+        text: `同一个坑第 ${samePitLesson.repeated + 1} 次：并入 ${samePitLesson.id}「${samePitLesson.title}」，repeated=${samePitLesson.repeated}，没有重复建条目。repeated ≥2 会被 autoMaintain 自动标成「该升级成机制」。`,
+      };
+    }
     const duplicate = lessons.find((lesson) => lesson.status === 'active' && lesson.title === title);
     if (duplicate) return { ok: true, id: duplicate.id, text: `已有同名经验 ${duplicate.id}，没重复建。用 lesson update 补正文。` };
     board.lessonSeq = Number(board.lessonSeq || 0) + 1;
@@ -1910,6 +1944,42 @@ function autoMaintain(board, now = Date.now()) {
     report.lessons += 1;
     if (report.lessons >= AUTO_LESSON_PER_RUN) break;
   }
+  // 2a) 注入计数：每小时记一次「这次注入排到了谁」。它跟 hits（真被读）是两件事：
+  //     没有它，300 条里永远只有最新的 12 条被注入，其余从没露过面（f-371 实测 hits 全 0）。
+  const digestRanked = lessons
+    .filter((lesson) => lesson.status === 'active')
+    .sort(
+      (a, b) =>
+        Number(b.hits || 0) - Number(a.hits || 0) ||
+        Number(a.injected || 0) - Number(b.injected || 0) ||
+        Number(b.updatedAt || 0) - Number(a.updatedAt || 0),
+    )
+    .slice(0, LESSON_DIGEST);
+  for (const lesson of digestRanked) lesson.injected = Number(lesson.injected || 0) + 1;
+  if (digestRanked.length) report.changed = true;
+
+  // 2b) 同一个坑重复 ≥2 次 = 这条经验没止住它 → 落一条「该升级成机制」的自检条目
+  //     （doctorApply 自带 3 天去重，同一坑不会每轮刷一条）。
+  const repeats = [];
+  for (const lesson of lessons) {
+    if (lesson.status !== 'active') continue;
+    if (Number(lesson.repeated || 0) < 2) continue;
+    if (Number(lesson.escalatedAt || 0) && now - Number(lesson.escalatedAt) < 3 * 86400000) continue;
+    lesson.escalatedAt = now;
+    lesson.updatedAt = now;
+    repeats.push({
+      kind: 'lesson-repeat',
+      severity: 'item',
+      detail: `经验 ${lesson.id}「${textOf(lesson.title).slice(0, 30)}」同一个坑重复了 ${Number(lesson.repeated) + 1} 次`,
+      next: `把 ${lesson.id} 的坑升级成机制（不是再解释一次）：在对应的代码/门禁/单测里加一道「再犯就会被测试或自检抓住」的判据，然后把 ${lesson.id} 标成 promoted 或并入已有 skill。`,
+    });
+  }
+  if (repeats.length) {
+    const applied = doctorApply(board, repeats, now, { apply: true });
+    report.repeatedItems = Number(applied.opened.length || 0);
+    report.changed = true;
+  }
+
   // 2b) 用得多就自动升级成 skill：被 lesson list 查过 ≥3 次、正文够长、还没升级过的。
   for (const lesson of lessons) {
     if (lesson.status !== 'active' || lesson.promoted) continue;
@@ -1956,7 +2026,7 @@ function autoMaintain(board, now = Date.now()) {
     lesson.updatedAt = now;
     report.changed = true;
   }
-  if (report.lessons || report.promoted || overflow > 0) {
+  if (report.lessons || report.promoted || overflow > 0 || report.changed) {
     board.lessons = lessons;
     report.changed = true;
   }

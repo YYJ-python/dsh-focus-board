@@ -56,6 +56,26 @@ fs.writeFileSync(
   zlib.zstdCompressSync(Buffer.from(raw, 'utf8')),
 );
 
+// ── 第二个会话：验证「子代理回执不算锚点」（2026-11-07 f-221 实测的坑）──────────
+// 真实情况：f-221 的第 1 轮里有一条被复制进对话的子代理回执（"Agent xxx sent a message:
+// s-f-221-1 完成 … f-221 …"），旧逻辑把 turn 锚在它上面，人点「去对话」落到无关位置。
+// 现在期望：跳过噪音，锚到第 2 轮那条干净的人类提示词。
+const sessionDir2 = path.join(home, '.dsh', 'sessions', 'ws-a', 'sess-2');
+fs.mkdirSync(sessionDir2, { recursive: true });
+const rawNoisy = [
+  line({ type: 'session/start', time: 1, data: {} }),
+  spliced('Agent 90f49969-dae1-4638-84dd-d89df59141a1 sent a message: s-f-221-1 完成，产物 f-221', 1000),
+  turnStart(1001),                                   // 第 1 轮（噪音）
+  turnEnd(1002),
+  spliced('【焦点 f-221】已收尾焦点加「去对话」按钮', 2000),
+  turnStart(2001),                                   // 第 2 轮（干净）
+  turnEnd(2002),
+].join('\n') + '\n';
+fs.writeFileSync(
+  path.join(sessionDir2, 'session-2026.jsonl.zstd'),
+  zlib.zstdCompressSync(Buffer.from(rawNoisy, 'utf8')),
+);
+
 const srcPath = new URL('../index.js', import.meta.url);
 const tmpDir = new URL('./.tmp/', import.meta.url);
 fs.mkdirSync(tmpDir, { recursive: true });
@@ -87,6 +107,13 @@ if (d2.turn !== 2) bad.push(`d-2 应落在第 2 轮，实际 ${d2.turn}`);
 
 const all = __trace('sess-1', 60, '');
 if (all.turn !== 0) bad.push(`不点名条目时 turn 应为 0，实际 ${all.turn}`);
+
+// 子代理回执不能当锚点：f-221 的 turn 必须是第 2 轮（干净那条），不是第 1 轮（回执）
+const noisy = __trace('sess-2', 60, 'f-221');
+if (noisy.turn !== 2) bad.push(`子代理回执场景：应锚到第 2 轮（干净提示词），实际 ${noisy.turn}`);
+if (!String(noisy.promptHead || '').startsWith('【焦点 f-221】')) {
+  bad.push(`子代理回执场景：promptHead 应是干净提示词，实际 ${JSON.stringify(noisy.promptHead)}`);
+}
 
 if (bad.length) {
   console.error('❌ f-221 轮次锚点断言失败：');
