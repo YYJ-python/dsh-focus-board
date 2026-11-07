@@ -9449,6 +9449,9 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
   // 日志里 agent/inbox/spliced 在 turn/start 之前，所以这条提示词属于**下一个**轮次 ⇒ turnNo + 1。
   let turnNo = 0;
   let matchTurn = 0;
+  // 只有子代理回执命中时用的退化锚点：宁可给一个「噪音轮次」，也别让按钮什么都不说。
+  let noisyTurn = 0;
+  let noisyHead = '';
   let promptHead = '';
   const push = (event) => {
     if (wantItem && current !== wantItem) return;
@@ -9477,8 +9480,17 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
       const owner = matched ? matched[1] : '';
       if (owner) queue.push(owner);
       if (wantItem && owner === wantItem && !matchTurn) {
-        matchTurn = turnNo + 1;
-        promptHead = head.replace(/\s+/g, ' ').trim().slice(0, 80);
+        // 2026-11-07 实测：f-221 的第一条「命中」其实是子代理回执被复制进对话的那段
+        // （promptHead = "Agent 90f4… sent a message: s-f-221-1 完成"），于是「第 N 轮」
+        // 会指到一条噪音消息上，人点「去对话」会落到跟这件事无关的位置。
+        // 所以：干净的提示词优先；只有实在没有干净的，才退回噪音那条（有总比没有好）。
+        if (!noisyTurn && isSubagentNotice(head)) {
+          noisyTurn = turnNo + 1;
+          noisyHead = head.replace(/\s+/g, ' ').trim().slice(0, 80);
+        } else if (!isSubagentNotice(head)) {
+          matchTurn = turnNo + 1;
+          promptHead = head.replace(/\s+/g, ' ').trim().slice(0, 80);
+        }
       }
       if (!wantItem || owner === wantItem) {
         events.push({ at, kind: 'prompt', text: text.slice(0, 1500), item: owner, seq: index++ });
@@ -9534,9 +9546,10 @@ function transcriptTrace(sessionId, limit = 60, itemId = '') {
     events: events.slice(-limit),
     total: events.length,
     // 「去对话 · 第几轮」：这条焦点自己的那一轮（没点名条目时为 0）。
-    turn: matchTurn,
+    // 干净命中优先；只有它没命中时才退回子代理回执那一条（f-221 实测的坑）。
+    turn: matchTurn || noisyTurn,
     turns: turnNo,
-    promptHead,
+    promptHead: promptHead || noisyHead,
     file: path.basename(path.dirname(file)),
   };
 }
