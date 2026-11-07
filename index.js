@@ -3238,6 +3238,13 @@ function reconcileLogEntry(result, startedAt, now, error) {
       reason: textOf(result && result.reason).slice(0, 120),
       gone: result && Array.isArray(result.gone) ? result.gone.length : 0,
       drift: result && Array.isArray(result.drift) ? result.drift.length : 0,
+      // f-490：prompt 刷新那一支也要能看见 —— 否则「刷新停在 06:11」只能靠翻历史动作发现。
+      promptStale: Number((result && result.prompt && result.prompt.stale) || 0),
+      promptSkipped: result && result.prompt && Array.isArray(result.prompt.skipped)
+        ? result.prompt.skipped.slice(0, 4).map((row) => `${row.id}:${row.why}`)
+        : [],
+      catalog: Number((result && result.prompt && result.prompt.catalog) || 0),
+      catalogIds: result && result.prompt && Array.isArray(result.prompt.catalogIds) ? result.prompt.catalogIds : [],
       ms,
     },
   };
@@ -3335,12 +3342,25 @@ async function reconcileNativeSchedules() {
   }
   // f-277：prompt 也会过期（信条/步骤/方向原话变了），对账时顺带刷 —— 一次只刷一条，
   // 别在同一轮里打爆 schedule 服务（与节奏重排同一个节奏）。刷成功才记 nativePromptChars。
+  // f-490：被跳过的三种原因各记一笔 —— 2026-11-07 实测「对账跑了 118 次、刷新停在 06:11」，
+  // 而 payload 里只有 gone/drift/ms，分不清是「id 对不上」还是「needsRefresh 判成 false」。
   const promptStale = [];
+  const promptSkipped = [];
   for (const dir of dirs) {
-    if (!dir.nativeScheduleId || !alive.has(dir.nativeScheduleId)) continue;
     if (dir.status !== 'active' || !dir.enabled) continue;
+    if (!dir.nativeScheduleId) {
+      promptSkipped.push({ id: dir.id, why: 'no-native-id' });
+      continue;
+    }
+    if (!alive.has(dir.nativeScheduleId)) {
+      promptSkipped.push({ id: dir.id, why: 'not-in-catalog' });
+      continue;
+    }
     const row = (Array.isArray(rows) ? rows : []).find((entry) => textOf(entry && entry.id) === dir.nativeScheduleId);
-    if (!row) continue;
+    if (!row) {
+      promptSkipped.push({ id: dir.id, why: 'row-missing' });
+      continue;
+    }
     const want = composeDirectionPrompt(dir, now, { compact: true });
     if (nativePromptNeedsRefresh(dir, row, want)) promptStale.push({ dir, want });
   }
@@ -3366,6 +3386,7 @@ async function reconcileNativeSchedules() {
       from: result && result.from,
       chars: result && result.chars,
       via: result && result.via,
+      skipped: textOf(result && result.skipped).slice(0, 40),
       reason: textOf(result && result.reason).slice(0, 160),
       pending: Math.max(0, promptStale.length - 1),
     });
@@ -3393,7 +3414,18 @@ async function reconcileNativeSchedules() {
     });
     saveBoard(after);
   }
-  return { ok: true, gone, drift };
+  return {
+    ok: true,
+    gone,
+    drift,
+    // f-490：把「为什么没刷」带出去（payload 里就这几行，读一次就能判因）。
+    prompt: {
+      stale: promptStale.length,
+      skipped: promptSkipped,
+      catalog: alive.size,
+      catalogIds: [...alive].slice(0, 5),
+    },
+  };
 }
 
 /**
