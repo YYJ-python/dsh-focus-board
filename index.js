@@ -14735,6 +14735,9 @@ function schedTick(now = Date.now()) {
     return Math.min(Math.max(grown, base), AUTO_BACKOFF_MAX_MIN) * 60 * 1000;
   };
   let autoQueued = 0;
+  // f-698：本 tick 真正排进队列的条目（谁、排第几、为什么、派给哪个会话）——
+  // 只给动作日志用，最多留 8 条（见 logAction 那处），账本 4.8MB 不允许每人一份全文。
+  const queuedDetail = [];
   // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
   // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
   let machineDirty = false;
@@ -15103,6 +15106,14 @@ function schedTick(now = Date.now()) {
     });
     for (const key of targets) busyTargets.set(key, item.id);
     autoQueued += 1;
+    // f-698：把这一轮的归属记下来（id/rank/why/sid），否则报告只能说「派了 N 轮」而说不出派给谁。
+    // sid 截 36 字符：完整 sessionId 是 uuid，8 条 × 全文会把动作日志撑胖，而辨识只需要前缀。
+    queuedDetail.push({
+      id: textOf(item.id),
+      rank: priority.rank,
+      why: textOf(priority.why).slice(0, 40),
+      sid: textOf(item.sessionId).slice(0, 36),
+    });
     if (looksLikeDeploy(item)) deployQueued += 1;
     machineSent.push(now);
     runs[item.id] = {
@@ -15150,7 +15161,13 @@ function schedTick(now = Date.now()) {
         rounds: Number((board.sched.waste && board.sched.waste.rounds) || 0) + autoQueued,
       };
     }
-    logAction(board, 'scheduler', 'auto-queued', { count: autoQueued, day: autoDay.count });
+    // f-698：payload 带上「派了谁」。老账本里的动作只有 {count,day}，读取方必须兼容
+    // （dispatchAttributionWithinHour 把它们记成 legacyRounds，不当成「派给了谁」）。
+    logAction(board, 'scheduler', 'auto-queued', {
+      count: autoQueued,
+      day: autoDay.count,
+      items: queuedDetail.slice(0, 8),
+    });
   }
 
   const saveSched = (extra) => {

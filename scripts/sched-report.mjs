@@ -20,6 +20,8 @@ import { codeFreshness, freshnessLine } from './freshness.mjs';
 // f-640：blocked 条目的恢复判据分类只有一份实现（blocked-audit.mjs），报告直接复用它，
 // 不再复制一套正则 —— 复制一次就会漂移（l-702 的教训）。
 import { classifyRecovery } from './blocked-audit.mjs';
+// f-698：派发归属只算一份（写方 index.js，读方本报告），别在报告里再写一遍聚合（l-702）。
+import { dispatchAttributionWithinHour, dispatchAttributionLine } from './dispatch-attribution.mjs';
 
 const args = process.argv.slice(2);
 const wantJson = args.includes('--json');
@@ -298,6 +300,8 @@ function main() {
     // f-693：判据①的两个口径都要能从 --json 读到（报告里并排打印的那两个数）。
     effective:
       sched.waste && typeof sched.waste === 'object' ? effectiveRate(board, sched.waste) : null,
+    // f-698：派发归属也要进 stats 白名单（f-407 的坑：漏键 = 下游永远走空分支）。
+    dispatch: dispatchAttributionWithinHour(board, now),
     serializedSkipped: Number(sched.serializedSkipped || 0),
     serializedAt: Number(sched.serializedAt || 0),
     mode: sched.mode || '',
@@ -530,10 +534,12 @@ function main() {
       return status === 'open' || status === 'doing';
     }).length;
     const blockedCount = Number(machineByStatus.blocked || 0);
-    const oneHourAgo = Date.now() - 60 * 60 * 1000;
-    const dispatchedLastHour = (Array.isArray(board.actions) ? board.actions : []).filter(
-      (action) => String((action && action.type) || '') === 'auto-queued' && Number((action && action.at) || 0) >= oneHourAgo,
-    ).length;
+    // f-698：以前只数「近 1 小时派发 N 轮」，读者看不出派给了谁（7 条动作全只有 {count,day}）。
+    // 现在并排给归属：「归属 3/7 轮：f-692×2(...)、f-693×1」/「5 轮是旧动作」。
+    const dispatchAttr = stats.dispatch || dispatchAttributionWithinHour(board);
+    // 轮次口径只有一个：sum(count)。原来这里额外数「动作条数」，同屏出现「派发 6 轮」与
+    // 「归属 0/7 轮」两个数（实测 05:59）—— 同一事实两处各数一遍正是本条要修的毛病。
+    const dispatchedLastHour = dispatchAttr.rounds;
     const verdict =
       advanceable <= 2
         ? '⚠ 车道接近停摆 —— 先解 blocked（看各条 next 里的恢复判据）或补条，别再加派发'
@@ -541,7 +547,7 @@ function main() {
           ? '车道偏瘦（可推进 ≤5 条）：留意 blocked 累积'
           : '车道正常';
     lines.push(
-      `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条 · 近 1 小时派发 ${dispatchedLastHour} 轮 · ${verdict}`,
+      `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条 · 近 1 小时派发 ${dispatchedLastHour} 轮（${dispatchAttributionLine(dispatchAttr)}） · ${verdict}`,
     );
   }
   // f-640：blocked 条目的恢复判据没人复查 —— 车道会静默停摆（实测 open 1 / blocked 10）。
