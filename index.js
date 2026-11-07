@@ -363,6 +363,8 @@ function mergeWasteRecent(a, b) {
       idle: Number(row.idle || 0),
       sentAgoMin: Number(row.sentAgoMin || 0),
       noteAgoMin: Number(row.noteAgoMin === undefined ? -1 : row.noteAgoMin),
+      // f-538：这一轮排的下次间隔（分钟）—— 不加进这张字段表就会被静默丢掉（白名单的又一次）。
+      nextInMin: Number(row.nextInMin || 0),
     }));
   const seen = new Set();
   const out = [];
@@ -13692,6 +13694,16 @@ function schedTick(now = Date.now()) {
   // 30 秒的后果是同一焦点 1 分钟被派两轮（2026-11-06 实测 f-138/f-139/f-140 各连派两轮）。
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
   const gapOf = (item) => (isFastAuto(item) ? AUTO_FAST_GAP_MIN : AUTO_GAP_MIN) * 60 * 1000;
+  // f-538：空转必须退避 —— 判据①写的是「连续 3 轮无产出 → 下次间隔翻倍」，但这里过去直接
+  // 用 gapOf(item)，等于把 idle 代次完全忽略。实测（waste.recent）：f-530 在 5 分钟里被判空转
+  // 5 次、sentAgo 恒为 1/1/2/2/3 分钟 = 间隔一直是 60 秒，5 轮白烧。
+  // 口径：base × 2^idle，封顶 60 分钟；超级焦点不在这里退避（它零等待）。
+  const AUTO_BACKOFF_MAX_MIN = 60;
+  const backoffOf = (item, idle = 0) => {
+    const base = isFastAuto(item) ? AUTO_FAST_GAP_MIN : AUTO_GAP_MIN;
+    const grown = base * Math.pow(2, Math.max(0, Number(idle) || 0));
+    return Math.min(Math.max(grown, base), AUTO_BACKOFF_MAX_MIN) * 60 * 1000;
+  };
   let autoQueued = 0;
   // 机机循环会改 runs（空转计数 / 下一次时间）：多数 tick 走「未到盘点时间」早退，
   // 那条路径原来不 saveSched，于是这些改动每次都被丢掉 —— 现象就是轮间隔越拖越长。
@@ -13820,6 +13832,8 @@ function schedTick(now = Date.now()) {
       const noAnswerWaitMs = isSuperItem ? 0 : isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
+      // f-538：这一轮排下一次的间隔 —— 空转要指数退避（1x → 2x → 4x → 8x，封顶 60 分钟）。
+      const nextGapMs = isSuperItem ? SUPER_TICK_GAP_MS : backoffOf(item, idle);
       // 浪费台账（f-375）：这一轮没推进 → 记一笔「花了但没用」，供 sched-report 算产出率。
       // f-489：连「是谁、哪一类」一起记（只记样本，不做任何限制），否则 62% 的有效率无从下手。
       if (board.sched && typeof board.sched === 'object') {
@@ -13834,10 +13848,12 @@ function schedTick(now = Date.now()) {
           idle,
           sentAgoMin: sentAt ? Math.round((now - sentAt) / 60000) : 0,
           noteAgoMin: lastNoteAt ? Math.round((now - lastNoteAt) / 60000) : -1,
+          // f-538：这一轮排的下次间隔（分钟）——「到底退没退」一眼可查。
+          nextInMin: Math.round(nextGapMs / 60000),
         });
       }
       // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
-      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)) };
+      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + nextGapMs };
       machineDirty = true;
       if (idle >= AUTO_IDLE_STOP) {
         item.status = 'blocked';
@@ -13914,6 +13930,9 @@ function schedTick(now = Date.now()) {
       autoRounds: rounds + 1,
       autoGeneration: generation,
       autoSentAt: now,
+      // f-538：真正派出一轮 = 有产出机会，空转代次清零（否则 idle 会跨「有产出」的轮次累积，
+      // 最后在明明一直在干活时被误判成「连续 5 轮没推进」而停掉）。
+      autoIdle: 0,
       // 超级焦点零等待：下一轮就在下一次 tick（10 秒后探），别的条目按自己的节奏。
       autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)),
       autoUpdatedAt: Number(item.updatedAt || 0),
