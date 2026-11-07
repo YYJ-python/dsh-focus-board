@@ -328,7 +328,7 @@ function mergeBoardSidecar(board, file) {
   // f-601：autoAt / scanAt 也是「单调增」的节流标记 —— 不在保护名单里时，任何一次
   // 旧快照回写都会把它们抹成 null，于是 autoMaintain（1 小时）与 scanAnswers 的节流失效、
   // 七品质「主动」探针也会读成「从没派发」。与 doctorAt / machineQuietAt 同一口径。
-  for (const key of ['doctorAt', 'machineQuietAt', 'autoAt', 'scanAt']) {
+  for (const key of ['doctorAt', 'doctorTriedAt', 'machineQuietAt', 'autoAt', 'scanAt']) {
     const merged = maxNum(diskSched[key], memo[key]);
     if (merged) memo[key] = merged;
   }
@@ -2589,22 +2589,34 @@ function doctorTick(board, now = Date.now()) {
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
   const last = Number(sched.doctorAt || 0);
   if (last && now - last < DOCTOR_INTERVAL_MS) return null;
-  sched.doctorAt = now;
-  // f-535：把七品质探针结果落进账本，sched-report 直接读它 —— 单一来源，不在报告里另算一遍。
-  sched.quality = qualitySnapshot(board, now);
-  sched.qualityAt = now;
-  const findings = doctorScan(board, now);
-  if (!findings.length) return null;
-  const result = doctorApply(board, findings, now, { apply: true });
-  if (result.fixed.length || result.opened.length) {
-    logAction(board, 'scheduler', 'doctor', {
-      fixed: result.fixed.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
-      opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
-      skipped: result.skipped.length,
-    });
-    saveBoard(board);
+  // f-606：先记「尝试过」再跑探针 —— 以前异常会被宿主 setInterval 的 `catch {}` 静默吞掉，
+  // 于是 sched-report 永远显示「等一次自检 tick」，分不清「真没到 6 小时」与「每次都失败」。
+  // 口径：失败不推进 6 小时窗口（下一 tick 可重试），但留下 doctorErr 供报告判读。
+  sched.doctorTriedAt = now;
+  sched.doctorErr = '';
+  try {
+    // f-535：把七品质探针结果落进账本，sched-report 直接读它 —— 单一来源，不在报告里另算一遍。
+    sched.quality = qualitySnapshot(board, now);
+    sched.qualityAt = now;
+    const findings = doctorScan(board, now);
+    sched.doctorAt = now;
+    if (!findings.length) return null;
+    const result = doctorApply(board, findings, now, { apply: true });
+    if (result.fixed.length || result.opened.length) {
+      logAction(board, 'scheduler', 'doctor', {
+        fixed: result.fixed.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+        opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+        skipped: result.skipped.length,
+      });
+      saveBoard(board);
+    }
+    return result;
+  } catch (error) {
+    sched.doctorAt = last;
+    sched.doctorErr = String((error && (error.message || error.stack)) || error).slice(0, 300);
+    logAction(board, 'scheduler', 'doctor-error', { error: sched.doctorErr });
+    return null;
   }
-  return result;
 }
 
 /**

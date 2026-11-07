@@ -225,7 +225,20 @@ function main() {
       const gaps = quality.filter((row) => row.state === 'gap').map((row) => `${row.name}（${row.detail}）`);
       lines.push(`七品质：${marks}${gaps.length ? ` · 未兑现：${gaps.join('；')}` : ' · 全部兑现'}`);
     } else {
-      lines.push('七品质：还没跑过 doctor（sched.quality 为空，等一次自检 tick）');
+      // f-606：以前只会说「等一次自检 tick」，分不清「真没到 6 小时」与「每次都失败被吞掉」。
+      // 三选一（按证据判读，不猜）：
+      const schedNow = board.sched || {};
+      const triedAt = Number(schedNow.doctorTriedAt || 0);
+      const err = String(schedNow.doctorErr || '').trim();
+      const when = (ms) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
+      if (triedAt && err) {
+        lines.push(`七品质：doctor 跑过但失败了（最近 ${when(triedAt)}）—— ${err.slice(0, 160)}`);
+      } else if (triedAt) {
+        const mins = Math.max(0, Math.round((Date.now() - triedAt) / 60000));
+        lines.push(`七品质：doctor 最近一次尝试在 ${when(triedAt)}（${mins} 分钟前）但没留下结果 —— 看 doctorErr 是否为空/被抹`);
+      } else {
+        lines.push('七品质：本进程从未调用 doctorTick（6h 节流未到、或宿主 setInterval 没走到）—— 不是「等一次 tick」那么简单');
+      }
     }
     // f-536：空转总数看不出「谁在烧轮次」。按 itemId 聚合 waste.recent，直接点名，
     // idle≥3 的标出来 —— 这些条目再派下去大概率还是只写一条 note。
