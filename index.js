@@ -13690,8 +13690,13 @@ function firstClashingTarget(item, busyTargets) {
   return { keys, clash: clash || '' };
 }
 
+// f-624：进程内节流状态。板上 `sched.autoReloadAt` 会被并发写者整份覆盖（真机 70 秒触发 3 次），
+// 所以真正的闸在这里；进程重启（= 重载成功）后自然归零，正好等价于「新代码已载入，可以再判一次」。
+let AUTO_RELOAD_ATTEMPT_AT = 0;
+let AUTO_RELOAD_ATTEMPTS = 0;
+
 /**
- * f-610：磁盘上的 index.js 比「载入的这一份」新出一定时间 → 自动重载一次。
+ * f-610 / f-624：磁盘上的 index.js 比「载入的这一份」新出一定时间 → 自动重载一次。
  *
  * 为什么必须有它：提交代码和「它真的在跑」之间原来没有任何闸门。`reload-plugin.mjs --apply`
  * 早在 `603a627` 就修成「先同步 profile 再触发」，但**要有人记得跑**；并行会话各自提交完就走，
@@ -13706,11 +13711,18 @@ function firstClashingTarget(item, busyTargets) {
  */
 function autoReloadIfStale(board, now = Date.now()) {
   const MIN_STALE_MS = 5 * 60 * 1000;
-  const MIN_INTERVAL_MS = 60 * 60 * 1000;
+  // f-624：节流窗口 60 → 15 分钟（有了 boot 校验就不必那么保守，陈旧窗口别拖一小时）。
+  const MIN_INTERVAL_MS = 15 * 60 * 1000;
   const MAX_FAILS = 2;
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
   if (sched.autoReloadOff) return;
   if (Number(sched.autoReloadFails || 0) >= MAX_FAILS) return;
+  // f-624：**进程内**节流兜底。真机 70 秒里触发 3 次的原因不是公式错，而是 `sched.autoReloadAt`
+  // 被并发写者整份覆盖抹掉了（board 3.7MB、秒级整份重写，谁最后写谁赢）—— 白名单那个坑的
+  // 文件级版本。板上那个键只能当「跨进程提示」，真正拦住抖动的是这里的模块级变量：
+  // 同一个插件实例里，15 分钟内绝不重复拉起重载。
+  if (now - AUTO_RELOAD_ATTEMPT_AT < MIN_INTERVAL_MS) return;
+  if (AUTO_RELOAD_ATTEMPTS >= MAX_FAILS) return;
   if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) return;
 
   let diskMtime = 0;
@@ -13734,6 +13746,8 @@ function autoReloadIfStale(board, now = Date.now()) {
   if (diskMtime - loadedMtime < MIN_STALE_MS) return;
 
   // 到这一步才动手：先落盘「要重载了」，再 spawn（失败也能看出是它触发的）。
+  AUTO_RELOAD_ATTEMPT_AT = now;
+  AUTO_RELOAD_ATTEMPTS += 1;
   sched.autoReloadAt = now;
   board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadAt: now };
   logAction(board, 'scheduler', 'reload-auto', {

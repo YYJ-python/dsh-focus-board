@@ -62,7 +62,9 @@ const reloads = (board) => (board.actions || []).filter((a) => a.type === 'reloa
   const after = readBoard();
   const hits = reloads(after);
   ok(hits.length === 1, '陈旧 30 分钟 → 记一次 reload-auto', `命中 ${hits.length}`);
-  ok(Number(hits[0] && hits[0].staleMin) === 30, 'reload-auto 带 staleMin=30', String(hits[0] && hits[0].staleMin));
+  const staleMin = Number(hits[0] && hits[0].staleMin);
+  // 允许 1 分钟误差：index.js 可能在本进程读盘与插件读盘之间被并行会话再写一次。
+  ok(staleMin >= 29 && staleMin <= 32, 'reload-auto 带 staleMin≈30', String(staleMin));
   ok(Number(after.sched.autoReloadAt || 0) === now, 'autoReloadAt 落盘（节流基准）');
 }
 
@@ -101,6 +103,35 @@ const reloads = (board) => (board.actions || []).filter((a) => a.type === 'reloa
 /* ⑤ schedTick 也会调它（不是只存在于一个没人调的函数里） */
 ok(/autoReloadIfStale\(board, now\);/.test(src), 'schedTick 里真的调了 autoReloadIfStale');
 ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都在源码里');
+
+/* ⑥ f-624 真机复现：板上的 autoReloadAt 被并发写者整份覆盖抹掉后，仍然只允许一次
+      —— 两次 tick 之间把账本重写成「没有 autoReloadAt」的版本（模拟另一个写者最后写赢）。 */
+{
+  const now = Date.now() + 30 * 60000;
+  const board = JSON.parse(JSON.stringify(base));
+  board.actions.push({ at: now - 40 * 60000, actor: 'scheduler', type: 'plugin-boot', codeMtime: diskMtime - 40 * 60000 });
+  writeBoard(board);
+  __tick(now);
+  const first = reloads(readBoard()).length;
+  // 模拟并发写者：把 autoReloadAt 抹掉后整份覆盖
+  const clobbered = readBoard();
+  delete clobbered.sched.autoReloadAt;
+  writeBoard(clobbered);
+  __tick(now + 10000);
+  __tick(now + 70000);
+  const afterClobber = reloads(readBoard()).length;
+  ok(first === 1, '第一次 tick 触发 1 次', String(first));
+  ok(afterClobber === 1, '板上节流键被抹掉后，进程内节流仍然只允许 1 次（真机 70 秒 3 次那个 bug）', `实际 ${afterClobber}`);
+}
+
+/* ⑦ 进程内节流有上限：连续多次 tick 也不会无限重载 */
+{
+  const now = Date.now() + 3 * 3600 * 1000;
+  __tick(now);
+  __tick(now + 16 * 60000);
+  const n = reloads(readBoard()).length;
+  ok(n <= 2, '同一进程最多 2 次重载尝试', `实际 ${n}`);
+}
 
 fs.rmSync(copyPath, { force: true });
 console.log(`\n${pass} passed · 临时账本 ${home}`);
