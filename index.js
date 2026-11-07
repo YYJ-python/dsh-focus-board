@@ -911,12 +911,38 @@ function normalizeLesson(raw) {
     updatedAt: Number(src.updatedAt || 0),
     promoted: src.promoted && typeof src.promoted === 'object' ? src.promoted : null,
     hits: Number(src.hits || 0),
+    // 「同一个坑第几次」与「在注入里露过几次面」是两件事：前者靠 add 判重累加，后者靠每次注入
+    // 的 Top-N 计数。分开记，升级规则才不用同一个数去猜两件事。（f-371）
+    repeated: Number(src.repeated || 0),
+    injected: Number(src.injected || 0),
+    notes: Array.isArray(src.notes) ? src.notes.filter((row) => row && row.text).slice(-10) : [],
+    escalatedAt: Number(src.escalatedAt || 0),
   };
 }
 
 function normalizeLessons(raw) {
   if (!Array.isArray(raw)) return [];
   return raw.filter((entry) => entry && typeof entry.id === 'string').slice(-LESSON_MAX).map(normalizeLesson);
+}
+
+/** 标题归一：去掉空白与标点，用于判断「同一个坑」。 */
+function normalizePit(text) {
+  return textOf(text)
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * 同一个坑：归一后相等，或互相包含且短的一侧 ≥8 字。
+ * 为什么不用「前 12 个字相同」：那种口径会把「自检：f-108…」和「自检：f-171…」判成同一条（历史上真发生过）。
+ */
+function samePit(a, b) {
+  const x = normalizePit(a);
+  const y = normalizePit(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  const min = Math.min(x.length, y.length);
+  return min >= 8 && (x.includes(y) || y.includes(x));
 }
 
 /** 每步注入的一小段：只给 id + 标题，细节让它去 lesson list 查（省 token）。 */
@@ -1609,6 +1635,8 @@ function doctorScan(board, now = Date.now()) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
     if ((Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact)) continue;
     if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
+    // f-380：结论里带了 commit / 文件 / 明确「无需产物」的，算有证据，不再开自检条目。
+    if (conclusionHasEvidence(item)) continue;
     pushItem('done-no-artifact', 'item', {
       id: item.id,
       // 被指条目自己的方向要带出来：落出的自检条目要跟着它走，否则没人派活（f-372）。
@@ -1619,6 +1647,22 @@ function doctorScan(board, now = Date.now()) {
     });
   }
 
+  // ⑤ f-350：机机条目 done 了、plan 却还有 todo/doing —— 有产物也逃不掉
+  for (const item of items) {
+    if (item.status !== 'done' || item.lane !== 'auto') continue;
+    const plan = Array.isArray(item.plan) ? item.plan : [];
+    const open = plan.filter((step) => step && (step.state === 'todo' || step.state === 'doing'));
+    if (!open.length) continue;
+    if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
+    pushItem('done-with-open-plan', 'item', {
+      id: item.id,
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
+      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」已收尾，但 plan 还有 ${open.length} 步没做完`,
+      next: `回到 ${item.id}：把 plan 里剩下那几步做完并补证据（测试 / 回读 / artifact），再重新收尾；确实不做了就把那几步标 dropped 并在 conclusion 里写清为什么。`,
+    });
+  }
+
   return findings;
 }
 
@@ -1626,6 +1670,22 @@ function doctorScan(board, now = Date.now()) {
  * 自检落条目时必须带一个真实存在的大方向：finding 自带的 → 被指条目的 → 兜底方向。
  * 空缺会让条目没人派活（派发只挑 directionId === dir.id，见 f-372）。
  */
+/**
+ * f-380：收尾条目「没登记产物」不等于「没有证据」。
+ *
+ * 实测：doctor 一次落下 f-378/f-380/f-381/f-382/f-383 五条「已收尾但没登记产物」，
+ * 其中多数是「回答/评估类」条目——结论里已经写明落点（commit sha、改了哪个文件），
+ * 只是没填 artifact 字段；再为每条开一个自检条目，等于用条目治条目。
+ * 判据：结论里出现 commit sha、文件名或明确的「无需产物」声明，就算有证据，不再报。
+ */
+const CONCLUSION_EVIDENCE_RE = /\b[0-9a-f]{7,40}\b|\b[\w./-]+\.(?:py|js|mjs|cjs|ts|vue|sql|md|json|ya?ml|sh|toml|css|html)\b|无需产物|没有可交付物/;
+
+function conclusionHasEvidence(item) {
+  const text = textOf(item && item.conclusion);
+  if (!text) return false;
+  return CONCLUSION_EVIDENCE_RE.test(text);
+}
+
 function doctorDirectionFor(board, finding) {
   const dirIds = new Set(normalizeDirections(board.directions).map((dir) => dir.id));
   const pick = (id) => (id && dirIds.has(textOf(id)) ? textOf(id) : '');
@@ -10898,6 +10958,7 @@ function composeDirectionPrompt(dir, now, opts = {}) {
     `2.5 自评：direction list 标可退役就先 close/drop 未收尾或转交（focus update <id> direction=<另一条>），再 focus direction mode=retire id=${dir.id}。`,
     `3. 落成机机条目：focus open lane:'auto' direction:'${dir.id}' stall:'machine'，next / plan 写清；一次 ≤3 条，先 focus list 别重复建。不建 choice / clarify、不向人要东西（守则 26 / 30）；必须授权的动作就绕开，绕不过就停下写清。`,
     '4. 确实没有值得做的，直说「这轮不用动」并给理由，别硬造。',
+    '4.5 推到完善（f-350）：收尾任何条目前，先对照它自己的 plan 每一步与 verify/验收判据——缺证据（测试 / 回读 / 产物）先补；plan 还有 todo/doing 就别 close，把缺口写进 next。「done」不等于「做完」。',
     '5. 收口（守则 3 / 5）：继续 → 只追加 note；停下 → status=blocked + stallNote / next；收尾 → close + conclusion + artifact。只写 note 不改状态 = 空转。',
     '6. 本轮只调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱；改动交给 auto 条目。',
     '7. 不提权（不传 sandbox_permissions / 不 runas / 不 UAC）；绕不过就写进条目停下。',
