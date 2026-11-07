@@ -504,6 +504,14 @@ function mergeSchedAppendOnly(target, diskSched) {
     sched.superSessionAt = diskSuperAt;
     if (textOf(disk.superSessionCwd)) sched.superSessionCwd = textOf(disk.superSessionCwd);
   }
+  // f-687：doctor 的七品质结果在写盘边界再护一次 —— 「按 qualityAt 更新者胜」，
+  // 与 doctorAt 的单调口径一致（那两个键在 mergeBoardSidecar 里已经是 max 语义）。
+  const qualityAt = Number(disk.qualityAt || 0);
+  if (qualityAt && qualityAt >= Number(sched.qualityAt || 0)) {
+    sched.qualityAt = qualityAt;
+    if (disk.quality && typeof disk.quality === 'object') sched.quality = disk.quality;
+    sched.doctorErr = textOf(disk.doctorErr);
+  }
   target.sched = sched;
   return target;
 }
@@ -1943,6 +1951,11 @@ function scanInstalledPlugins() {
 const DOCTOR_DEDUP_MS = 3 * 86400000;
 const DOCTOR_TITLE_PREFIX = '自检：';
 const DOCTOR_MAX_PER_KIND = 5;
+// f-686：`DOCTOR_MAX_PER_KIND` 是**每个判据类别**各 5 条，类别一多就会一轮灌进来十几条模板活
+// （实测 03:58 一轮补了 13 条「自检：…」，车道从可推进 0 跳到 14，每条都是「核一下/补一句」）。
+// 所以再加两道总量闸：单轮最多新建 3 条、在办自检条目总数不超过 8 条。
+const DOCTOR_OPEN_PER_ROUND_MAX = 3;
+const DOCTOR_OPEN_TOTAL_MAX = 8;
 
 function doctorDayStart(now) {
   const date = new Date(now);
@@ -2629,6 +2642,19 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
     }
     if (!apply) {
       result.opened.push({ ...finding, dryRun: true });
+      continue;
+    }
+    // f-686：两道总量闸 —— 单轮与在办总数（同类去重上面已经做过）。
+    // 理由：每类各 5 条的上限挡不住「类别多」，一轮能灌进十几条模板活，车道看着满、其实全是低价值。
+    const openDoctorNow = items.filter(
+      (item) => textOf(item.source) === 'doctor' && OPEN_STATUSES.has(item.status),
+    ).length;
+    if (openDoctorNow >= DOCTOR_OPEN_TOTAL_MAX) {
+      result.skipped.push({ ...finding, why: `在办自检条目已达上限 ${DOCTOR_OPEN_TOTAL_MAX} 条` });
+      continue;
+    }
+    if (result.opened.length >= DOCTOR_OPEN_PER_ROUND_MAX) {
+      result.skipped.push({ ...finding, why: `本轮自检条目配额已满（${DOCTOR_OPEN_PER_ROUND_MAX} 条/轮）` });
       continue;
     }
     board.seq = Number(board.seq || 0) + 1;
@@ -13246,6 +13272,11 @@ function schedCfg(board) {
     restoreProbeAt: Number(raw.restoreProbeAt || 0),
     restoreProbe: raw.restoreProbe && typeof raw.restoreProbe === 'object' ? raw.restoreProbe : null,
     laneWakeAt: Number(raw.laneWakeAt || 0),
+    // f-687：doctor 的七品质结果也是「tick 写的度量」—— 不在这份白名单里，一次快照重建 /
+    // POST /sched 就把它抹掉，报告于是永远看到「尝试过但没结果」（03:57 实测 qualityAt 缺失）。
+    doctorErr: textOf(raw.doctorErr),
+    qualityAt: Number(raw.qualityAt || 0),
+    quality: raw.quality && typeof raw.quality === 'object' ? raw.quality : null,
     machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
     humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,
@@ -13298,6 +13329,11 @@ function mergeSchedFromDisk(local) {
     restoreProbe: local.restoreProbe && typeof local.restoreProbe === 'object' ? local.restoreProbe : null,
     // f-671：补给通道的「到点才补」时刻（同族白名单坑 —— 不进来就被 tick 旧快照抹掉）
     laneWakeAt: Number(local.laneWakeAt || 0),
+    // f-687：doctor 度量（同族白名单坑第 8 次 —— doctorAt/doctorTriedAt 早就在保护名单里，
+    // 唯独结果本身 quality/qualityAt/doctorErr 没有，于是「心跳在、结果永远缺」）。
+    doctorErr: textOf(local.doctorErr),
+    qualityAt: Number(local.qualityAt || 0),
+    quality: local.quality && typeof local.quality === 'object' ? local.quality : null,
   };
   let disk = null;
   try {
@@ -13353,6 +13389,14 @@ function mergeSchedFromDisk(local) {
   const mineProbeAt = Number((out.restoreProbe && out.restoreProbe.at) || 0);
   if (diskProbe && Number(diskProbe.at || 0) >= mineProbeAt) out.restoreProbe = diskProbe;
   out.restoreProbeAt = Math.max(Number(sched.restoreProbeAt || 0), Number(out.restoreProbeAt || 0));
+
+  // f-687：quality 按「qualityAt 更新者胜」，doctorErr 跟它一起走（失败时 doctorErr 非空、qualityAt 为空）。
+  const diskQualityAt = Number(sched.qualityAt || 0);
+  if (diskQualityAt >= Number(out.qualityAt || 0)) {
+    out.qualityAt = diskQualityAt;
+    if (sched.quality && typeof sched.quality === 'object') out.quality = sched.quality;
+    out.doctorErr = textOf(sched.doctorErr);
+  }
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
