@@ -13730,10 +13730,12 @@ function autoReloadIfStale(board, now = Date.now()) {
   if (Number(sched.autoReloadFails || 0) >= MAX_FAILS) return;
   // f-624：**进程内**节流兜底。真机 70 秒里触发 3 次的原因不是公式错，而是 `sched.autoReloadAt`
   // 被并发写者整份覆盖抹掉了（board 3.7MB、秒级整份重写，谁最后写谁赢）—— 白名单那个坑的
-  // 文件级版本。板上那个键只能当「跨进程提示」，真正拦住抖动的是这里的模块级变量：
-  // 同一个插件实例里，15 分钟内绝不重复拉起重载。
+  // 文件级版本。板上那个键只能当「跨进程提示」，真正拦住抖动的是这里的模块级变量。
   if (now - AUTO_RELOAD_ATTEMPT_AT < MIN_INTERVAL_MS) return;
-  if (AUTO_RELOAD_ATTEMPTS >= MAX_FAILS) return;
+  // f-644：这里原来还有一条 `if (AUTO_RELOAD_ATTEMPTS >= MAX_FAILS) return;` —— 它把「同一陈旧
+  // 状态重试 2 次」写成了「这个进程永久不再重载」：长命进程用满 2 次就自锁，实测磁盘陈旧 27 分钟、
+  // 过了 15 分钟窗口 68 分钟毫无动作。删掉它：真正的闸已经是下面 f-632 的「同 pair 30 分钟 +
+  // 每小时 3 次熔断（每小时自解）」，那套会自恢复；永久关闸只留给「spawn 抛错」的 autoReloadOff。
   if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) return;
   // f-632：同一 (磁盘版本@载入版本) 组合 30 分钟内只试一次；一小时最多 3 次，超了就熔断。
   // 理由：重载失败时 pair 不变，重试同一个 pair 只会反复抖动（实测 23:08–23:12 连发 4 次同 pair）。

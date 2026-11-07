@@ -124,13 +124,35 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
   ok(afterClobber === 1, '板上节流键被抹掉后，进程内节流仍然只允许 1 次（真机 70 秒 3 次那个 bug）', `实际 ${afterClobber}`);
 }
 
-/* ⑦ 进程内节流有上限：连续多次 tick 也不会无限重载 */
+/* ⑦ f-644：长命进程不许「2 次后永久放弃」。真机现象：同一进程里尝试过 2 次后，
+     磁盘陈旧 27 分钟、过了 15 分钟窗口 68 分钟都毫无动作。
+     这里连续 4 个 tick（每次间隔 16 分钟、且把板上节流键抹掉模拟并发写者）都必须各触发一次。 */
+{
+  const start = Date.now() + 6 * 3600 * 1000;
+  const board = JSON.parse(JSON.stringify(base));
+  board.actions.push({ at: start - 40 * 60000, actor: 'scheduler', type: 'plugin-boot', codeMtime: diskMtime - 40 * 60000 });
+  writeBoard(board);
+  let fired = 0;
+  for (let i = 0; i < 4; i += 1) {
+    __tick(start + i * 16 * 60000);
+    const cur = readBoard();
+    if (reloads(cur).length > fired) fired = reloads(cur).length;
+    delete cur.sched.autoReloadAt;
+    delete cur.sched.autoReloadPairDisk;
+    delete cur.sched.autoReloadHourAt;
+    delete cur.sched.autoReloadCount;
+    writeBoard(cur);
+  }
+  ok(fired === 4, '同进程 4 个间隔 16 分钟的 tick 各触发一次（不再 2 次自锁）', `实际 ${fired}`);
+}
 {
   const now = Date.now() + 3 * 3600 * 1000;
   __tick(now);
   __tick(now + 16 * 60000);
   const n = reloads(readBoard()).length;
-  ok(n <= 2, '同一进程最多 2 次重载尝试', `实际 ${n}`);
+  // f-644：这条原来断言「同一进程最多 2 次」—— 那正是 bug 本身（长命进程直接自锁，磁盘陈旧 68 分钟不动）。
+  // 上限现在交给时间闸（同 pair 30 分钟 + 每小时 3 次熔断且自解），这里只保证「不是每 tick 都重载」。
+  ok(n >= 1 && n <= 3, '短窗口内不会每 tick 都重载（1~3 次）', `实际 ${n}`);
 }
 
 fs.rmSync(copyPath, { force: true });
