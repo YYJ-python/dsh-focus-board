@@ -646,7 +646,14 @@ function normalizeSuperFocus(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
   const item = current && current.id ? items.find((entry) => entry.id === current.id) : null;
   // 人指定的那条还开着 → 原样不动（机器不许换）
-  if (item && OPEN_STATUSES.has(item.status)) return { ...current, auto: false };
+  // f-556：机器自己的选择要能被自己纠偏 —— 机器选中的条目一旦变成 blocked，就重新挑一条能推的；
+  // 否则 ★ 会永远挂在一个不会被派发的条目上（实测：f-229 被机器选了之后就再没挪过）。
+  const keep =
+    item &&
+    ((current.by === 'human' && OPEN_STATUSES.has(item.status)) ||
+      item.status === 'open' ||
+      item.status === 'doing');
+  if (keep) return { ...current, auto: current.by !== 'human' };
   const next = pickSuperFocus(board, now);
   if (!next) {
     board.superFocus = null;

@@ -91,6 +91,22 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
   ok(/只剩受阻/.test(fb.reason || ''), '回落要在 reason 里写明「只剩受阻条目」', fb.reason);
 }
 
+// ④c f-556：机器自己选的条目变成 blocked 时要被自己纠偏；人选的 blocked 不动
+{
+  const b6 = m.__load();
+  b6.superFocus = { id: 'f-1', by: 'machine', at: NOW, auto: true, reason: '机器自选' };
+  const re = m.__norm(b6, NOW);
+  ok(re && re.id !== 'f-1' && re.by === 'machine', `机器选的 blocked 会被换掉（实得 ${re && re.id}）`);
+  const target = b6.items.find((i) => i.id === re.id);
+  ok(target && (target.status === 'open' || target.status === 'doing'), '换到的必须是能推的条目');
+}
+{
+  const b7 = m.__load();
+  b7.superFocus = { id: 'f-1', by: 'human', at: NOW, auto: false, reason: '人工指定' };
+  const kept = m.__norm(b7, NOW);
+  ok(kept && kept.id === 'f-1', '人指定的受阻条目仍然保留（人选的机器不许换）');
+}
+
 // ⑤ 交还机器
 const b4 = m.__load();
 m.__set(b4, 'f-3', NOW);
