@@ -760,6 +760,15 @@ function main() {
         lines.push(`可自动解封：机器车道有 ${blockedAuto.length} 条 blocked，探针还没跑过`);
       }
     }
+    // f-696：因「该会话正排着方向原生活」跳过的机机轮次（不算空转，得让人看见）。
+    {
+      const bs = board.sched && typeof board.sched === 'object' ? board.sched : {};
+      if (Number(bs.directionBusySkipped || 0) > 0) {
+        lines.push(
+          `方向会话占用：累计跳过 ${Number(bs.directionBusySkipped)} 条机机轮次（最近 ${new Date(Number(bs.directionBusyAt || 0)).toLocaleTimeString('zh-CN', { hour12: false })}）—— 这些轮次不记空转`,
+        );
+      }
+    }
     // f-632：自动重载熔断时别静默循环 —— 报告里直接说「需要人跑一次」。
     const st = (board.sched && typeof board.sched === 'object' ? board.sched : {});
     const blockedAt = Number(st.autoReloadBlockedAt || 0);

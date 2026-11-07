@@ -777,11 +777,23 @@ function recentSuperFocusIds(board, now = Date.now(), windowMs = SUPER_STICKY_MS
   return recent;
 }
 
-function pickSuperFocus(board, now = Date.now()) {
+/**
+ * 机器自选超级焦点。
+ *
+ * f-694（2026-11-08 04:58 实测）：机器自选允许回落到 blocked → 形成永动机式抖动
+ * —— `super-focus-normalized` 每 2~6 分钟一次（f-636↔f-229↔f-693），理由全是「已不在未收尾清单，
+ * 机器补选（没有能推的了，只剩受阻条目）」。链条是：pick 回落到 blocked → 下一轮 normalize 的 keep
+ * 判它「不是 open|doing」→ 再 pick（f-646 的窗口只拦「刚被换下的」，拦不住池子里互为唯一的两条）→ 再换。
+ * 而 blocked 条目本来就不会被派发（schedTick 的状态白名单只放 open|doing），这个 ★ 除了点亮面板没有任何作用。
+ * 所以 `allowBlockedFallback` 只给**人**的路径留回落；机器自选传 false —— 没有能推的就返回 null，
+ * 让「此刻没有 ★」成为一条可读事实，而不是被一个推不动的指针掩盖。
+ */
+function pickSuperFocus(board, now = Date.now(), options = {}) {
+  const allowBlockedFallback = options.allowBlockedFallback !== false;
   const items = Array.isArray(board.items) ? board.items : [];
   // f-556：机器自选优先只从「能推的」里挑。blocked 条目不会被派发，把 ★ 挂上去等于把
   // 「最高调度优先权」给了一个推不动的东西（实测两次补选都落在 blocked 的 f-229，
-  // 而当时 f-541/f-540 都是 open）。只有一条能推的都没有时，才回落到 blocked —— 那也比没有超焦好。
+  // 而当时 f-541/f-540 都是 open）。
   const active = items.filter((item) => item.status === 'open' || item.status === 'doing');
   const blocked = items.filter((item) => item.status === 'blocked');
   // f-559：聚光灯是给人的 —— 机器活（lane='auto'）不许抢人的 ★。层次：
@@ -789,7 +801,8 @@ function pickSuperFocus(board, now = Date.now()) {
   // ② 排在 ③ 前，是为了不和 f-556 打架：★ 不挂在推不动的条目上，哪怕那条是人的。
   const humanActive = active.filter((item) => item.lane !== 'auto');
   const humanBlocked = blocked.filter((item) => item.lane !== 'auto');
-  const tiers = [humanActive, active, humanBlocked, blocked];
+  // f-694：tiers 就是「机器愿意把 ★ 挂到哪」的完整定义 —— 不在这个清单里的状态，机器一律不选。
+  const tiers = allowBlockedFallback ? [humanActive, active, humanBlocked, blocked] : [humanActive, active];
   const bestOf = (list) => {
     let best = null;
     let bestScore = -1;
@@ -841,7 +854,8 @@ function normalizeSuperFocus(board, now = Date.now()) {
       ? OPEN_STATUSES.has(item.status)
       : (item.status === 'open' || item.status === 'doing') && machineCanAdvance(item));
   if (keep) return { ...current, auto: current.by !== 'human' };
-  const next = pickSuperFocus(board, now);
+  // f-694：机器自选不走 blocked 回落 —— 没有可推进条目时宁可没有 ★（见 pickSuperFocus 注释）。
+  const next = pickSuperFocus(board, now, { allowBlockedFallback: false });
   if (!next) {
     board.superFocus = null;
     return null;
@@ -851,10 +865,10 @@ function normalizeSuperFocus(board, now = Date.now()) {
     by: 'machine',
     at: now,
     auto: true,
+    // f-694：next 现在不可能是 blocked（机器自选不再回落），「只剩受阻条目」那句随之删掉 ——
+    // 留着就是一句永远不会出现的假话。
     reason:
       (current && current.id ? `${current.id} 已不在未收尾清单，机器补选` : '没有超级焦点，机器自选') +
-      // f-556：回落也要说清楚 —— 不是因为「只剩受阻的」而选它，才会有人去改它。
-      (next.status === 'blocked' ? '（没有能推的了，只剩受阻条目）' : '') +
       // f-559：人的事都清空了才轮到机器活，写清楚免得人以为 ★ 被机器抢了。
       (next.lane === 'auto' ? '（人的事都清空了，暂用机机条目）' : '') +
       // f-575：全账本都在等人/等授权时也要说清楚 —— 这不是「最该推的」，是「只能选它」。
@@ -879,11 +893,27 @@ function effectiveSuperFocus(board, now = Date.now()) {
   if (after !== before) {
     // f-646：把「为什么换」一起留痕 —— 以前只有 from/to，事后无法判断是「旧条目收尾了」
     // 还是「池子一动就重挑」，也就没法给这条 bug 定性。
-    logAction(board, 'scheduler', 'super-focus-normalized', {
-      from: before,
-      to: after,
-      reason: textOf(state && state.reason).slice(0, 120),
-    });
+    if (!after) {
+      // f-694：★ 变成「无」同样要留痕 —— 否则「面板为什么没有指针」只能翻 sched 猜。
+      // 这条也是抖动停止的观测点：止住之后这里最多在「可推进清零」那一刻出现一次。
+      const all = Array.isArray(board.items) ? board.items : [];
+      const runnable = all.filter(
+        (item) => (item.status === 'open' || item.status === 'doing') && machineCanAdvance(item),
+      ).length;
+      const blockedN = all.filter((item) => item.status === 'blocked').length;
+      logAction(board, 'scheduler', 'super-focus-empty', {
+        from: before,
+        reason:
+          `没有可推进条目（open/doing 可推 ${runnable} 条，blocked ${blockedN} 条）` +
+          ' —— 机器 ★ 不再落到 blocked 上（f-694）',
+      });
+    } else {
+      logAction(board, 'scheduler', 'super-focus-normalized', {
+        from: before,
+        to: after,
+        reason: textOf(state && state.reason).slice(0, 120),
+      });
+    }
     saveBoard(board);
   }
   return state;
@@ -914,7 +944,9 @@ function superAction(board, args, now = Date.now()) {
   const state = normalizeSuperFocus(board, now);
   if (!state) {
     saveBoard(board);
-    return { ok: true, text: '超级焦点已清空：账本里没有未收尾条目可选' };
+    // f-694：这句原来写「账本里没有未收尾条目可选」，但清空也可能是「有未收尾、只是全推不动」——
+    // 那正是 blocked 回落的旧路径。现在机器自选不碰 blocked，话得说实话。
+    return { ok: true, text: '超级焦点已清空：没有可推进的未收尾条目（open/doing 为零，或都在等人/等授权）—— 机器不会把 ★ 挂到 blocked 上' };
   }
   const item = (board.items || []).find((entry) => entry.id === state.id);
   const title = item ? textOf(item.title) : '';
@@ -4619,6 +4651,19 @@ async function hostDispatch() {
   }
 }
 
+/**
+ * f-695：方向的「最近一次产出」——只在条目被创建 / 收尾 / 搁置时推进。
+ * 不能拿 item.updatedAt 当产出：doctor 修悬空引用、清理也会写条目（03:57:43 的
+ * orphan-link 修复把 f-333/334/485 的 updatedAt 刷成当前，方向被当成刚干完活）。
+ */
+function markDirectionProduced(board, directionId, now = Date.now()) {
+  const id = textOf(directionId);
+  if (!id) return;
+  const raw = (board.directions || []).find((entry) => textOf(entry && entry.id) === id);
+  if (!raw) return;
+  raw.producedAt = Number(now) || Date.now();
+}
+
 function openAction(board, args, sessionId, now) {
   const title = textOf(args.title);
   if (!title) return { ok: false, text: 'open 需要 title（一句话任务名）。' };
@@ -4677,6 +4722,7 @@ function openAction(board, args, sessionId, now) {
   // 机机条目一建出来就按机器车道的规矩收敛（否则一个 choice 就能把整条路堵死）。
   enforceMachineLane(item);
   board.items.push(item);
+  markDirectionProduced(board, item.directionId, now);
   saveBoard(board);
   if (textOf(args.grant)) {
     try {
@@ -4886,6 +4932,7 @@ function closeAction(board, args, now) {
   // 回滚口径（f-402）：收尾时可以补写；高风险动作没有就写「不可回滚 + 为什么」。
   if (args.rollback !== undefined) item.rollback = textOf(args.rollback).slice(0, 300);
   touch(item);
+  markDirectionProduced(board, item.directionId, now);
   const woken = enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);
   const open = openItems(board);
@@ -4910,6 +4957,7 @@ function dropAction(board, args, now) {
     item.conclusion = reason.slice(0, 800);
   }
   touch(item);
+  markDirectionProduced(board, item.directionId, now);
   enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);
   const open = openItems(board);
@@ -11966,6 +12014,8 @@ function normalizeDirections(raw) {
       nativeNextAt: Number(entry.nativeNextAt || 0),
       // f-339：上次自适应调节奏的时刻（30 分钟滞后用）。不进白名单就会被读盘抹掉（l-395）。
       tunedAt: Number(entry.tunedAt || 0),
+      // f-695：方向自己的「最近一次产出」（条目建/收/搁时写）。不进白名单会被读盘抹掉（l-395）。
+      producedAt: Number(entry.producedAt || 0),
       // 退役 / 候选一律不启用：只信 enabled 会被旧账本里的 true 顶回来，出现「已退役却在跑」。
       enabled: entry.enabled !== false && status !== 'proposed' && status !== 'retired',
       schedule: normalizeDirectionSchedule(entry.schedule),
@@ -12052,13 +12102,14 @@ function directionRetireSignal(dir, items, now = Date.now(), opts = {}) {
     (it) => it && textOf(it.directionId) === textOf(dir && dir.id),
   );
   const status = { open: 0, doing: 0, blocked: 0, pending: 0, done: 0, dropped: 0 };
-  let lastActivityAt = Number((dir && dir.lastRunAt) || 0);
+  // f-695：产出时钟用 producedAt / createdAt，不看 item.updatedAt（doctor 修复会写它）。
+  let lastActivityAt = Math.max(Number((dir && dir.producedAt) || 0), Number((dir && dir.createdAt) || 0));
   for (const it of mine) {
     const key = ['open', 'doing', 'blocked', 'pending', 'done', 'dropped'].includes(textOf(it.status))
       ? textOf(it.status)
       : 'open';
     status[key] += 1;
-    lastActivityAt = Math.max(lastActivityAt, Number(it.updatedAt || 0), Number(it.createdAt || 0));
+    lastActivityAt = Math.max(lastActivityAt, Number(it.createdAt || 0));
   }
   const open = status.open + status.doing + status.blocked;
   const bornAt = Number((dir && (dir.acceptedAt || dir.createdAt)) || 0);
@@ -13472,10 +13523,12 @@ function directionAutoTune(board, now = Date.now()) {
     // f-339：idle 看「最近一次产出」（该方向名下条目的 createdAt/updatedAt），不看「最近一次跑」。
     // 原生任务每 30–60 分钟都会唤醒一次并刷新 lastRun/nativeDeliveredAt —— 按那些字段算，
     // 一个每轮都无事可做的方向永远「不闲」，「空闲 3h+ 放松」这一档永不触发（实测 d-16）。
-    let lastProduced = Number(dir.createdAt || 0);
+    // f-695：用方向自己的 producedAt + 条目的 createdAt（创建时间是不可变的），
+    // 不再看 item.updatedAt —— doctor 修悬空引用会把它刷成当前，方向被当成刚干完活。
+    let lastProduced = Math.max(Number(dir.producedAt || 0), Number(dir.createdAt || 0));
     for (const item of Array.isArray(board.items) ? board.items : []) {
       if (textOf(item.directionId) !== dir.id) continue;
-      lastProduced = Math.max(lastProduced, Number(item.createdAt || 0), Number(item.updatedAt || 0));
+      lastProduced = Math.max(lastProduced, Number(item.createdAt || 0));
     }
     const idleHours = lastProduced ? (now - lastProduced) / 3600000 : 0;
     const openAuto = openAutoOf(dir.id);
@@ -14553,6 +14606,24 @@ function schedTick(now = Date.now()) {
     : { seen: (board.sched && board.sched.seen) || {}, matched: [], scan: (board.sched && board.sched.scan) || null };
   const seen = scan.seen;
   const pending = new Set(cfg.jobs.map((job) => `${job.itemId}:${job.kind}`));
+  // f-696：哪些会话「正排着方向原生活」—— 队列里还没发出去的 direction job 指向的方向宿主会话。
+  // 用它来避免机机轮次与方向活共用同一会话（两条流互相等，机机那轮必然没产出）。
+  const directionBusySessions = new Set();
+  {
+    const pendingDirectionIds = new Set(
+      (Array.isArray(cfg.jobs) ? cfg.jobs : [])
+        .filter((job) => job && job.kind === 'direction' && textOf(job.directionId))
+        .map((job) => textOf(job.directionId)),
+    );
+    if (pendingDirectionIds.size) {
+      for (const dir of normalizeDirections(board.directions)) {
+        if (!dir || !pendingDirectionIds.has(textOf(dir.id))) continue;
+        const host = textOf(dir.hostSessionId);
+        if (host) directionBusySessions.add(host);
+      }
+    }
+  }
+  let skippedDirectionBusy = 0;
   const runs = { ...cfg.runs };
   const enqueued = [];
 
@@ -14967,6 +15038,13 @@ function schedTick(now = Date.now()) {
     }
     if (pending.has(`${item.id}:auto`)) continue;
     if (!isSuperItem && Number(run.autoNextAt || 0) > now) continue;
+    // f-696：别把机机轮次塞进「正排着方向原生活」的会话 —— 两条流共用同一个会话时，
+    // 后到的等前者，机机这一轮既没产出、还可能污染方向的上下文（实测 20/20 样本落在方向宿主会话）。
+    // 注意：这里只拦「有未发出的 direction job 指向它」的会话，不拦「这个会话存在」。
+    if (textOf(item.sessionId) && directionBusySessions.has(textOf(item.sessionId))) {
+      skippedDirectionBusy += 1;
+      continue;
+    }
     // 人提的条目可能还没有会话归属：先落到它那条大方向自己的会话（机器车道，不是人的对话）。
     if (!textOf(item.sessionId) && textOf(item.directionId)) {
       const ownerDir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
@@ -15049,6 +15127,12 @@ function schedTick(now = Date.now()) {
       autoStuck: '',
       lastKind: 'auto',
     };
+    machineDirty = true;
+  }
+  // f-696：本 tick 因「该会话正排着方向原生活」而没派的条数（不算空转，报告里能看到）。
+  if (skippedDirectionBusy && board.sched && typeof board.sched === 'object') {
+    board.sched.directionBusySkipped = Number((board.sched.directionBusySkipped || 0) + skippedDirectionBusy);
+    board.sched.directionBusyAt = now;
     machineDirty = true;
   }
   // f-483：本 tick 因「同目标正在被改」跳过的条数（报告里能看到，不算空转）。
