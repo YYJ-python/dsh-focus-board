@@ -10965,6 +10965,127 @@ function rearmMachineRun(board, item, now = Date.now(), opts = {}) {
 }
 
 /**
+ * f-649：blocked「到点自动解锁」—— 把 scripts/blocked-audit.mjs 那份清单接成闭环。
+ *
+ * 为什么（2026-11-08 02:09 实测）：车道健康度「可推进 0 条 · blocked 8 条」，而那 8 条里
+ * f-636(04:10) / f-631(07:30) / f-627(08:20) / f-635(09:00) 的恢复判据就是「到点跑一条命令」。
+ * f-640 只把「到点没到」列成清单，没有任何机制在到点后把条目解回来 —— 到点那一刻没人看见，
+ * 车道就一直 0 可推进。这里补的就是那半步。
+ *
+ * 判据（四条全中才解锁，宁可晚一轮也不误开）：
+ *   ① stall.owner=machine —— 等人 / 等授权的绝不自动解（f-571/f-551 那条口径不动）；
+ *   ② 文本里能解析出时刻，且**已经过点**（不做顺延：写 04:10 就是今天 04:10）；
+ *   ③ 文本里有「机器能跑」的判据（fastapi.batch / prod_ops / dirty== / check_*.py…）——
+ *      这一条是实测补的：f-6 的 next 是「等一次真实上传（07:00 兜底…）」，只有时刻没有命令，
+ *      04:10 那类时间一到就把它解开会变成每轮空派，除非人真的上传过；
+ *   ④ 文本里没有「需要人 / 等授权 / 等上传」这类人挡着的字。
+ *
+ * 解锁动作：status=open、stall=null、next 前缀写清「到点复查（<时刻> 已过，机器自动解锁）」、
+ * 用 rearmMachineRun 把 idle 代次清零（f-139：不清就会被立刻再判一次空转，5 轮后打回 blocked）、
+ * 落 `blocked-auto-unlock` 留痕。复查结果写进 `sched.blockedAudit`，面板/报告可直接读。
+ *
+ * 与 scripts/blocked-audit.mjs 的 classifyRecovery 是**同一条口径的两份实现**（那份是脚本、
+ * index.js 不能 import 它 —— 单测会把 index.js 复制到 test/.tmp 再 import，相对路径会断）。
+ * 两边漂移由 test/blocked-auto-unlock.mjs 的对照断言拦（同一段文字必须给出同一个 due/是否过点）。
+ */
+const BLOCKED_AUDIT_MS = 10 * 60 * 1000;
+const RECOVERY_CLOCK_RE = /(\d{1,2}):(\d{2})/;
+const RECOVERY_DIAN_RE = /(\d{1,2})\s*点后/;
+const RECOVERY_TOMORROW_RE = /明早|明天|次日/;
+const RECOVERY_HUMAN_RE = /(?<!不)需要人|等(人|授权|外部)|等人回|等上传|等你/;
+const RECOVERY_MACHINE_RE =
+  /dirty\s*==|dirty\s*===|fastapi\.batch|fastapi\.task_batch|GET\s+\/api\/|prod_ops|check_[a-z_]+\.(py|mjs)|python\s+superassets\/tools\//i;
+
+/** 从一段文字里解析「到点没」—— 纯函数，便于与 blocked-audit.mjs 对照。 */
+function recoveryDueAt(text, now = Date.now()) {
+  const t = String(text || '');
+  const hm = RECOVERY_CLOCK_RE.exec(t);
+  const dian = RECOVERY_DIAN_RE.exec(t);
+  let due = 0;
+  if (hm || dian) {
+    const hh = Number((hm || dian)[1]);
+    const mm = hm ? Number(hm[2]) : 0;
+    if (hh < 24 && mm < 60) {
+      const d = new Date(now);
+      d.setHours(hh, mm, 0, 0);
+      due = d.getTime();
+    }
+  } else if (RECOVERY_TOMORROW_RE.test(t)) {
+    const d = new Date(now);
+    d.setDate(d.getDate() + 1);
+    d.setHours(0, 0, 0, 0);
+    due = d.getTime();
+  }
+  if (!due) return { dueAt: null, dueLocal: '', passed: null };
+  const d = new Date(due);
+  const pad = (n) => String(n).padStart(2, '0');
+  return {
+    dueAt: due,
+    dueLocal: `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
+    passed: now >= due,
+  };
+}
+
+/** 一轮 blocked 复查 + 到点解锁。节流 10 分钟；返回 null 表示这轮跳过。 */
+function blockedAuditTick(board, now = Date.now()) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  const last = Number(sched.blockedAuditAt || 0);
+  if (last && now - last < BLOCKED_AUDIT_MS) return null;
+  const items = Array.isArray(board.items) ? board.items : [];
+  const blocked = items.filter((item) => item && item.status === 'blocked');
+  const due = [];
+  const machineCheck = [];
+  const human = [];
+  const unknown = [];
+  const unlocked = [];
+  for (const item of blocked) {
+    const stall = item.stall && typeof item.stall === 'object' ? item.stall : {};
+    const owner = textOf(stall.owner);
+    const blob = [item.next, stall.note, stall.stallNote]
+      .filter(Boolean)
+      .map((x) => textOf(x))
+      .join(' ； ');
+    const info = recoveryDueAt(blob, now);
+    const isHuman = owner === 'human' || owner === 'authorization' || RECOVERY_HUMAN_RE.test(blob);
+    const isMachineCheck = RECOVERY_MACHINE_RE.test(blob);
+    if (isHuman) human.push(item.id);
+    if (isMachineCheck) machineCheck.push(item.id);
+    if (!isHuman && !isMachineCheck && !info.dueAt) unknown.push(item.id);
+    if (info.dueAt) due.push({ id: item.id, dueLocal: info.dueLocal, passed: info.passed === true, owner });
+    if (!info.dueAt || !info.passed || owner !== 'machine' || isHuman || !isMachineCheck) continue;
+    if (textOf(item.lane) !== 'auto') continue; // 人的车厢由人自己解；机器只解自己车道上的
+    const prevNext = textOf(item.next).slice(0, 160);
+    item.status = 'open';
+    item.stall = null;
+    item.next = `到点复查（${info.dueLocal} 已过，机器自动解锁）：${prevNext}`;
+    item.updatedAt = now;
+    rearmMachineRun(board, item, now, { reason: 'time-window-passed', from: 'blocked' });
+    unlocked.push(item.id);
+  }
+  // rearmMachineRun 会整份替换 board.sched（`board.sched = { ...sched, runs }`），
+  // 上面拿的 sched 可能已经是个孤儿对象 —— 复查记录必须写到**当前**的 board.sched 上，
+  // 否则 unlocked 明明发生了、blockedAudit 却消失（本单测第一版就是这么红的）。
+  const live = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  live.blockedAuditAt = now;
+  live.blockedAudit = {
+    checkedAt: now,
+    blocked: blocked.length,
+    due,
+    machineCheck,
+    human,
+    unknown,
+    unlocked,
+  };
+  if (unlocked.length) {
+    logAction(board, 'scheduler', 'blocked-auto-unlock', {
+      items: unlocked.slice(0, 10),
+      due: due.filter((row) => unlocked.includes(row.id)),
+    });
+  }
+  return { unlocked, due, blocked: blocked.length };
+}
+
+/**
  * 机机复活：把「因 idle 停住」的机器条目重新武装一轮。
  *
  * 为什么需要：schedTick 对 blocked 直接 continue，而 idle 闸门用 generation 判断
@@ -12995,6 +13116,10 @@ function mergeSchedFromDisk(local) {
     // （真机证据：23:11:56 有 super-session-rotated 留痕，sched.superRetired 却是 null）。
     // 与 seen / machineSent 同口径：只增不减，同 id 去重，留最近 5 条。
     superRetired: Array.isArray(local.superRetired) ? [...local.superRetired] : [],
+    // f-649：blocked 到点复查的结果由 60s 定时器写，不在 tick 的快照里 —— 不进这个白名单就会被
+    // tick 收尾整份覆盖（l-717 同坑第 N 次）。默认空，下面按「盘上更晚就用盘上的」合并。
+    blockedAuditAt: Number(local.blockedAuditAt || 0),
+    blockedAudit: local.blockedAudit && typeof local.blockedAudit === 'object' ? local.blockedAudit : null,
   };
   let disk = null;
   try {
@@ -13042,6 +13167,12 @@ function mergeSchedFromDisk(local) {
   // f-629：superRetired 只增不减（盘上 + 内存并集，去重，留最近 5 条）—— 轮换记录不许被旧快照抹掉。
   const diskRetired = Array.isArray(sched.superRetired) ? sched.superRetired : [];
   out.superRetired = [...new Set([...out.superRetired, ...diskRetired].filter(Boolean))].slice(-5);
+
+  // f-649：blocked 到点复查（blockedAudit/blockedAuditAt）同理 —— 取「复查时间更晚」的那份。
+  const diskAudit = sched.blockedAudit && typeof sched.blockedAudit === 'object' ? sched.blockedAudit : null;
+  const mineAuditAt = Number((out.blockedAudit && out.blockedAudit.checkedAt) || 0);
+  if (diskAudit && Number(diskAudit.checkedAt || 0) >= mineAuditAt) out.blockedAudit = diskAudit;
+  out.blockedAuditAt = Math.max(Number(sched.blockedAuditAt || 0), Number(out.blockedAuditAt || 0));
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
@@ -15491,6 +15622,14 @@ export function apply(ctx) {
           if (doctorTick(board, Date.now())) saveBoard(board);
         } catch {
           /* 自检失败不拖垮调度 */
+        }
+        // f-649：blocked 到点自动解锁（10 分钟节流）。放在 60s 定时器里而不是 schedTick 内部，
+        // 是因为 schedTick 会按节奏整段跳过（夜里一小时才盘一次），而「04:10 到点」不能等到下个整点。
+        try {
+          const board = loadBoard();
+          if (blockedAuditTick(board, Date.now())) saveBoard(board);
+        } catch {
+          /* 复查失败不拖垮调度 */
         }
         // 大方向到点后由宿主自己发（不需要浏览器）；面板只负责其余动作。
         try {
