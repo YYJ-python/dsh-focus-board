@@ -8294,6 +8294,8 @@ function createGiteeJudgeItem(repo, mainBranch, row, sessionId) {
     source: 'gitee',
   };
   board.items.push(item);
+  // 记下这次确认：文件数不变就不再刷新条目（见函数头注释）。
+  board.dirtyAcks = { ...acks, [project]: { count: dirtyCount, itemId: item.id, at: now } };
   saveBoard(board);
   return { ok: true, id: item.id, reused: false };
 }
@@ -8307,8 +8309,22 @@ function createGiteeJudgeItem(repo, mainBranch, row, sessionId) {
  * 机器完全能按文件路径/内容判归属。所以现在建成机机条目：机器自己映射、自己收口，
  * 映射不到才独立 commit；push 仍按发版仪式走。
  */
+/**
+ * f-341：同一批「未提交改动」被反复扫描时，不要每轮都刷新条目。
+ *
+ * 实测：superassets 那 3 处改动先后被 f-320、f-341 两条条目接手，每次盘查都把
+ * updatedAt 推后、把标题里的数量重写一遍，条目永远不进 idle，于是「按文件映射归属」
+ * 这段动作被重复派活、重复回答同一件事。现在加一份确认（`board.dirtyAcks[repo]`）：
+ * 文件数与上次确认一致时只回 reused，不动 updatedAt、不改标题；只有数量变了才重新激活。
+ * 另外 directionId 不再写死 d-8（那条方向已退役，写死会让新条目落进不再派活的方向）。
+ */
 function ensureDirtyItem(project, dirtyCount, mainBranch) {
   const board = loadBoard();
+  const acks = board.dirtyAcks && typeof board.dirtyAcks === 'object' ? board.dirtyAcks : {};
+  const ack = acks[project] && typeof acks[project] === 'object' ? acks[project] : null;
+  if (ack && Number(ack.count) === Number(dirtyCount)) {
+    return { ok: true, id: ack.itemId, reused: true, acked: true };
+  }
   // 同一个 repo 的未提交改动只留一条：以前标题里带 dirtyCount，数量一变就又造一条。
   const existing = board.items.find(
     (item) =>
@@ -8348,7 +8364,7 @@ function ensureDirtyItem(project, dirtyCount, mainBranch) {
     options: [],
     issues: [],
     lane: 'auto',
-    directionId: 'd-8',
+    directionId: '',
     origin: 'machine',
     stall: { owner: 'machine', note: '机器自判归属并收口；commit 不需要人点头，push 才要' },
     verify: { mode: 'machine', checklist: [], result: null },
@@ -11757,8 +11773,12 @@ function directionAutoTune(board, now = Date.now()) {
   // f-337：只数「还能被派活」的条目。blocked / pending 是不会自己往前走的
   // （等条件 / 等授权 / 主动搁置），把它们算进积压会让方向永久停在收紧档 ——
   // 实测 13 条 openAuto 里 10 条 blocked，autotune 因此从没放松过。
-  const openAuto = (board.items || []).filter(
-    (item) => textOf(item.lane) === 'auto' && (item.status === 'open' || item.status === 'doing'),
+  // f-339：积压按**这条方向自己的**条目算。原来用全局面板上的 open/doing —— 只要别的
+  // 方向有 ≥3 条在跑，所有方向都被收紧到 base/2，谁也无法进入「空闲放松」档。
+  const openAutoOf = (dirId) => (board.items || []).filter(
+    (item) => textOf(item.lane) === 'auto'
+      && (item.status === 'open' || item.status === 'doing')
+      && textOf(item.directionId) === dirId,
   ).length;
   // normalizeDirections 产出的是**副本**：必须按 id 写回 board.directions，
   // 否则改了内存里的副本、saveBoard 存的是原对象，等于什么都没调（2026-11-06 实测）。
@@ -11779,6 +11799,7 @@ function directionAutoTune(board, now = Date.now()) {
       lastProduced = Math.max(lastProduced, Number(item.createdAt || 0), Number(item.updatedAt || 0));
     }
     const idleHours = lastProduced ? (now - lastProduced) / 3600000 : 0;
+    const openAuto = openAutoOf(dir.id);
     let target = base;
     if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));
     else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);
