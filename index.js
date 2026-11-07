@@ -373,6 +373,8 @@ function mergeWasteRecent(a, b) {
       nextInMin: Number(row.nextInMin || 0),
       // f-549：这一轮是不是超焦 —— 同样必须显式带过，否则报告里看不出「超焦占了多少空转样本」。
       super: row.super === true,
+      // f-619：空转归因（no-session / session-busy / session-silent）—— 白名单不加就等于没记。
+      why: textOf(row.why),
       // f-607：该条目在窗口内的真实条数（下面会按 WASTE_PER_ITEM_MAX 截断，只靠行数会少算）。
       count: Number(row.count || 0),
     }));
@@ -14223,9 +14225,26 @@ function schedTick(now = Date.now()) {
         const lastNoteAt = Array.isArray(item.notes) && item.notes.length
           ? Number(item.notes[item.notes.length - 1].at || 0)
           : 0;
+        // f-619：空转要归因 —— 只记 no-write 看不出「为什么没产出」，于是每轮只能靠猜挑下一刀。
+        // 三档全部来自当场可查的事实（会话是否存在、派发后会话有没有新活动），不写推测。
+        const whyNoop = (() => {
+          const sid = textOf(item.sessionId);
+          if (!sid) return 'no-session';
+          const sessionsMap =
+            board.sched && board.sched.machineSessions && typeof board.sched.machineSessions === 'object'
+              ? board.sched.machineSessions
+              : {};
+          const session = sessionsMap[sid] && typeof sessionsMap[sid] === 'object' ? sessionsMap[sid] : null;
+          if (!session) return 'no-session';
+          const sessionAt = Number(session.at || 0);
+          const sentAtMs = Number(run.autoSentAt || 0);
+          // 会话在本轮派发之后又活跃过 = 它说了话但账本没被改写；否则很可能还在跑上一轮。
+          return sessionAt && sentAtMs && sessionAt > sentAtMs ? 'session-silent' : 'session-busy';
+        })();
         board.sched.waste = pushWasteNoop(board.sched.waste, {
           itemId: item.id,
           at: now,
+          why: whyNoop,
           // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；账本被改但只改了 note = note-only；
           // 连 note 都没写 = no-write（f-563 新增 note-only，否则「只写 note」会把自己洗白成有进展）。
           kind: generation < lastGeneration ? 'no-scan' : noteOnly ? 'note-only' : 'no-write',

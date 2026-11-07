@@ -269,6 +269,21 @@ function main() {
           return `${row.id}×${row.count}${tag}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
         })
         .join('、');
+    // f-619：光有「谁在烧」不够，还要「为什么没产出」——三档全部来自账本里当场可核的事实。
+    const whyCount = new Map();
+    for (const row of wasteRecent) {
+      const key = String((row && row.why) || 'unknown');
+      whyCount.set(key, (whyCount.get(key) || 0) + 1);
+    }
+    if (whyCount.size) {
+      const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => {
+        const label =
+          key === 'no-session' ? '无机器会话' : key === 'session-busy' ? '会话还在跑上一轮' : key === 'session-silent' ? '会话说完了没落账' : key;
+        return `${label} ${n}`;
+      });
+      const total = [...whyCount.values()].reduce((a, b) => a + b, 0);
+      lines.push(`空转归因（窗口内 ${total} 条）：${parts.join(' / ')}`);
+    }
       lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
     }
   }
