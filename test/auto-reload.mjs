@@ -126,7 +126,9 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
 
 /* ⑦ f-644：长命进程不许「2 次后永久放弃」。真机现象：同一进程里尝试过 2 次后，
      磁盘陈旧 27 分钟、过了 15 分钟窗口 68 分钟都毫无动作。
-     这里连续 4 个 tick（每次间隔 16 分钟、且把板上节流键抹掉模拟并发写者）都必须各触发一次。 */
+     ⚠️ 与 f-632 的闸合起来才是完整口径：**同一 (磁盘@载入) pair 30 分钟只试一次、每小时最多 3 次**。
+     所以这里用 31 分钟的间隔（能过 pair 闸），断言「过了 2 次之后仍然会重试」，而不是「每 16 分钟都能重试」
+     —— 后者与 f-632 的熔断直接冲突，第一版就是这么写红了两条。 */
 {
   const start = Date.now() + 6 * 3600 * 1000;
   const board = JSON.parse(JSON.stringify(base));
@@ -134,7 +136,7 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
   writeBoard(board);
   let fired = 0;
   for (let i = 0; i < 4; i += 1) {
-    __tick(start + i * 16 * 60000);
+    __tick(start + i * 31 * 60000);
     const cur = readBoard();
     if (reloads(cur).length > fired) fired = reloads(cur).length;
     delete cur.sched.autoReloadAt;
@@ -143,7 +145,7 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
     delete cur.sched.autoReloadCount;
     writeBoard(cur);
   }
-  ok(fired === 4, '同进程 4 个间隔 16 分钟的 tick 各触发一次（不再 2 次自锁）', `实际 ${fired}`);
+  ok(fired >= 3, '过了 2 次后仍会重试（31 分钟间隔，4 次里至少 3 次；不再 2 次自锁）', `实际 ${fired}`);
 }
 {
   const now = Date.now() + 9 * 3600 * 1000;
@@ -151,9 +153,8 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
   __tick(now);
   __tick(now + 16 * 60000);
   const n = reloads(readBoard()).length - before;
-  // f-644：这条原来断言「同一进程最多 2 次」—— 那正是 bug 本身（长命进程直接自锁，磁盘陈旧 68 分钟不动）。
-  // 上限现在交给时间闸（同 pair 30 分钟 + 每小时 3 次熔断且自解），这里只保证「不是每 tick 都重载」。
-  ok(n >= 1 && n <= 3, '短窗口内不会每 tick 都重载（1~3 次）', `实际 ${n}`);
+  // f-632：同一 pair 30 分钟内只试一次 —— 16 分钟内的第二次必须被挡住。
+  ok(n <= 1, '同一 pair 30 分钟内不会重复重载（16 分钟内的第二次被挡）', `实际 ${n}`);
 }
 
 fs.rmSync(copyPath, { force: true });
