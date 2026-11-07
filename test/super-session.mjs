@@ -18,8 +18,8 @@ const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const tmpDir = new URL('./.tmp/', import.meta.url);
 fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = new URL('./index-super.mjs', tmpDir);
-fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure, mergeBoardSidecar as __merge, mergeSchedFromDisk as __mergeSched };\n`, 'utf8');
-const { __ensure, __merge, __mergeSched } = await import(copyPath.href);
+fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure, mergeBoardSidecar as __merge, mergeSchedFromDisk as __mergeSched, saveBoard as __save };\n`, 'utf8');
+const { __ensure, __merge, __mergeSched, __save } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -178,6 +178,28 @@ ok(/super-session-fallback/.test(src), '建会话失败要留痕并退回原会�
   for (const key of ['superSessionId', 'superSessionAt', 'superSessionCwd', 'superRetired']) {
     ok(new RegExp(`\\b${key}:`).test(outBlock), `mergeSchedFromDisk 并回名单里有 ${key}（加了字段忘了并回 = 红灯）`);
   }
+}
+
+/* 10) f-663：写界合并 —— 盘上的只增不减字段，不能被内存里的旧快照抹掉 */
+{
+  writeBoard({ sched: { superRetired: ['session-old-1', 'session-old-2'], superSessionId: 'session-disk', superSessionAt: 999 } });
+  const stale = { items: [], directions: [], actions: [], sched: { superSessionId: 'session-mem', superSessionAt: 1 } };
+  __save(stale);
+  const disk = readBoard();
+  ok(Array.isArray(disk.sched.superRetired) && disk.sched.superRetired.length === 2, '盘上的 superRetired 不被旧快照抹掉', JSON.stringify(disk.sched.superRetired));
+  ok(disk.sched.superSessionId === 'session-disk', 'superSession* 取盘上更晚的', String(disk.sched.superSessionId));
+}
+{
+  writeBoard({ sched: {} });
+  const withRetired = { items: [], directions: [], actions: [], sched: { superRetired: ['session-mem-1'] } };
+  __save(withRetired);
+  ok((readBoard().sched.superRetired || []).includes('session-mem-1'), '内存里有、盘上没有 → 写进盘');
+}
+{
+  writeBoard({ sched: { seen: { 'f-x': { seq: 10, at: 1 } } } });
+  const mine = { items: [], directions: [], actions: [], sched: { seen: { 'f-x': { seq: 3, at: 9 } } } };
+  __save(mine);
+  ok(Number(readBoard().sched.seen['f-x'].seq) === 10, 'seen 同 id 取 seq 大的', JSON.stringify(readBoard().sched.seen['f-x']));
 }
 
 console.log(`\n${pass} passed`);

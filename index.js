@@ -462,6 +462,52 @@ function pushWasteNoop(waste, entry) {
   };
 }
 
+/**
+ * f-663：sched 里「只增不减」的字段必须在**写盘那一刻**再跟磁盘并一次。
+ *
+ * 以前这段并回放在调用方（`mergeSchedFromDisk`），但 tick 的读盘可能早于另一次写 —— union 拿到的是旧盘，
+ * 等 tick 收尾整份写 sched 时，就把这期间新写进去的记录抹了。实测：f-629 在 tick 层加完并回后，
+ * 01:48:32 仍发生 `super-session-rotated`（fromMB=2.53）而 `sched.superRetired` 是 null。
+ * 这里按「同一事实只准一处实现」（l-702）抽成一个函数，saveBoard 与 mergeSchedFromDisk 都调它。
+ */
+function mergeSchedAppendOnly(target, diskSched) {
+  if (!target || typeof target !== 'object') return target;
+  const sched = target.sched && typeof target.sched === 'object' ? target.sched : {};
+  const disk = diskSched && typeof diskSched === 'object' ? diskSched : {};
+  const arr = (value) => (Array.isArray(value) ? value : []);
+  // superRetired：并集去重，留最近 5 条（旧会话留只读，是证据）
+  const retired = [...new Set([...arr(sched.superRetired), ...arr(disk.superRetired)].filter(Boolean))].slice(-5);
+  if (retired.length) sched.superRetired = retired;
+  // machineSent：并集、只留正数、按时间升序裁 200（f-225 的口径）
+  const sent = [
+    ...new Set([...arr(sched.machineSent), ...arr(disk.machineSent)].map((t) => Number(t || 0)).filter((t) => t > 0)),
+  ]
+    .sort((a, b) => a - b)
+    .slice(-200);
+  if (sent.length) sched.machineSent = sent;
+  // seen：同 id 取 seq 大的；seq 相同取 at 更晚的（f-60 的口径）
+  const mineSeen = sched.seen && typeof sched.seen === 'object' ? { ...sched.seen } : {};
+  for (const [itemId, mark] of Object.entries(disk.seen && typeof disk.seen === 'object' ? disk.seen : {})) {
+    if (!mark || typeof mark !== 'object') continue;
+    const cur = mineSeen[itemId];
+    const mineSeq = Number((cur && cur.seq) || 0);
+    const diskSeq = Number(mark.seq || 0);
+    if (!cur || diskSeq > mineSeq || (diskSeq === mineSeq && Number(mark.at || 0) > Number(cur.at || 0))) {
+      mineSeen[itemId] = mark;
+    }
+  }
+  if (Object.keys(mineSeen).length) sched.seen = mineSeen;
+  // superSession*：盘上更晚就用盘上的（f-503 的口径）
+  const diskSuperAt = Number(disk.superSessionAt || 0);
+  if (textOf(disk.superSessionId) && diskSuperAt > Number(sched.superSessionAt || 0)) {
+    sched.superSessionId = textOf(disk.superSessionId);
+    sched.superSessionAt = diskSuperAt;
+    if (textOf(disk.superSessionCwd)) sched.superSessionCwd = textOf(disk.superSessionCwd);
+  }
+  target.sched = sched;
+  return target;
+}
+
 function saveBoard(board) {
   const file = boardPath();
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -477,6 +523,8 @@ function saveBoard(board) {
   // 做法：落盘前先把磁盘上的 items 并回来（同 id 取 updatedAt 新的），再裁容量。
   try {
     const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // f-663：sched 的只增不减字段也要在写盘前并一次（不然 tick 的旧快照会把轮换记录抹掉）。
+    mergeSchedAppendOnly(board, onDisk && onDisk.sched);
     if (onDisk && Array.isArray(onDisk.items) && onDisk.items.length) {
       const byId = new Map();
       for (const it of board.items) if (it && it.id) byId.set(it.id, it);
@@ -13160,18 +13208,8 @@ function mergeSchedFromDisk(local) {
   // lastDirectionAt：单调递增，谁大用谁（防把大方向之间的 10 分钟间隔写回 0 而让几条方向撞车）。
   out.lastDirectionAt = Math.max(Number(sched.lastDirectionAt || 0), out.lastDirectionAt);
 
-  // f-503：超级焦点专用会话 id —— 盘上有、且比内存这份「建会话之前的快照」更新，就用盘上的。
-  const diskSuperId = textOf(sched.superSessionId);
-  const diskSuperAt = Number(sched.superSessionAt || 0);
-  if (diskSuperId && diskSuperAt > out.superSessionAt) {
-    out.superSessionId = diskSuperId;
-    out.superSessionAt = diskSuperAt;
-    out.superSessionCwd = textOf(sched.superSessionCwd) || out.superSessionCwd;
-  }
-
-  // f-629：superRetired 只增不减（盘上 + 内存并集，去重，留最近 5 条）—— 轮换记录不许被旧快照抹掉。
-  const diskRetired = Array.isArray(sched.superRetired) ? sched.superRetired : [];
-  out.superRetired = [...new Set([...out.superRetired, ...diskRetired].filter(Boolean))].slice(-5);
+  // f-503 / f-629 / f-663：专用会话 id 与轮换记录交给 mergeSchedAppendOnly（与写界同一份实现，l-702）。
+  mergeSchedAppendOnly({ sched: out }, sched);
 
   // f-649：blocked 到点复查（blockedAudit/blockedAuditAt）同理 —— 取「复查时间更晚」的那份。
   const diskAudit = sched.blockedAudit && typeof sched.blockedAudit === 'object' ? sched.blockedAudit : null;
