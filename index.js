@@ -2345,15 +2345,33 @@ const SHA_RE = /^[0-9a-f]{7,40}$/i;
 function rollbackShaProblem(rollbackText) {
   const text = textOf(rollbackText);
   if (!text) return '';
+  // 只看 `revert` 后面的**第一个目标**：先吃掉选项（-m 1 / --no-edit），
+  // 遇到第一个非选项 token 就判定并停止 —— 否则会把后面正文里的词（如 "commit"）当成目标误报
+  // （f-595~f-599 就是这么被误报出来的）。
   for (const m of text.matchAll(/revert\s+([^;&|\n]+)/g)) {
-    for (const raw of m[1].split(/\s+/)) {
-      const token = raw.trim();
-      if (!token || token.startsWith('-')) continue; // 选项
-      if (/^\d+$/.test(token)) continue; // -m 1 里的 1
-      if (SHA_RE.test(token)) continue; // 合法 sha
-      if (!/[a-z]/i.test(token)) continue; // 纯符号不管
-      return token; // 形如 v2026.11.06.9 / main 这类 → 报
+    const tokens = m[1].split(/\s+/).filter(Boolean);
+    let i = 0;
+    let target = '';
+    while (i < tokens.length) {
+      const token = tokens[i];
+      if (token === '-m' || token === '--mainline') {
+        i += 2; // 跳过 -m <n>
+        continue;
+      }
+      if (token.startsWith('-')) {
+        i += 1; // 其它选项
+        continue;
+      }
+      target = token;
+      break;
     }
+    if (!target) continue;
+    // 中文标点常和 sha 粘在一起（`a2e8015（若冲突…`）：先截出纯 ASCII 标识符再判
+    const bare = (target.match(/^[A-Za-z0-9._-]+/) || [''])[0];
+    if (!bare) continue;
+    if (SHA_RE.test(bare)) continue; // 合法 sha
+    if (!/[a-z]/i.test(bare)) continue; // 纯数字/符号不管
+    return bare; // 形如 v2026.11.06.9 / main → 报
   }
   return '';
 }

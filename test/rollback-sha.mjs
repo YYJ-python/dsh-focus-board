@@ -38,6 +38,10 @@ ok(__p('git revert --no-edit a2e8015') === '', '带 --no-edit 的真 sha → 通
 ok(__p('git revert -m 1 0b4c75f') === '', '-m 1 合并回滚 → 通过');
 ok(__p('DROP TABLE backup.x') === '', '非 revert 写法不误判');
 ok(__p('') === '', '空值不报（另有 done-no-rollback 管）');
+// 回归：规则第一版只看「第一个 token」，把后面正文里的词当目标 → 曾误报 f-595~f-599
+ok(__p('git -C superassets revert --no-edit a2e8015（若冲突就 git checkout 后 commit）') === '', '正文里出现 commit 不算目标');
+ok(__p('git revert bfac0b5（若与后续冲突则改删文件）') === '', 'sha + 括号说明 → 通过');
+ok(__p('git revert cfaf6cc（或把文件删掉）') === '', 'sha + 或把 → 通过');
 
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });
