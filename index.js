@@ -1528,6 +1528,23 @@ function doctorGrantCategory(note) {
   return '';
 }
 
+/**
+ * f-414：这条 blocked 是不是「合法等待态」——在等外部条件、且已经写清在等什么。
+ *
+ * 判成等待态的两类：
+ *   · 等宿主重载（`RELOAD_STALL_RE` 命中 stall.note / next；代码已提交，重载后由
+ *     reviveReloadBlocked 自动复活）；
+ *   · 等授权 / 等人回填（stall.owner = authorization | human）。
+ * 这两类与同方向里 done 的条目**不是同一件事**，不该被判成「对完成的判断不一致」。
+ */
+function isWaitingOnExternal(item) {
+  const stall = item && item.stall && typeof item.stall === 'object' ? item.stall : {};
+  const owner = textOf(stall.owner);
+  if (owner === 'authorization' || owner === 'human') return true;
+  const blob = `${textOf(stall.note)} ${textOf(item && item.next)}`;
+  return RELOAD_STALL_RE.test(blob);
+}
+
 function doctorScan(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
   const dirs = normalizeDirections(board.directions);
@@ -1622,11 +1639,18 @@ function doctorScan(board, now = Date.now()) {
     const createdToday = mine.filter((item) => Number(item.createdAt || 0) >= dayStart).length;
     const touchedToday = mine.filter((item) => Number(item.updatedAt || 0) >= dayStart).length;
     const done = mine.filter((item) => item.status === 'done').length;
-    const blocked = mine.filter((item) => item.status === 'blocked').length;
-    if (done > 0 && blocked > 0) {
+    const blockedItems = mine.filter((item) => item.status === 'blocked');
+    // f-414：done + blocked 不等于「对完成判断不一致」—— 有一类是**合法的等待态**：
+    //   · 等宿主重载（代码已落地、生效待重载，且有自动复活路径 reviveReloadBlocked）；
+    //   · 等授权 / 等人回填（stall.owner=authorization|human）。
+    // 这两种 blocked 与 done 描述的是不同的事，按「矛盾」报只会每个方向天天刷一条自检
+    // （f-391/d-1、f-413/d-18、f-414/d-19 三连都是这么来的）。只有「机器还在推、却停住
+    // 又没写清等什么」的 blocked 才算自相矛盾。
+    const unresolved = blockedItems.filter((item) => !isWaitingOnExternal(item));
+    if (done > 0 && unresolved.length > 0) {
       pushItem('direction-mixed', 'item', {
         directionId: dir.id,
-        detail: `${dir.id}「${textOf(dir.title).slice(0, 30)}」里既有已收尾又有受阻：对「完成」的判断不一致`,
+        detail: `${dir.id}「${textOf(dir.title).slice(0, 30)}」里既有已收尾又有受阻（${unresolved.map((item) => item.id).slice(0, 3).join('/')} 没写清在等什么）：对「完成」的判断不一致`,
         next: `把 ${dir.id} 里已收尾的条目与受阻的条目逐对核：是「一部分真做完、另一部分真卡住」（那就把 done 的结论写清、blocked 的卡点写实），还是「同一件事两边说法矛盾」（那就以代码/日志为准改写其中一条）。核完把这条自检收尾。`,
       });
     }
@@ -1864,23 +1888,28 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
     // 判据每轮都能拼出略不同的标题（详情里带「还剩 N 步」这类数字），于是 f-54 连开 5 条、
     // f-55 连开 3 条，越治越多。有主体时只认 (sourceItemId, kind)，不设时间窗。
     const sourceItemId = textOf(finding.sourceItemId || finding.itemId || finding.id);
-    const dup = items.find(
+    // f-418：同题「3 天内已处置过」也算重复 —— 只看 OPEN 状态会变成「关一条、下一轮又开一条」的
+    // 死循环（实测 f-413 → f-416 → f-418 三连开，间隔都是 0 秒到几分钟，条件本身没变）。
+    const recent = items.filter(
       (item) =>
         textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX) &&
-        OPEN_STATUSES.has(item.status) &&
         (sourceItemId
           ? textOf(item.sourceItemId) === sourceItemId && textOf(item.checkKind) === textOf(finding.kind)
           : Number(item.createdAt || 0) > now - DOCTOR_DEDUP_MS &&
             textOf(item.title).slice(0, 40) === key.slice(0, 40)),
     );
+    const dup = recent.find((item) => OPEN_STATUSES.has(item.status)) || recent[0];
     if (dup) {
       // 已在办就只更新 note（留「又出现了」的证据），不新建。
-      if (apply) {
+      if (apply && OPEN_STATUSES.has(dup.status)) {
         dup.notes = Array.isArray(dup.notes) ? dup.notes : [];
         dup.notes.push({ at: now, text: `自检又报同一问题（${textOf(finding.kind)}）：${textOf(finding.detail).slice(0, 120)}` });
         dup.updatedAt = now;
       }
-      result.skipped.push({ ...finding, why: `${dup.id} 已在办` });
+      result.skipped.push({
+        ...finding,
+        why: OPEN_STATUSES.has(dup.status) ? `${dup.id} 已在办` : `${dup.id} 3 天内已处置过（收尾也不重开）`,
+      });
       continue;
     }
     if (!apply) {

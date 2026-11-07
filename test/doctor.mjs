@@ -157,6 +157,19 @@ const again = __apply(board3, __scan(board3, NOW + 60 * 1000), NOW + 60 * 1000, 
 ok(again.opened.length === 0, '同一批问题 3 天内不重复开条目');
 ok(again.skipped.length > 0, '去重时把「已在办」记进 skipped');
 
+// f-418：自检条目收尾后，同题 3 天内不该再开（否则「关一条、下一轮又开一条」死循环）
+const boardClose = __load();
+const closed = boardClose.items.find((item) => String(item.source) === 'doctor' && /f-4「/.test(String(item.title)));
+closed.status = 'done';
+closed.artifacts = ['docs/x.md'];
+closed.plan = (Array.isArray(closed.plan) ? closed.plan : []).map((step) => ({ ...step, state: 'done' }));
+closed.updatedAt = NOW + 61 * 1000;
+__save(boardClose);
+const afterClose = __load();
+const rerun = __apply(afterClose, __scan(afterClose, NOW + 62 * 1000), NOW + 62 * 1000, { apply: true });
+ok(rerun.opened.length === 0, '自检条目收尾后，同题 3 天内不再重开');
+ok(rerun.skipped.some((row) => /3 天内已处置过/.test(String(row.why))), '跳过理由写清「已处置过」而不是「已在办」');
+
 // ④ 修完之后再扫，fix 类问题不该再出现
 const board4 = __load();
 const kinds4 = new Set(__scan(board4, NOW + 2 * 60 * 1000).map((row) => row.kind));
