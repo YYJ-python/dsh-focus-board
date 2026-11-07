@@ -128,9 +128,20 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
 {
   const b10 = m.__load();
   b10.items.find((i) => i.id === 'f-2').status = 'done';
-  b10.items.find((i) => i.id === 'f-3').status = 'blocked'; // 人的 f-1 也 blocked
+  b10.items.find((i) => i.id === 'f-3').status = 'blocked'; // 人的 f-1 也 blocked（stall=human）
   const picked10 = m.__norm(b10, NOW);
-  ok(picked10 && picked10.id === 'f-1', `全都 blocked 时仍优先人的受阻条目（实得 ${picked10 && picked10.id}）`);
+  // f-575：全 blocked 时，先挑「机器推得动」的（f-3 是 machine 卡住，可被唤醒）；f-1 在等人
+  ok(picked10 && picked10.id === 'f-3', `全 blocked 时先挑机器推得动的（实得 ${picked10 && picked10.id}）`);
+}
+{
+  const b11 = m.__load();
+  b11.items.find((i) => i.id === 'f-2').status = 'done';
+  b11.items.find((i) => i.id === 'f-3').status = 'blocked';
+  b11.items.find((i) => i.id === 'f-1').stall = { owner: 'human', note: '等凭据' };
+  b11.items.find((i) => i.id === 'f-3').stall = { owner: 'human', note: '等授权' };
+  const picked11 = m.__norm(b11, NOW);
+  ok(picked11 && picked11.id === 'f-1', `全都在等人时回落，并优先人的（实得 ${picked11 && picked11.id}）`);
+  ok(/都在等人|等授权/.test(picked11.reason || ''), 'reason 写明「剩下的都在等人/等授权」', picked11.reason);
 }
 
 // ⑤ 交还机器

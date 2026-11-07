@@ -662,6 +662,15 @@ function superItemScore(item, now) {
   return score;
 }
 
+/**
+ * f-575：这条条目「机器推得动吗」。stall=human / authorization 是等人 / 等授权 ——
+ * 机器不猜凭据、不替人签字，把它设成超焦只会每轮原地复述卡点（f-571 就是这样）。
+ */
+function machineCanAdvance(item) {
+  const owner = item && item.stall && typeof item.stall === 'object' ? textOf(item.stall.owner) : '';
+  return !(owner === 'human' || owner === 'authorization');
+}
+
 function pickSuperFocus(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
   // f-556：机器自选优先只从「能推的」里挑。blocked 条目不会被派发，把 ★ 挂上去等于把
@@ -674,23 +683,28 @@ function pickSuperFocus(board, now = Date.now()) {
   // ② 排在 ③ 前，是为了不和 f-556 打架：★ 不挂在推不动的条目上，哪怕那条是人的。
   const humanActive = active.filter((item) => item.lane !== 'auto');
   const humanBlocked = blocked.filter((item) => item.lane !== 'auto');
-  const pool = humanActive.length
-    ? humanActive
-    : active.length
-      ? active
-      : humanBlocked.length
-        ? humanBlocked
-        : blocked;
-  let best = null;
-  let bestScore = -1;
-  for (const item of pool) {
-    const score = superItemScore(item, now);
-    if (score > bestScore) {
-      best = item;
-      bestScore = score;
+  const tiers = [humanActive, active, humanBlocked, blocked];
+  const bestOf = (list) => {
+    let best = null;
+    let bestScore = -1;
+    for (const item of list) {
+      const score = superItemScore(item, now);
+      if (score > bestScore) {
+        best = item;
+        bestScore = score;
+      }
     }
+    return best;
+  };
+  // f-575：第三次同款错位 —— ★ 落在「机器推不动」的条目上（f-571 等望月填 SMB_PASSWORD，
+  // 机器不猜凭据、每轮只能原地复述卡点）。等人 / 等授权的一律先跳过；全账本都在等人时
+  // 才回落（否则宁可没超焦也没意义 —— 但那会让面板没指针，所以仍回落并写明原因）。
+  for (const tier of tiers) {
+    const advanceable = tier.filter(machineCanAdvance);
+    if (advanceable.length) return bestOf(advanceable);
   }
-  return best;
+  for (const tier of tiers) if (tier.length) return bestOf(tier);
+  return null;
 }
 
 /**
@@ -725,7 +739,9 @@ function normalizeSuperFocus(board, now = Date.now()) {
       // f-556：回落也要说清楚 —— 不是因为「只剩受阻的」而选它，才会有人去改它。
       (next.status === 'blocked' ? '（没有能推的了，只剩受阻条目）' : '') +
       // f-559：人的事都清空了才轮到机器活，写清楚免得人以为 ★ 被机器抢了。
-      (next.lane === 'auto' ? '（人的事都清空了，暂用机机条目）' : ''),
+      (next.lane === 'auto' ? '（人的事都清空了，暂用机机条目）' : '') +
+      // f-575：全账本都在等人/等授权时也要说清楚 —— 这不是「最该推的」，是「只能选它」。
+      (machineCanAdvance(next) ? '' : '（剩下的都在等人/等授权）'),
   };
   return board.superFocus;
 }
