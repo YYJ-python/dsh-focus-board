@@ -14005,6 +14005,94 @@ function autoReloadIfStale(board, now = Date.now()) {
   }
 }
 
+/**
+ * f-651：车道接近停摆时，把「看得见」变成「有人去干」。
+ *
+ * 现场（02:31 实测）：可推进 1 条、blocked 6 条、近 1 小时派发 14 轮，报告已经写出
+ * 「先解 blocked 或补条，别再加派发」—— 但没有任何东西去执行这句话，于是机器只能在那 1 条上反复派，
+ * 有效轮次 72/466 = 15%。
+ *
+ * 这一版**故意保守**（不自动执行 blocked 条目 next 里的命令：那些文本里混着部署/写库，自动跑等于
+ * 把「机器可自决」扩大成「无审执行」）：
+ *  ① 每次判定都留痕 `lane-stalled`（含 blocked 清单与哪些条目「判据是机器可自检的」）；
+ *  ② 只做一件事：如果存在「判据可自检」的 blocked 条目，就**补一条机机活**去按它的判据跑一次只读判定；
+ *  ③ 同一 6 小时内只补一条（`laneFillAt`），补不出来就记 `lane-fill-barren` 并同样锁定 6 小时 ——
+ *     补给通道自己不许制造空转。
+ */
+function refillLaneIfStalled(board, now = Date.now()) {
+  const LANE_STALL_LOG_MS = 60 * 60 * 1000;
+  const FILL_INTERVAL_MS = 6 * 60 * 60 * 1000;
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const items = Array.isArray(board.items) ? board.items : [];
+  const lane = items.filter((it) => it && it.lane === 'auto' && !['done', 'dropped'].includes(textOf(it.status)));
+  const advanceable = lane.filter((it) => textOf(it.status) === 'open' || textOf(it.status) === 'doing');
+  const blocked = lane.filter((it) => textOf(it.status) === 'blocked');
+  if (advanceable.length > 1 || blocked.length < 3) return;
+
+  // 哪些 blocked 条目的「恢复判据」看起来是机器能自己核的（命令/字段/SQL/接口）。
+  const CHECKABLE_RE = /(python |psql |curl |select |GET |prod_ops|check_[a-z_]+\.py|\/api\/v1\/)/i;
+  const checkable = blocked.filter((it) => {
+    const owner = textOf(it.stall && it.stall.owner);
+    if (owner && owner !== 'machine') return false;
+    return CHECKABLE_RE.test(`${textOf(it.next)} ${textOf(it.stallNote)}`);
+  });
+
+  if (now - Number(sched.laneStalledAt || 0) >= LANE_STALL_LOG_MS) {
+    board.sched = { ...sched, laneStalledAt: now };
+    logAction(board, 'scheduler', 'lane-stalled', {
+      advanceable: advanceable.length,
+      blocked: blocked.length,
+      blockedIds: blocked.map((it) => textOf(it.id)).slice(0, 8),
+      checkableIds: checkable.map((it) => textOf(it.id)).slice(0, 8),
+    });
+  }
+  if (now - Number(sched.laneFillAt || 0) < FILL_INTERVAL_MS) return;
+
+  const target = checkable
+    .slice()
+    .sort((a, b) => Number(a.blockedAt || a.updatedAt || 0) - Number(b.blockedAt || b.updatedAt || 0))[0];
+  if (!target) {
+    board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), laneFillAt: now };
+    logAction(board, 'scheduler', 'lane-fill-barren', { blocked: blocked.length, reason: 'no-checkable-blocked' });
+    // 留痕必须落盘：只在内存里 logAction 等于没记（真机验证过一次才发现）。
+    saveBoard(board);
+    return;
+  }
+
+  const targetId = textOf(target.id);
+  board.seq = Number(board.seq || 0) + 1;
+  const id = `f-${board.seq}`;
+  const created = {
+    id,
+    title: `解封 ${targetId}：按它的恢复判据跑一次只读判定`.slice(0, 120),
+    intent: `车道接近停摆（可推进 ${advanceable.length} 条 / blocked ${blocked.length} 条），f-651 的补给通道挑出最久没动的可自检条目 ${targetId}。`,
+    status: 'open',
+    createdAt: now,
+    updatedAt: now,
+    notes: [],
+    next: `只读核 ${targetId} 的恢复判据（原文）：${textOf(target.next).slice(0, 300)}。成立就把 ${targetId} 拉回 open 并在它身上继续；不成立就记实测值、保持 blocked。不要在这一条里做别的事。`,
+    artifacts: [],
+    plan: [
+      { title: '读恢复判据并跑只读判定', state: 'todo' },
+      { title: '成立 → 解封目标；不成立 → 记实测值', state: 'todo' },
+      { title: '收尾（conclusion + artifact）', state: 'todo' },
+    ],
+    links: [{ to: targetId, kind: 'relates', note: '补给通道为它而建' }],
+    kind: 'task',
+    options: [],
+    issues: [],
+    lane: 'auto',
+    directionId: textOf(target.directionId),
+    origin: 'machine',
+    stall: { owner: 'machine' },
+  };
+  items.push(created);
+  board.items = items;
+  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), laneFillAt: now };
+  logAction(board, 'scheduler', 'lane-fill', { for: targetId, created: id, checkable: checkable.length });
+  saveBoard(board);
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -14012,6 +14100,8 @@ function schedTick(now = Date.now()) {
   // 在途不重派 / 超焦闸门）全靠这条才真正在跑。没有它「修好的东西不生效」是常态：22:30 实测
   // 载入比磁盘旧 35 分钟，7 处修复一条都没在跑，空转按旧逻辑继续烧。
   autoReloadIfStale(board, now);
+  // f-651：车道接近停摆时补活（先解 blocked 可自检的那些，补不出来就留痕并锁 6 小时）。
+  refillLaneIfStalled(board, now);
   // 先补会话归属，再按当前负载给方向调节奏（BE WATER），最后才排活。
   if (backfillItemSessions(board)) saveBoard(board);
   // 子代理结果回收（异步：中断走 fire-and-return），每轮都扫一遍。
