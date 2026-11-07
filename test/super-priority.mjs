@@ -85,7 +85,8 @@ const store = JSON.parse(fs.readFileSync(path.join(home, 'focus-board', 'board.j
 const jobs = (store.sched && store.sched.jobs) || [];
 const queued = jobs.map((job) => job.itemId);
 ok(queued.includes('f-2'), `日配额用尽时，超级焦点 f-2 仍被派（实得 ${JSON.stringify(queued)}）`);
-ok(!queued.includes('f-1'), '普通机机条目照旧被日配额挡住（没被派）');
+// f-375：配额不再拦人 —— 普通条目也照派（这里同时证明「日上限」字段已变成纯统计）。
+ok(queued.includes('f-1'), '配额字段再大也不再拦普通机机条目（f-375 取消配额）');
 const superJob = jobs.find((job) => job.itemId === 'f-2');
 ok(Boolean(superJob), '队列里有 f-2 的 job');
 const runs = (store.sched && store.sched.runs) || {};

@@ -12662,6 +12662,9 @@ function schedTick(now = Date.now()) {
     // 2026-11-07 望月：**不再用配额限制机机**。省成本不靠「少发」，靠「每一轮都有用」：
     // 判据从「发了几轮」换成「这一轮有没有让账本往前走」（见下方 rewritten / idle 分支），
     // 没产出的条目按自己的节奏退避，连续 5 轮没产出才停。计数仍然记（autoDay），只用于看账，不用于拦。
+    // 唯一保留的不是配额而是并发护栏：同一 tick 最多起 3 条（一次起 19 个会话会把宿主拖死），
+    // 剩下的下一 tick（60 秒后）接着派，不会丢。
+    if (autoQueued >= 3) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
     const mark = seen[item.id];
@@ -12680,6 +12683,14 @@ function schedTick(now = Date.now()) {
       const noAnswerWaitMs = isSuperItem ? 0 : isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
+      // 浪费台账（f-375）：这一轮没推进 → 记一笔「花了但没用」，供 sched-report 算产出率。
+      if (board.sched && typeof board.sched === 'object') {
+        board.sched.waste = {
+          ...(board.sched.waste && typeof board.sched.waste === 'object' ? board.sched.waste : {}),
+          noop: Number((board.sched.waste && board.sched.waste.noop) || 0) + 1,
+          lastNoopAt: now,
+        };
+      }
       // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)) };
       machineDirty = true;
@@ -12747,6 +12758,13 @@ function schedTick(now = Date.now()) {
   }
   if (autoQueued) {
     autoDay.count += autoQueued;
+    // 浪费台账分母：派出去的轮次总数（分子是上面分支里的 noop）。
+    if (board.sched && typeof board.sched === 'object') {
+      board.sched.waste = {
+        ...(board.sched.waste && typeof board.sched.waste === 'object' ? board.sched.waste : {}),
+        rounds: Number((board.sched.waste && board.sched.waste.rounds) || 0) + autoQueued,
+      };
+    }
     logAction(board, 'scheduler', 'auto-queued', { count: autoQueued, day: autoDay.count });
   }
 

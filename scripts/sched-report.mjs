@@ -197,7 +197,17 @@ function main() {
   }
   lines.push(
     `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
-      (stats.autoDay ? `  · 今日已排 ${Number(stats.autoDay.count || 0)} 轮（${stats.autoDay.day || '?'}）` : ''),
+      (stats.autoDay ? `  · 今日已排 ${Number(stats.autoDay.count || 0)} 轮（${stats.autoDay.day || '?'}）` : '') +
+      // f-375：不按轮次限流之后，看的是「花的 token 有多少是有效的」。
+      (() => {
+        const waste = stats.waste && typeof stats.waste === 'object' ? stats.waste : null;
+        if (!waste) return '';
+        const rounds = Number(waste.rounds || 0);
+        const noop = Number(waste.noop || 0);
+        if (!rounds) return '  · 产出率 —（还没有派出的轮次）';
+        const rate = Math.round(((rounds - noop) / rounds) * 100);
+        return `  · 有效轮次 ${rounds - noop}/${rounds}（${rate}%），空转 ${noop}`;
+      })(),
   );
   lines.push(
     jobs.length
