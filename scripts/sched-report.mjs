@@ -42,6 +42,15 @@ const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
 const now = Date.now();
 
+// f-621：死会话判据的两把尺子（并集）。原判据只有 seen.at 超 6 小时，于是「会话根本没回话」
+// 这一类（waste 里记成 no-scan）在死会话那一行永远是 0 —— 同一份报告上半段写
+// 「空转明细 f-560(no-scan)×3」、下半段写「死会话嫌疑 0 条（还开着的都还在产出）」，两行互相打脸，
+// 人只能靠 Top5 猜（d-2 巡检 2026-11-07 23:08 实测）。阈值出处：NO_SCAN_MIN 取 idle 强制打停(5)
+// 之前 2 轮，NO_SCAN_SEEN_MS 取一轮主动扫描的 25 分钟冷静期之上。
+const STALE_SEEN_MS = 6 * HOUR; // 老判据，沿用 f-148 的口径
+const NO_SCAN_MIN = 3; // 连续 3 轮没回话才算「不是偶然」
+const NO_SCAN_SEEN_MS = 1 * HOUR; // 刚派下去 / 刚换会话的不算死
+
 function readBoard() {
   const raw = fs.readFileSync(boardFile, 'utf8');
   return { board: JSON.parse(raw), bytes: Buffer.byteLength(raw) };
@@ -54,6 +63,99 @@ function fmtAgo(ms) {
   if (delta < HOUR) return `${Math.round(delta / 60000)} 分钟前`;
   if (delta < DAY) return `${(delta / HOUR).toFixed(1)} 小时前`;
   return `${(delta / DAY).toFixed(1)} 天前`;
+}
+
+/**
+ * f-621：把 waste.recent 按条目汇总一次，给「空转明细」与「死会话判据」共用同一份数字。
+ * 两行各算一遍迟早分叉 —— 那正是这次要修的毛病（同一份报告里 ×3 与 0 条并存）。
+ *
+ * count 的语义沿用 f-607：它是「该条目在窗口内的总样本数」，同一批被分桶截断保留的多行共享
+ * 同一个值；把多行的 count 相加会重复计数（f-607 实测连推 8 次算成 1336）。所以逐条目取 max，
+ * 再与窗口里的行数取大 —— 老账本的行没有 count 字段时回落到行数，迁移期照样说得通。
+ */
+export function wasteSummary(wasteRecent) {
+  const rows = Array.isArray(wasteRecent) ? wasteRecent : [];
+  const byItem = new Map();
+  for (const row of rows) {
+    if (!row || !row.itemId) continue;
+    const id = String(row.itemId);
+    const kind = String(row.kind || 'unknown');
+    const prev = byItem.get(id) || {
+      id,
+      rows: 0,
+      countMax: 0,
+      kindRows: new Map(),
+      lastAt: 0,
+      lastNoScanAt: 0,
+      total: 0,
+    };
+    prev.rows += 1;
+    prev.countMax = Math.max(prev.countMax, Number(row.count || 0));
+    prev.kindRows.set(kind, (prev.kindRows.get(kind) || 0) + 1);
+    const at = Number(row.at || 0);
+    prev.lastAt = Math.max(prev.lastAt, at);
+    if (kind === 'no-scan') prev.lastNoScanAt = Math.max(prev.lastNoScanAt, at);
+    byItem.set(id, prev);
+  }
+  for (const summary of byItem.values()) {
+    summary.total = Math.max(summary.countMax, summary.rows);
+    // 某一类的真实条数：只有该条目窗口里「只有这一类」时，total 才等于它的条数；
+    // 混了别的类就只认窗口里看得到的行数（下界），不拿 total 冒充 —— 宁可报少不报错。
+    summary.countOf = (kind) =>
+      summary.kindRows.size === 1 && summary.kindRows.has(kind) ? summary.total : Number(summary.kindRows.get(kind) || 0);
+  }
+  return byItem;
+}
+
+/**
+ * f-621：死会话嫌疑 = 两类并集。
+ *   stale   —— seen.at 超 6 小时没动（老判据，f-148）
+ *   no-scan —— 窗口内 no-scan ≥ 3 次，且 seen.at 已超 1 小时（会话压根没回话，不是「刚派下去」）
+ * 只算还开着的（open/doing）：done/blocked 的 seen 本来就不会再动（f-148 的教训）。
+ * 返回 { rows, skipped, noScanOpen }，noScanOpen 给「0 条」时的口径说明用。
+ */
+export function deadSessionScan(board, at = Date.now()) {
+  const schedRaw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const items = Array.isArray(board && board.items) ? board.items : [];
+  const seen = schedRaw.seen && typeof schedRaw.seen === 'object' ? schedRaw.seen : {};
+  const runs = schedRaw.runs && typeof schedRaw.runs === 'object' ? schedRaw.runs : {};
+  const waste = wasteSummary(schedRaw.waste && schedRaw.waste.recent);
+  const OPEN = new Set(['open', 'doing']);
+  const rows = [];
+  let skipped = 0;
+  let noScanOpen = 0;
+  for (const item of items) {
+    if (!item || item.lane !== 'auto' || !item.id) continue;
+    const id = String(item.id);
+    const mark = seen[id] && typeof seen[id] === 'object' ? seen[id] : {};
+    const seenAt = Number(mark.at || 0);
+    const summary = waste.get(id);
+    const noScan = summary ? summary.countOf('no-scan') : 0;
+    const isOpen = OPEN.has(String(item.status || ''));
+    if (isOpen && noScan > 0) noScanOpen += noScan;
+    const stale = seenAt > 0 && at - seenAt >= STALE_SEEN_MS;
+    const quietNoScan = seenAt > 0 && at - seenAt >= NO_SCAN_SEEN_MS && noScan >= NO_SCAN_MIN;
+    if (!stale && !quietNoScan) continue;
+    if (!isOpen) {
+      skipped += 1;
+      continue;
+    }
+    const run = runs[id] && typeof runs[id] === 'object' ? runs[id] : {};
+    const runSession = String(run.autoSessionId || '');
+    rows.push({
+      id,
+      seq: Number(mark.seq || 0),
+      at: seenAt,
+      status: item.status,
+      stale,
+      noScan,
+      noScanLastAt: summary ? summary.lastNoScanAt : 0,
+      // f-620：条目换过会话（runs.autoSessionId 与 item.sessionId 不同）时序号回落不算「没扫描」，
+      // 这时的 no-scan 可能只是换绑前的历史样本 —— 标出来，别让两条机制互相打脸。
+      sessionSwitched: Boolean(runSession) && runSession !== String(item.sessionId || ''),
+    });
+  }
+  return { rows, skipped, noScanOpen };
 }
 
 function main() {
@@ -107,24 +209,12 @@ function main() {
     null,
   );
 
-  // 死会话嫌疑：seen 里的 at 已经很久没动（auto 条目还在 awaiting 的话很难推进）。
+  // 死会话嫌疑：f-621 起是两类并集 —— seen.at 超 6 小时（老判据）∪ no-scan≥3 且 seen.at 超 1 小时。
   // f-148：只算还开着的（open/doing）。done/blocked/dropped 的 seen 本来就不会再动，
   // 混进来会让「死会话嫌疑 38 条」变成三十多条假警报（实测 36 条里只有 4 条真开着）。
-  const seen = sched.seen && typeof sched.seen === 'object' ? sched.seen : {};
-  const OPEN_STATUSES = new Set(['open', 'doing']);
-  const staleSeen = [];
-  let staleSkipped = 0;
-  for (const entry of items) {
-    if (!entry || entry.lane !== 'auto') continue;
-    const mark = seen[entry.id];
-    const at = Number((mark && mark.at) || 0);
-    if (!at || now - at < 6 * HOUR) continue;
-    if (!OPEN_STATUSES.has(String(entry.status || ''))) {
-      staleSkipped += 1;
-      continue;
-    }
-    staleSeen.push({ id: entry.id, seq: Number((mark && mark.seq) || 0), at, status: entry.status });
-  }
+  const dead = deadSessionScan(board);
+  const staleSeen = dead.rows;
+  const staleSkipped = dead.skipped;
 
   // 近 1 小时「写入口径」：存量占比会被环形缓冲里的历史拖住（f-129 改完当天，
   // 存量还是 74%，但实际每小时只写 6 条 —— 只看存量会误判成「没修好」，d-2 会反复重开这条）。
@@ -154,6 +244,8 @@ function main() {
     oldestJob: oldestJob ? { id: oldestJob.id, kind: oldestJob.kind, at: Number(oldestJob.at || 0) } : null,
     staleSeen,
     staleSeenSkipped: staleSkipped,
+    // f-621：「死会话 0 条」也要能交代窗口里的 no-scan 有多少 —— 否则两行口径又对不上。
+    noScanOpen: dead.noScanOpen,
     autoDay: sched.autoDay || null,
     // f-407：报告自己的 stats 也是一张白名单 —— 漏了这两个键，下面「有效轮次 / 串行跳过」
     // 永远走空分支（waste 明明在账本里，报告却打不出来）。与 f-60 的 sched 白名单同形。
@@ -332,29 +424,43 @@ function main() {
   {
     const recent = Array.isArray(stats.waste && stats.waste.recent) ? stats.waste.recent : [];
     if (recent.length) {
-      const byItem = new Map();
-      for (const row of recent) {
-        const key = `${row.itemId}|${row.kind}`;
-        byItem.set(key, (byItem.get(key) || 0) + 1);
+      // f-621：与「死会话嫌疑」共用 wasteSummary —— 两行必须是同一套计数，各自数一遍必然分叉。
+      // 只数行数会漏掉被 f-607 分桶截断的样本（明细×3 而真实 5 时，人又会觉得两行对不上）。
+      const summary = wasteSummary(recent);
+      const flat = [];
+      for (const item of summary.values()) {
+        for (const kind of item.kindRows.keys()) flat.push({ id: item.id, kind, count: item.countOf(kind) });
       }
-      const top = [...byItem.entries()]
-        .sort((a, b) => b[1] - a[1])
+      const top = flat
+        .sort((a, b) => b.count - a.count)
         .slice(0, 3)
-        .map(([key, count]) => `${key.split('|')[0]}(${key.split('|')[1]})×${count}`);
+        .map((row) => `${row.id}(${row.kind})×${row.count}`);
       const lastAt = recent[recent.length - 1] && Number(recent[recent.length - 1].at || 0);
       lines.push(`空转明细 最近 ${recent.length} 条里前 3：${top.join('、')}${lastAt ? `（最近 ${fmtAgo(lastAt)}）` : ''}`);
     }
   }
   const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
   if (staleSeen.length) {
+    const parts = staleSeen.slice(0, 6).map((row) => {
+      const bits = [];
+      if (row.stale) bits.push(`seen ${fmtAgo(row.at)}`);
+      if (row.noScan >= NO_SCAN_MIN) {
+        bits.push(`no-scan×${row.noScan}${row.noScanLastAt ? `，最近一次 ${fmtAgo(row.noScanLastAt)}` : ''}`);
+      }
+      const hint = row.sessionSwitched ? ' (可能只是换绑，见 f-620)' : '';
+      return `${row.id}(seq ${row.seq}${bits.length ? `，${bits.join('，')}` : ''})${hint}`;
+    });
     lines.push(
-      `死会话嫌疑 ${staleSeen.length} 条（还开着的，seen.at 超 6 小时没动）${skippedNote}：${staleSeen
-        .slice(0, 6)
-        .map((row) => `${row.id}(seq ${row.seq}, ${fmtAgo(row.at)})`)
-        .join('、')}`,
+      `死会话嫌疑 ${staleSeen.length} 条（还开着的；判据 = seen.at 超 ${STALE_SEEN_MS / HOUR} 小时 ∪ ` +
+        `no-scan≥${NO_SCAN_MIN} 且 seen.at 超 ${NO_SCAN_SEEN_MS / HOUR} 小时）${skippedNote}：${parts.join('、')}`,
     );
-  } else if (staleSkipped) {
-    lines.push(`死会话嫌疑 0 条（还开着的都还在产出）${skippedNote}`);
+  } else if (staleSkipped || dead.noScanOpen) {
+    // f-621：原来这句写死「还开着的都还在产出」，而当窗口里有 no-scan×3 时它是假话。
+    // 现在把两件事分开说：seen.at 都在阈值内 + no-scan 有多少但没到「≥3 次且超 1 小时」。
+    lines.push(
+      `死会话嫌疑 0 条（还开着的 seen.at 都在 ${STALE_SEEN_MS / HOUR} 小时内；窗口内 no-scan ${dead.noScanOpen} 次，` +
+        `未达「≥${NO_SCAN_MIN} 次且超 ${NO_SCAN_SEEN_MS / HOUR} 小时」）${skippedNote}`,
+    );
   }
   // f-233：原生对账最近一次到底跑成没跑成。以前失败被 `catch(() => {})` 吞掉，
   // nativeCheckAt 照样前进，看起来永远健康。
