@@ -1527,6 +1527,24 @@ function doctorScan(board, now = Date.now()) {
     }
   }
 
+  // ②b 机机条目没有大方向 = 没人派活：派发只挑 `item.directionId === dir.id`（见 scheduler），
+  //     空方向的条目会静默挂死（f-355~f-359 从 11:26 挂到 13:00 没人动，2026-11-07 f-372）。
+  //     有兜底方向就直接补挂（fix）；没有兜底不报 —— 报了也修不了，只会每轮刷屏。
+  const fallbackDir = textOf((board.sched && board.sched.doctorDirectionId) || 'd-2');
+  if (dirIds.has(fallbackDir)) {
+    for (const item of items) {
+      if (item.lane !== 'auto' || !OPEN_STATUSES.has(item.status)) continue;
+      if (textOf(item.directionId)) continue;
+      findings.push({
+        kind: 'auto-item-orphan',
+        severity: 'fix',
+        id: item.id,
+        directionId: fallbackDir,
+        detail: `${item.id} 没有大方向，没人会派活 —— 补挂到 ${fallbackDir}`,
+      });
+    }
+  }
+
   // ③ 飞书的「说」和「做」对不上（与日报同口径，但这里要处置而不只是列出来）
   const dayStart = doctorDayStart(now);
   const hour = new Date(now).getHours();
@@ -1562,7 +1580,14 @@ function doctorScan(board, now = Date.now()) {
         ...mine.map((item) => Math.max(Number(item.createdAt || 0), Number(item.updatedAt || 0))),
       );
       const clock = dir.schedule && dir.schedule.type === 'interval' ? 0 : clockMinutes((dir.schedule || {}).time);
-      if (activityAt < dayStart && hour * 60 >= clock) {
+      // 方向自己的出生时间也要减掉：刚建 22 秒的方向必然「零活动」，12:00 建的 d-18
+      // 就被 12:00:40 的自检判成「今天到 12 点一次都没跑」（2026-11-07 f-365 实测）。
+      // 间隔型：至少过两个节奏窗才算该跑过；定点型：建立时刻必须早于今天的时点。
+      // 没写 createdAt 的老方向按「早就有」处理（oldEnough=true），保持原判定不变。
+      const created = Number(dir.createdAt || 0);
+      const intervalMin = dir.schedule && dir.schedule.type === 'interval' ? Math.max(1, Number(dir.schedule.intervalMin || 60)) : 0;
+      const oldEnough = !created || (intervalMin ? now - created >= 2 * intervalMin * 60000 : created <= dayStart + clock * 60000);
+      if (activityAt < dayStart && hour * 60 >= clock && oldEnough) {
         pushItem('direction-silent', 'item', {
           directionId: dir.id,
           detail: `${dir.id} 说好要到点跑，今天到 ${hour} 点一次都没跑起来`,
@@ -1586,12 +1611,32 @@ function doctorScan(board, now = Date.now()) {
     if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
     pushItem('done-no-artifact', 'item', {
       id: item.id,
+      // 被指条目自己的方向要带出来：落出的自检条目要跟着它走，否则没人派活（f-372）。
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
       detail: `${item.id}「${textOf(item.title).slice(0, 30)}」已收尾但没登记产物`,
       next: `给 ${item.id} 补 artifact（改了哪个文件 / 哪份报告 / 哪条命令输出）：有产物就 focus update 补上；确实没有可交付物就把它改回 done 并在 conclusion 里写清「无需产物」的理由。`,
     });
   }
 
   return findings;
+}
+
+/**
+ * 自检落条目时必须带一个真实存在的大方向：finding 自带的 → 被指条目的 → 兜底方向。
+ * 空缺会让条目没人派活（派发只挑 directionId === dir.id，见 f-372）。
+ */
+function doctorDirectionFor(board, finding) {
+  const dirIds = new Set(normalizeDirections(board.directions).map((dir) => dir.id));
+  const pick = (id) => (id && dirIds.has(textOf(id)) ? textOf(id) : '');
+  const explicit = pick(finding.directionId);
+  if (explicit) return explicit;
+  const referrer = finding.itemId
+    ? (Array.isArray(board.items) ? board.items : []).find((item) => item.id === finding.itemId)
+    : null;
+  const inherited = referrer ? pick(referrer.directionId) : '';
+  if (inherited) return inherited;
+  return pick((board.sched && board.sched.doctorDirectionId) || 'd-2');
 }
 
 /**
@@ -1621,6 +1666,12 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
       } else if (finding.kind === 'orphan-link') {
         const drop = new Set(finding.drop || []);
         item.links = (Array.isArray(item.links) ? item.links : []).filter((link) => !drop.has(link.to));
+        item.updatedAt = now;
+      } else if (finding.kind === 'auto-item-orphan') {
+        // 补挂方向，并在条目上留痕：为什么会被补、补到哪条（不删历史，下次仍查得到）。
+        item.directionId = textOf(finding.directionId);
+        item.notes = Array.isArray(item.notes) ? item.notes : [];
+        item.notes.push({ at: now, text: `自检补挂方向 ${item.directionId}：原方向为空，doctor 落条目时没带 directionId（f-372）` });
         item.updatedAt = now;
       } else if (finding.kind === 'blocked-satisfied') {
         item.status = 'open';
@@ -1671,7 +1722,7 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
       options: [],
       issues: [],
       lane: 'auto',
-      directionId: textOf(finding.directionId) || '',
+      directionId: doctorDirectionFor(board, finding),
       origin: 'machine',
       stall: { owner: 'machine', note: '' },
       verify: { mode: 'machine', checklist: [], result: null },
@@ -10733,7 +10784,7 @@ function directionReport(board, now = Date.now()) {
     obstacles,
     contradictions: contradictions.slice(0, 4),
     advice: advice.slice(0, 3),
-    limits: { perDirection: maxMachine, perDay: AUTO_PER_DAY },
+    limits: { perDirection: maxMachine, perDay: null, note: '不再按轮次限流：省成本靠「每轮必须有产出」，见 waste' },
   };
 }
 
@@ -12608,13 +12659,11 @@ function schedTick(now = Date.now()) {
     // 从对话截流来的活先压一会儿：让人的那一轮先答完，机器再接手（同题两头发就是重复）。
     // 超级焦点不压：它就是要被立刻推的那一条。
     if (!isSuperItem && Number(item.holdUntil || 0) > now) continue;
-    if (!isSuperItem && (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY)) break;
-    // 跨条目的小时窗：从板上的 machineSentAt 列表算最近一小时发了多少轮。
-    // 放在 break 上而不是 continue：超了就直接停这一轮，别在后面继续算别的条目。
-    if (!isSuperItem && machineRoundsWithinHour(board, now) + autoQueued >= machineHourCap(now)) break;
+    // 2026-11-07 望月：**不再用配额限制机机**。省成本不靠「少发」，靠「每一轮都有用」：
+    // 判据从「发了几轮」换成「这一轮有没有让账本往前走」（见下方 rewritten / idle 分支），
+    // 没产出的条目按自己的节奏退避，连续 5 轮没产出才停。计数仍然记（autoDay），只用于看账，不用于拦。
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
-    if (!isSuperItem && rounds >= AUTO_MAX_ROUNDS) continue;
     const mark = seen[item.id];
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);

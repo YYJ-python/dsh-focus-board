@@ -27,10 +27,17 @@ const board = {
     { id: 'f-4', title: '收尾了没产物', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '做完了但没写 artifact 路径，结论不可核对', links: [], plan: [] },
     { id: 'f-5', title: '一条机机活已完成', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, artifacts: ['docs/x.md'], links: [], plan: [] },
     { id: 'f-6', title: '同一方向里受阻的活', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - DAY, stall: { owner: 'machine', note: '等数据' }, next: '等数据', links: [], plan: [] },
+    // f-372：doctor 落的条目没带 directionId 时就是这样 —— 空方向 = 没人派活
+    { id: 'f-7', title: '没有大方向的机机条目', status: 'open', lane: 'auto', directionId: '', createdAt: NOW - DAY, updatedAt: NOW - DAY, links: [], plan: [] },
   ],
   directions: [
     { id: 'd-1', title: '方向一', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
     { id: 'd-2', title: '方向二（今天没跑）', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [], createdAt: NOW - 10 * DAY },
+    // f-365：刚建 22 秒的方向必然零活动，不该被判「今天到 12 点一次都没跑」
+    { id: 'd-3', title: '刚建 22 秒的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], createdAt: NOW - 22000 },
+    { id: 'd-4', title: '昨天建、今天零活动的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], createdAt: NOW - 2 * DAY },
+    { id: 'd-5', title: '今天原生投递过的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], nativeDeliveredAt: NOW - 3600 * 1000, createdAt: NOW - 2 * DAY },
+    { id: 'd-6', title: '建了 3 小时还没跑的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], createdAt: NOW - 3 * 3600 * 1000 },
   ],
   sched: { jobs: [], runs: {} },
   actions: [],
@@ -77,6 +84,16 @@ ok(kinds.has('direction-mixed'), '抓到同方向 done+blocked 的矛盾');
 ok(kinds.has('direction-silent'), '抓到「说好要跑今天没跑」');
 ok(kinds.has('done-no-artifact'), '抓到收尾无产物');
 
+// f-365：新建方向不该被判「没跑」；真没跑的老方向仍要报
+const silent = findings.filter((row) => row.kind === 'direction-silent').map((row) => row.directionId);
+ok(!silent.includes('d-3'), '刚建 22 秒的方向不报「今天没跑」');
+ok(silent.includes('d-4'), '昨天建、今天零活动的间隔方向要报');
+ok(!silent.includes('d-5'), '今天有原生投递的方向不报');
+ok(silent.includes('d-6'), '建了 3 小时还没跑的方向要报');
+
+// f-372：没有大方向的机机条目 = 没人派活，要被抓到并补挂
+ok(findings.some((row) => row.kind === 'auto-item-orphan' && row.id === 'f-7'), '抓到没有大方向的机机条目');
+
 // ① dry-run 不许改内存
 const dry = __apply(live, findings, NOW, { apply: false });
 const pick = (id) => live.items.find((item) => item.id === id);
@@ -99,6 +116,10 @@ ok(applied.opened.length >= 3, `方向说做不一致 / 收尾无产物 落成�
 const opened = after.items.filter((item) => String(item.source) === 'doctor');
 ok(opened.length === applied.opened.length, '新开的条目都带 source=doctor');
 ok(opened.every((item) => item.lane === 'auto'), '自检条目都是机机条目（不占人）');
+// f-372：自检落的条目必须带方向，否则没人派活
+ok(get('f-7').directionId === 'd-2', '无方向的机机条目被补挂到兜底方向 d-2');
+const artItem = after.items.find((item) => String(item.source) === 'doctor' && /f-4「/.test(String(item.title)));
+ok(artItem && artItem.directionId === 'd-1', '收尾无产物落出的自检条目继承被指条目的方向');
 
 // ③ 3 天内去重：再跑一次不该继续长条目
 const board3 = __load();
