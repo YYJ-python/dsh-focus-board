@@ -214,6 +214,8 @@ function main() {
       .sort((a, b) => a.score - b.score);
     const head = scored.slice(0, 3).map((row) => `${row.id}(分=${row.score})`);
     lines.push(`经验 ${lessons.length}/${max}${lessons.length >= max ? '（已满：再来一条就按价值淘汰最上面的）' : ''}${head.length ? ` · 下一个被淘汰会是：${head.join('、')}` : ''}`);
+    // f-498：第 7 条的判据要的是「每周新增/升级与重复犯错次数同时可查」，容量行回答不了这个。
+    lines.push(lessonWeekLine(lessons, Date.now()));
   }
   lines.push(
     `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
@@ -362,4 +364,38 @@ function main() {
   console.log(lines.join('\n'));
 }
 
-main();
+// f-498：d-18 第 7 条的判据是「每周新增/升级 lesson 数与重复犯错次数同时可查」。
+// 之前只有容量行，回答不了「这周沉淀了几条、升级了几条、同一个坑重复了几次」。
+// 这四个数全部从账本现算，缺就是 0，不写「—」。
+export function lessonWeekReport(lessons, now = Date.now()) {
+  const list = Array.isArray(lessons) ? lessons : [];
+  const base = new Date(now);
+  const sinceMonday = (base.getDay() + 6) % 7; // 周一=0 … 周日=6
+  const weekStart = new Date(now).setHours(0, 0, 0, 0) - sinceMonday * 86400000;
+  const addedRows = list.filter((row) => Number((row && row.createdAt) || 0) >= weekStart);
+  const upgradedRows = list.filter((row) => row && row.promoted && Number((row.promoted || {}).at || 0) >= weekStart);
+  const repeatedRows = list.filter((row) => Number((row && row.repeated) || 0) >= 2);
+  const repeatedTotal = list.reduce((sum, row) => sum + Math.max(0, Number((row && row.repeated) || 0)), 0);
+  const autoRows = addedRows.filter((row) => /auto-harvest|auto/i.test(String((row && row.source) || '')));
+  return {
+    weekStart,
+    added: addedRows.length,
+    autoHarvest: autoRows.length,
+    upgraded: upgradedRows.length,
+    repeatedTotal,
+    repeatedRows: repeatedRows.length,
+    rate: addedRows.length ? Math.round((repeatedRows.length / addedRows.length) * 100) : 0,
+  };
+}
+
+export function lessonWeekLine(lessons, now = Date.now()) {
+  const r = lessonWeekReport(lessons, now);
+  return (
+    `经验周报（本周一 00:00 起）：新增 ${r.added} 条（auto-harvest ${r.autoHarvest}）` +
+    ` · 升级成 skill ${r.upgraded} 条` +
+    ` · 同坑重复 ${r.repeatedTotal} 次（repeated≥2 的 ${r.repeatedRows} 条，占新增 ${r.rate}%）`
+  );
+}
+
+// 被 import（单测）时不自动跑主流程，避免测试里顺手打印一份体检报告。
+if (!process.env.SCHED_REPORT_LIB) main();
