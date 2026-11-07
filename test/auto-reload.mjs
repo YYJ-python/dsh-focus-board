@@ -146,10 +146,11 @@ ok(/reload-auto/.test(src) && /reload-auto-failed/.test(src), '两种留痕都�
   ok(fired === 4, '同进程 4 个间隔 16 分钟的 tick 各触发一次（不再 2 次自锁）', `实际 ${fired}`);
 }
 {
-  const now = Date.now() + 3 * 3600 * 1000;
+  const now = Date.now() + 9 * 3600 * 1000;
+  const before = reloads(readBoard()).length;
   __tick(now);
   __tick(now + 16 * 60000);
-  const n = reloads(readBoard()).length;
+  const n = reloads(readBoard()).length - before;
   // f-644：这条原来断言「同一进程最多 2 次」—— 那正是 bug 本身（长命进程直接自锁，磁盘陈旧 68 分钟不动）。
   // 上限现在交给时间闸（同 pair 30 分钟 + 每小时 3 次熔断且自解），这里只保证「不是每 tick 都重载」。
   ok(n >= 1 && n <= 3, '短窗口内不会每 tick 都重载（1~3 次）', `实际 ${n}`);
