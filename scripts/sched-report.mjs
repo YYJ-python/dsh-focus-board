@@ -417,6 +417,28 @@ function main() {
         return `  · 有效轮次 ${rounds - noop}/${rounds}（${rate}%），空转 ${noop}`;
       })(),
   );
+  // f-641：「有效轮次低」有时不是机器瞎派，而是**车道里根本没活可派**。
+  // 这把两件事拆开：可推进条数（open+doing）/ blocked 累积 / 近 1 小时实际派了几轮。
+  {
+    const advanceable = machine.filter((item) => {
+      const status = String((item && item.status) || '');
+      return status === 'open' || status === 'doing';
+    }).length;
+    const blockedCount = Number(machineByStatus.blocked || 0);
+    const oneHourAgo = Date.now() - 60 * 60 * 1000;
+    const dispatchedLastHour = (Array.isArray(board.actions) ? board.actions : []).filter(
+      (action) => String((action && action.type) || '') === 'auto-queued' && Number((action && action.at) || 0) >= oneHourAgo,
+    ).length;
+    const verdict =
+      advanceable <= 2
+        ? '⚠ 车道接近停摆 —— 先解 blocked（看各条 next 里的恢复判据）或补条，别再加派发'
+        : advanceable <= 5
+          ? '车道偏瘦（可推进 ≤5 条）：留意 blocked 累积'
+          : '车道正常';
+    lines.push(
+      `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条 · 近 1 小时派发 ${dispatchedLastHour} 轮 · ${verdict}`,
+    );
+  }
   lines.push(
     jobs.length
       ? `队列 ${jobs.length} 条，最老 ${oldestJob.kind}:${oldestJob.id} 排于 ${fmtAgo(Number(oldestJob.at || 0))}`
