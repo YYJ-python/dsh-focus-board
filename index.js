@@ -303,6 +303,27 @@ function mergeBoardSidecar(board, file) {
     );
     memo.machineSent = [...merged].sort((a, b) => a - b).slice(-200);
   }
+  // f-407：waste / doctorAt / machineQuietAt 是「单调增」的度量与节流标记，
+  // 谁都不该用一份旧快照把它们抹掉 —— 实测：新代码写进 waste={rounds:3} 后 6 秒，
+  // 另一路整份回写（面板/工具/并发闭包）把它清回 null，于是「有效轮次率」永远测不出、
+  // doctor 每 tick 都跑。这里在写盘边界做一次「并回较大值」，与 autoDay 同一口径：
+  // 抓不到具体是哪个写者，就先保证任何写者都不会把单调计数写小。
+  const maxNum = (a, b) => Math.max(Number(a || 0), Number(b || 0));
+  const diskWaste = diskSched.waste && typeof diskSched.waste === 'object' ? diskSched.waste : null;
+  const memoWaste = memo.waste && typeof memo.waste === 'object' ? memo.waste : null;
+  if (diskWaste || memoWaste) {
+    memo.waste = {
+      ...(diskWaste || {}),
+      ...(memoWaste || {}),
+      rounds: maxNum(diskWaste && diskWaste.rounds, memoWaste && memoWaste.rounds),
+      noop: maxNum(diskWaste && diskWaste.noop, memoWaste && memoWaste.noop),
+      lastNoopAt: maxNum(diskWaste && diskWaste.lastNoopAt, memoWaste && memoWaste.lastNoopAt),
+    };
+  }
+  for (const key of ['doctorAt', 'machineQuietAt']) {
+    const merged = maxNum(diskSched[key], memo[key]);
+    if (merged) memo[key] = merged;
+  }
   board.sched = memo;
 }
 

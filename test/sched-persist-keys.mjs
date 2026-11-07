@@ -26,11 +26,11 @@ fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = new URL('./index-sched-persist.mjs', tmpDir);
 fs.writeFileSync(
   copyPath,
-  `${src}\nexport { schedSnapshot as __snap, doctorTick as __doctorTick };\n`,
+  `${src}\nexport { schedSnapshot as __snap, doctorTick as __doctorTick, mergeBoardSidecar as __merge };\n`,
   'utf8',
 );
 
-const { __snap, __doctorTick } = await import(copyPath.href);
+const { __snap, __doctorTick, __merge } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -105,5 +105,35 @@ ok(
   !/board\.sched\s*=\s*\{\s*\n\s*\.\.\.cfg,/.test(src),
   '没有残留「board.sched = { ...cfg, ... }」的白名单重建',
 );
+
+/* 5) 写盘边界防丢（f-407 第二段）：旧快照整份回写时，单调计数必须从磁盘并回来 */
+{
+  const diskBoard = {
+    items: [],
+    sched: {
+      waste: { rounds: 5, noop: 1, lastNoopAt: 111 },
+      doctorAt: 222,
+      machineQuietAt: 333,
+      autoDay: { day: '2026-11-07', count: 7 },
+    },
+  };
+  const diskFile = new URL('./merge-disk.json', tmpDir);
+  fs.writeFileSync(diskFile, JSON.stringify(diskBoard), 'utf8');
+  const diskPath = diskFile instanceof URL ? diskFile.pathname.replace(/^\/([A-Za-z]:)/, '$1') : String(diskFile);
+
+  // 落后的内存快照：这三个键完全没有（正是实测里「6 秒后被抹掉」的那种板）
+  const stale = { items: [], sched: { enabled: true } };
+  __merge(stale, diskPath);
+  ok(stale.sched.waste && stale.sched.waste.rounds === 5 && stale.sched.waste.noop === 1, '旧快照回写：waste 从磁盘并回');
+  ok(stale.sched.doctorAt === 222, '旧快照回写：doctorAt 从磁盘并回');
+  ok(stale.sched.machineQuietAt === 333, '旧快照回写：machineQuietAt 从磁盘并回');
+
+  // 内存里已经更新（rounds 更大）时不能被磁盘的旧值写小
+  const newer = { items: [], sched: { waste: { rounds: 9, noop: 2 }, doctorAt: 999 } };
+  __merge(newer, diskPath);
+  ok(newer.sched.waste.rounds === 9 && newer.sched.waste.noop === 2, '并回取较大值：waste 不会被写小（9 保持 9）');
+  ok(newer.sched.doctorAt === 999, '并回取较大值：doctorAt 不会被写旧');
+  ok(newer.sched.autoDay && newer.sched.autoDay.count === 7, '原有 autoDay 并回不受影响');
+}
 
 console.log(`\n${pass} passed`);
