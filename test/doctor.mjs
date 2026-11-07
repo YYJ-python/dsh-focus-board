@@ -84,6 +84,17 @@ ok(kinds.has('direction-mixed'), '抓到同方向 done+blocked 的矛盾');
 ok(kinds.has('direction-silent'), '抓到「说好要跑今天没跑」');
 ok(kinds.has('done-no-artifact'), '抓到收尾无产物');
 
+// f-350：done 但有 artifact、plan 还剩 todo → 也要报（「done」不等于「做完」）
+const planBoard = JSON.parse(JSON.stringify(live));
+const planItem = planBoard.items.find((item) => item.status === 'done' && item.lane === 'auto');
+planItem.artifacts = ['src/demo.js'];
+planItem.plan = [
+  { title: '第一步', state: 'done' },
+  { title: '第二步', state: 'todo' },
+];
+const planFindings = __scan(planBoard, NOW).filter((row) => row.kind === 'done-with-open-plan');
+ok(planFindings.some((row) => row.id === planItem.id), '抓到「done 但 plan 还有 todo」');
+
 // f-365：新建方向不该被判「没跑」；真没跑的老方向仍要报
 const silent = findings.filter((row) => row.kind === 'direction-silent').map((row) => row.directionId);
 ok(!silent.includes('d-3'), '刚建 22 秒的方向不报「今天没跑」');

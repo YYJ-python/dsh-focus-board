@@ -10958,12 +10958,12 @@ function composeDirectionPrompt(dir, now, opts = {}) {
     `2.5 自评：direction list 标可退役就先 close/drop 未收尾或转交（focus update <id> direction=<另一条>），再 focus direction mode=retire id=${dir.id}。`,
     `3. 落成机机条目：focus open lane:'auto' direction:'${dir.id}' stall:'machine'，next / plan 写清；一次 ≤3 条，先 focus list 别重复建。不建 choice / clarify、不向人要东西（守则 26 / 30）；必须授权的动作就绕开，绕不过就停下写清。`,
     '4. 确实没有值得做的，直说「这轮不用动」并给理由，别硬造。',
-    '4.5 推到完善（f-350）：收尾任何条目前，先对照它自己的 plan 每一步与 verify/验收判据——缺证据（测试 / 回读 / 产物）先补；plan 还有 todo/doing 就别 close，把缺口写进 next。「done」不等于「做完」。',
+    '4.5 推到完善：收尾前对照 plan/verify，缺证据先补；plan 还有 todo/doing 就别 close。',
     '5. 收口（守则 3 / 5）：继续 → 只追加 note；停下 → status=blocked + stallNote / next；收尾 → close + conclusion + artifact。只写 note 不改状态 = 空转。',
-    '6. 本轮只调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库、不花钱；改动交给 auto 条目。',
-    '7. 不提权（不传 sandbox_permissions / 不 runas / 不 UAC）；绕不过就写进条目停下。',
+    '6. 本轮只调查 + 列计划 + 派活：不改代码、不 push、不部署、不写生产库；改动交给 auto 条目。',
+    '7. 不提权（不传 sandbox_permissions / 不 runas）；绕不过就写进条目停下。',
     '8. 回一句：这轮看到什么、建了哪几条（带 id）。',
-    '9. 一轮做不完用 create_goal 建原生目的（maxGoalRounds 6-12）；做到 update_goal complete，绕不过 blocked 写原因。',
+    '9. 一轮做不完用 create_goal 建原生目的（maxGoalRounds 6-12）；做到 update_goal complete。',
   ].join('\n');
 }
 

@@ -64,9 +64,14 @@ ok(/2\.5 自评/.test(prompt), '提示词含「2.5 自评」');
 ok(/mode=retire id=d-1/.test(prompt), '自评步给出 mode=retire id=<方向>');
 ok(/direction=<另一条>/.test(prompt) && /close\/drop/.test(prompt), '自评步给出收尾/转交话术');
 
+// 1b) f-350：提示词必须有「推到完善」步 —— done 不等于做完
+ok(/4\.5 推到完善/.test(prompt), '提示词含「4.5 推到完善」');
+ok(/plan 还有 todo\/doing 就别 close/.test(prompt), '完善步要求 plan 未完成时不许 close');
+
 // 2) 紧凑版（原生任务每轮用的那份）也必须带自评，否则常驻会话永远看不到
 const compact = __prompt(dir(), now, { compact: true });
 ok(/2\.5 自评/.test(compact) && /mode=retire id=d-1/.test(compact), 'compact 版也含自评步');
+ok(/4\.5 推到完善/.test(compact), 'compact 版也含完善步');
 
 // 3) 退役被挡时给完整交接清单：id + 各自的下一步
 const board = {
