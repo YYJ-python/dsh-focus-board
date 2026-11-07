@@ -2130,6 +2130,26 @@ function doctorScan(board, now = Date.now()) {
     });
   }
 
+  // ⑧ f-536：idle 到 3 轮就该换路子 —— 别等 auto-idle-stop 到 5 轮才强制打停。
+  // 分工写清：3 轮 = 提醒换路（本条），5 轮 = auto-idle-stop 强制停。两个阈值别打架。
+  for (const item of items) {
+    // blocked 的不算：它已经在等人/等条件，不是「被反复派却没产出」。
+    if (!item || (item.status !== 'open' && item.status !== 'doing')) continue;
+    // 真实代次在 sched.runs[itemId].autoIdle（实测最高到 143），不是 item.idleRounds
+    // （那个字段几乎没人写，第一版按它写等于判据永不触发）。
+    const runs = board.sched && typeof board.sched === 'object' && board.sched.runs && typeof board.sched.runs === 'object' ? board.sched.runs : {};
+    const runRow = runs[item.id] && typeof runs[item.id] === 'object' ? runs[item.id] : {};
+    const idle = Number(runRow.autoIdle || item.idleRounds || 0);
+    if (idle < 3) continue;
+    pushItem('idle-hot', 'item', {
+      id: item.id,
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
+      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」连续 ${idle} 轮没产出，还在被派`,
+      next: `这一条已经连续 ${idle} 轮没产出：换一条验证路子（换通道 / 换参数 / 临时账本复现），或转 blocked 并把绕不过什么写进 stallNote；不要第 ${idle + 1} 次再写一条 note（到 5 轮会被 auto-idle-stop 强制停）。`,
+    });
+  }
+
   // ⑦ f-535：七品质的判据本身能不能被检查 —— 汇总成一条 finding，别一条品质一条噪声。
   {
     const snap = qualitySnapshot(board, now);

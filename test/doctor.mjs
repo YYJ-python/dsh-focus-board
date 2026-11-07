@@ -43,6 +43,10 @@ const board = {
     { id: 'f-15', title: '自检：给 f-99 补 artifact', status: 'done', lane: 'auto', directionId: 'd-1', source: 'doctor', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, conclusion: '已处置', links: [], plan: [{ title: '核对', state: 'todo' }] },
     // f-499：改过口，但没说「同类还有没有」
     { id: 'f-16', title: '改口只说了一半', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, artifacts: ['docs/x.md'], conclusion: '新结论：确实是 X', notes: [{ at: NOW - 3600 * 1000, text: '改口留痕：原结论「是 Y」→ 新结论「是 X」' }], links: [], plan: [] },
+    // f-536：空转 idle 到 3 轮就该被点名（别等 5 轮强制停）
+    { id: 'f-18', title: '连续三轮没产出的活', status: 'open', lane: 'auto', directionId: 'd-1', createdAt: NOW - 3 * DAY, updatedAt: NOW - 600 * 1000, links: [], plan: [] },
+    { id: 'f-19', title: '只空转两轮的活', status: 'open', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 600 * 1000, links: [], plan: [] },
+    { id: 'f-20', title: '空转三轮但已停住', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 600 * 1000, stall: { owner: 'human', note: '等人回填', at: NOW - 600 * 1000 }, links: [], plan: [] },
     // f-499：改过口，并且写了同类判断 → 不该再报
     { id: 'f-17', title: '改口并查了同类', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, artifacts: ['docs/x.md'], conclusion: '新结论：确实是 X', notes: [{ at: NOW - 3600 * 1000, text: '改口留痕：原结论「是 Y」→ 新结论「是 X」' }, { at: NOW - 3600 * 1000 + 1000, text: '同类还有 2 处：a.ts / b.ts，已一并修掉' }], links: [], plan: [] },
     // f-414：同方向有 done + 「等宿主重载」的 blocked —— 这是合法等待态，不是「完成判断不一致」
@@ -61,7 +65,8 @@ const board = {
     // f-414：done + 「等重载 / 等人」的 blocked 不算矛盾
     { id: 'd-7', title: '方向七（有 done 也有等待态）', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
   ],
-  sched: { jobs: [], runs: {} },
+  // f-536：空转代次的真实字段是 sched.runs[itemId].autoIdle（不是 item.idleRounds）
+  sched: { jobs: [], runs: { 'f-18': { autoIdle: 3 }, 'f-19': { autoIdle: 2 }, 'f-20': { autoIdle: 5 } } },
   actions: [],
 };
 fs.writeFileSync(path.join(home, 'focus-board', 'board.json'), JSON.stringify(board, null, 2), 'utf8');
@@ -142,6 +147,10 @@ ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id =
 // f-487：自检条目不再被「收尾无产物 / plan 没收干净」当成主体（否则会无限套娃）
 ok(!findings.some((row) => row.kind === 'done-no-artifact' && row.id === 'f-15'), '自检条目没 artifact → 不报 done-no-artifact');
 ok(!findings.some((row) => row.kind === 'done-with-open-plan' && row.id === 'f-15'), '自检条目 plan 没收干净 → 不报 done-with-open-plan');
+// f-536：空转 idle ≥3 的条目要点名
+ok(findings.some((row) => row.kind === 'idle-hot' && row.id === 'f-18'), 'idle=3 且仍在跑 → 报 idle-hot');
+ok(!findings.some((row) => row.kind === 'idle-hot' && row.id === 'f-19'), 'idle=2 → 不报');
+ok(!findings.some((row) => row.kind === 'idle-hot' && row.id === 'f-20'), '已 blocked 的条目 → 不报');
 // f-499：知错就改的第三样（同类还有没有）
 ok(findings.some((row) => row.kind === 'correction-half-done' && row.id === 'f-16'), '改过口但没说同类 → 报 correction-half-done');
 ok(!findings.some((row) => row.kind === 'correction-half-done' && row.id === 'f-17'), '改口并写了「同类还有 2 处」→ 不报');

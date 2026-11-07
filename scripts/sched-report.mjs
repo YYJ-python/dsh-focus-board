@@ -227,6 +227,30 @@ function main() {
     } else {
       lines.push('七品质：还没跑过 doctor（sched.quality 为空，等一次自检 tick）');
     }
+    // f-536：空转总数看不出「谁在烧轮次」。按 itemId 聚合 waste.recent，直接点名，
+    // idle≥3 的标出来 —— 这些条目再派下去大概率还是只写一条 note。
+    const wasteRecent = Array.isArray((board.sched || {}).waste && board.sched.waste.recent) ? board.sched.waste.recent : [];
+    if (wasteRecent.length) {
+      const byItem = new Map();
+      for (const row of wasteRecent) {
+        const id = String((row && row.itemId) || '?');
+        const at = Number((row && row.at) || 0);
+        const prev = byItem.get(id) || { id, count: 0, idle: 0, lastAt: 0 };
+        prev.count += 1;
+        prev.idle = Math.max(prev.idle, Number((row && row.idle) || 0));
+        prev.lastAt = Math.max(prev.lastAt, at);
+        byItem.set(id, prev);
+      }
+      const nowMs = Date.now();
+      const top = [...byItem.values()].sort((a, b) => b.idle - a.idle || b.count - a.count).slice(0, 5);
+      const text = top
+        .map((row) => {
+          const agoMin = row.lastAt ? Math.max(0, Math.round((nowMs - row.lastAt) / 60000)) : -1;
+          return `${row.id}×${row.count}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
+        })
+        .join('、');
+      lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
+    }
   }
   lines.push(
     `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
