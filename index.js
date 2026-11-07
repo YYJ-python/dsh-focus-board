@@ -1669,12 +1669,21 @@ function doctorScan(board, now = Date.now()) {
   //    写「可回滚」—— 那正是这条要治的毛病。确实不可回滚的，也要显式写「不可回滚 + 为什么 + 备份在哪」。
   const HIGH_RISK_GRANTS = new Set(['deploy', 'db-write-prod', 'db-migrate-prod', 'merge', 'release-tag', 'git-push']);
   const HIGH_RISK_TEXT = /部署|生产库写|生产写|迁移|合并|打\s*tag|发版|上线/;
+  const riskCandidates = [];
   for (const item of items) {
     if (item.status !== 'done') continue;
     if (textOf(item.rollback)) continue;
     if (now - Number(item.updatedAt || 0) > 14 * 86400000) continue;
-    const blob = `${textOf(item.next)} ${textOf(item.conclusion)} ${(Array.isArray(item.artifacts) ? item.artifacts : []).join(' ')}`;
-    if (!HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) && !HIGH_RISK_TEXT.test(blob)) continue;
+    // 只认「显式高风险」：grantCategory 命中，或标题里就写了部署/迁移/上线/合并/发版。
+    // 不拿 conclusion 正文匹配 —— 那会把「结论文里提了一句部署」的普通条目也当成高风险（实测会刷出 f-370 这类）。
+    const risky = HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) || HIGH_RISK_TEXT.test(textOf(item.title));
+    if (!risky) continue;
+    riskCandidates.push(item);
+  }
+  // 只报最近 5 条：pushItem 的每类上限是 5，若按 items 原序取，最早的几条会一直占满名额，
+  // 最近刚发生的高风险动作反而永远轮不到（2026-11-07 实测：先报出 f-2/f-3/f-5/f-12/f-13）。
+  riskCandidates.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+  for (const item of riskCandidates.slice(0, DOCTOR_MAX_PER_KIND)) {
     pushItem('high-risk-done-no-rollback', 'item', {
       id: item.id,
       itemId: item.id,
@@ -12535,6 +12544,25 @@ function looksLikeDeploy(item) {
   return DEPLOY_HINT_RE.test(hay);
 }
 
+/**
+ * f-407：sched 快照必须「保底不丢」。
+ *
+ * 原来 saveSched 用白名单重建 `board.sched = { ...cfg, seen, scan, runs, ... }`，
+ * 任何不在这张名单里的键（waste 轮次台账 / doctorAt 节流 / machineQuietAt）都会被下一次
+ * tick 抹掉 —— 写了等于没写，而且完全静默：不报错、日志还说写了。后果是
+ * 「有效轮次率」恒为 null、doctor 的 6 小时节流退化成每 tick 一次（f-407）。
+ *
+ * 口径：live（磁盘上那一份，含未知键）打底 → cfg（归一后的已知配置）覆盖 → over（本轮现算的字段）最后覆盖。
+ * 以后新加 sched 字段不用再回来改这张表。
+ */
+function schedSnapshot(live, cfg, over) {
+  return {
+    ...(live && typeof live === 'object' ? live : {}),
+    ...(cfg && typeof cfg === 'object' ? cfg : {}),
+    ...(over && typeof over === 'object' ? over : {}),
+  };
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -13034,8 +13062,9 @@ function schedTick(now = Date.now()) {
     const merged = mergeSchedFromDisk({ seen, autoDay, lastDirectionAt });
     // 方向发现 / 原生任务对账这几个键不在 schedCfg 里，必须显式带过去，否则 every tick 被 {...cfg} 抹掉。
     const live = board.sched && typeof board.sched === 'object' ? board.sched : {};
-    board.sched = {
-      ...cfg,
+    // f-407：live 打底（未知键保底保留）→ cfg 覆盖 → 本轮现算的字段最后覆盖。
+    // 以前这里是纯白名单重建，waste/doctorAt/machineQuietAt 每次保存都被丢掉。
+    board.sched = schedSnapshot(live, cfg, {
       seen: merged.seen,
       scan: scan.scan,
       runs,
@@ -13054,7 +13083,7 @@ function schedTick(now = Date.now()) {
       // 用这一轮刚算出来的截流进度（cfg.intake 是 tick 开始时的旧值）。
       intake: (intake && intake.state) || (board.sched && board.sched.intake) || null,
       ...extra,
-    };
+    });
     saveBoard(board);
   };
 
