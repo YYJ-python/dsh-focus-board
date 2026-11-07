@@ -80,15 +80,17 @@ const repick = m.__norm(b3, NOW);
 ok(repick && repick.id !== 'f-2' && repick.by === 'machine', `人指定的那条收尾后机器补选（实得 ${repick && repick.id}）`);
 ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3，而不是 blocked 的 f-1）');
 
-// ④b f-556 回落：一条 open/doing 都没有时，仍然选 blocked（不能因为挑剔而没有超焦）
+// ④b f-694（改 f-556 的旧口径）：一条 open/doing 都没有时，机器**不再**把 ★ 挂到 blocked 上。
+// 实测 2026-11-08 04:58：★ 在 f-636↔f-229↔f-693 之间每 2~6 分钟跳一次，理由都是「只剩受阻条目」，
+// 而 blocked 根本不会被派发 —— 这个 ★ 只是点亮面板。现在返回 null，让「没有可推进条目」成为可读事实。
 {
   const b5 = m.__load();
   for (const item of b5.items) {
     if (item.status === 'open' || item.status === 'doing') item.status = 'done';
   }
   const fb = m.__norm(b5, NOW);
-  ok(fb && fb.id === 'f-1' && fb.by === 'machine', `只剩 blocked 时仍能选（实得 ${fb && fb.id}）`);
-  ok(/只剩受阻/.test(fb.reason || ''), '回落要在 reason 里写明「只剩受阻条目」', fb.reason);
+  ok(fb === null, `只剩 blocked 时机器自选返回 null（不落地到 blocked，f-694）（实得 ${fb && fb.id}）`);
+  ok(b5.superFocus === null, '清空之后 board.superFocus 是 null，不残留旧指针');
 }
 
 // ④c f-556：机器自己选的条目变成 blocked 时要被自己纠偏；人选的 blocked 不动
@@ -130,8 +132,9 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
   b10.items.find((i) => i.id === 'f-2').status = 'done';
   b10.items.find((i) => i.id === 'f-3').status = 'blocked'; // 人的 f-1 也 blocked（stall=human）
   const picked10 = m.__norm(b10, NOW);
-  // f-575：全 blocked 时，先挑「机器推得动」的（f-3 是 machine 卡住，可被唤醒）；f-1 在等人
-  ok(picked10 && picked10.id === 'f-3', `全 blocked 时先挑机器推得动的（实得 ${picked10 && picked10.id}）`);
+  // f-694：全 blocked 时不再挑「机器推得动的那条」—— 一条能推的都没有就返回 null
+  // （旧口径来自 f-556「那也比没有超焦好」，实测证明它换来的只是每 2~6 分钟跳一次）。
+  ok(picked10 === null, `全 blocked 时机器自选返回 null（f-694）（实得 ${picked10 && picked10.id}）`);
 }
 {
   const b11 = m.__load();
@@ -140,8 +143,7 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
   b11.items.find((i) => i.id === 'f-1').stall = { owner: 'human', note: '等凭据' };
   b11.items.find((i) => i.id === 'f-3').stall = { owner: 'human', note: '等授权' };
   const picked11 = m.__norm(b11, NOW);
-  ok(picked11 && picked11.id === 'f-1', `全都在等人时回落，并优先人的（实得 ${picked11 && picked11.id}）`);
-  ok(/都在等人|等授权/.test(picked11.reason || ''), 'reason 写明「剩下的都在等人/等授权」', picked11.reason);
+  ok(picked11 === null, `全都在等人/等授权时机器自选返回 null（f-694）（实得 ${picked11 && picked11.id}）`);
 }
 
 // ④e f-575：机器选的条目变成「等人/等授权」时，也要被纠偏（与 pick 同口径）
