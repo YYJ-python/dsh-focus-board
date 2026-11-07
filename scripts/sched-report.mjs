@@ -388,19 +388,37 @@ function main() {
       // f-639：样本里没有记录「条目当时的状态」，所以别拿样本里的 itemId 去对**现在的** status
       // 下结论 —— 实测 20 条里有 16 条的条目后来已 done/blocked，那是「记录后才收尾」，
       // 不是「已收尾还在记空转」（候选本来就被 openItems/isOpen 过滤掉了）。
-      const closedNow = (() => {
+      // f-647：同一个假因第二次被立项，说明只写「现在 N/M 已不在 open/doing」不够 —— 那个数字
+      // 恰好就是假因的证据。必须再拆一刀，用 item.updatedAt 与采样时间比：
+      //   updatedAt > 采样时间 ⇒ 采样时还在跑，收尾发生在记录之后（正常）；
+      //   updatedAt <= 采样时间 ⇒ 采样时就已收尾（真缺陷，应恒为 0：schedTick 只推 open|doing）。
+      const sampleSplit = (() => {
         const byId = new Map(items.map((it) => [it.id, it]));
-        const seenIds = new Set(wasteRecent.map((row) => String((row && row.itemId) || '')));
-        let closed = 0;
-        for (const id of seenIds) {
-          const it = byId.get(id);
-          if (it && !['open', 'doing'].includes(String(it.status || ''))) closed += 1;
+        let closedBefore = 0;
+        let closedAfter = 0;
+        let running = 0;
+        let unknown = 0;
+        for (const row of wasteRecent) {
+          const it = byId.get(String((row && row.itemId) || ''));
+          if (!it) {
+            unknown += 1;
+            continue;
+          }
+          if (['open', 'doing'].includes(String(it.status || ''))) {
+            running += 1;
+            continue;
+          }
+          if (Number(it.updatedAt || 0) > Number((row && row.at) || 0)) closedAfter += 1;
+          else closedBefore += 1;
         }
-        return { closed, total: seenIds.size };
+        return { closedBefore, closedAfter, running, unknown };
       })();
       lines.push(
-        `  （口径：样本是历史记录，条目这之后可能已收尾 —— 现在 ${closedNow.closed}/${closedNow.total} 个样本条目已不在 open/doing；` +
-          `已收尾条目不会再被派发，判定入口是 openItems/isOpen）`,
+        `  （口径拆开：样本是历史记录 —— 采样时就已收尾 ${sampleSplit.closedBefore} 条（真缺陷，应恒为 0）` +
+          ` / 采样后才收尾 ${sampleSplit.closedAfter} 条（当时还在跑，是收尾前的 tick）` +
+          ` / 仍在 open|doing ${sampleSplit.running} 条` +
+          `${sampleSplit.unknown ? ` / 条目已不存在 ${sampleSplit.unknown} 条` : ''}；` +
+          `判定入口是 schedTick 的 open|doing 白名单）`,
       );
     }
       lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
