@@ -8294,8 +8294,6 @@ function createGiteeJudgeItem(repo, mainBranch, row, sessionId) {
     source: 'gitee',
   };
   board.items.push(item);
-  // 记下这次确认：文件数不变就不再刷新条目（见函数头注释）。
-  board.dirtyAcks = { ...acks, [project]: { count: dirtyCount, itemId: item.id, at: now } };
   saveBoard(board);
   return { ok: true, id: item.id, reused: false };
 }
@@ -8335,9 +8333,12 @@ function ensureDirtyItem(project, dirtyCount, mainBranch) {
       textOf(item.gitee.repo) === project,
   );
   if (existing) {
-    existing.updatedAt = Date.now();
+    const at = Date.now();
+    existing.updatedAt = at;
     existing.noteDirtyCount = dirtyCount;
     existing.title = `${project} 有未提交改动（${dirtyCount} 处）`.slice(0, 160);
+    // 数量变了才走到这里：把确认一起刷新，否则下一轮又会重复刷新一次。
+    board.dirtyAcks = { ...acks, [project]: { count: dirtyCount, itemId: existing.id, at } };
     saveBoard(board);
     return { ok: true, id: existing.id, reused: true };
   }
@@ -8374,6 +8375,8 @@ function ensureDirtyItem(project, dirtyCount, mainBranch) {
     gitee: { repo: project, main: mainBranch || 'main', dirty: dirtyCount },
   };
   board.items.push(item);
+  // f-341：记下这次确认 —— 文件数不变时下次盘查只回 reused，不再刷新条目。
+  board.dirtyAcks = { ...acks, [project]: { count: dirtyCount, itemId: item.id, at: now } };
   saveBoard(board);
   return { ok: true, id: item.id, reused: false };
 }
