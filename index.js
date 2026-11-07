@@ -13671,9 +13671,91 @@ function firstClashingTarget(item, busyTargets) {
   return { keys, clash: clash || '' };
 }
 
+/**
+ * f-610：磁盘上的 index.js 比「载入的这一份」新出一定时间 → 自动重载一次。
+ *
+ * 为什么必须有它：提交代码和「它真的在跑」之间原来没有任何闸门。`reload-plugin.mjs --apply`
+ * 早在 `603a627` 就修成「先同步 profile 再触发」，但**要有人记得跑**；并行会话各自提交完就走，
+ * 于是「磁盘一天新十几次、载入停在几小时前」成了常态。实测 22:30：载入 21:50 / 磁盘 22:25，
+ * 7 处调度修复（实质进展判定、外部等待过滤、卡住计数、在途不重派、超焦闸门）一条都没在跑，
+ * 空转按旧逻辑继续烧 —— 修好的东西不生效，等于没修。
+ *
+ * 边界（都是「可核对、可回滚、可追责」那条线）：
+ *  - 只跑本仓的 `scripts/reload-plugin.mjs --apply`（本地插件重载，不碰任何生产服务）；
+ *  - 节流：每小时最多 1 次；磁盘只新不到 5 分钟不动手（那通常是正在写的中间态）；
+ *  - 连续失败 2 次就停手并留痕，不再重试（可能正被并行编辑卡住，硬撞只会更乱）。
+ */
+function autoReloadIfStale(board, now = Date.now()) {
+  const MIN_STALE_MS = 5 * 60 * 1000;
+  const MIN_INTERVAL_MS = 60 * 60 * 1000;
+  const MAX_FAILS = 2;
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  if (sched.autoReloadOff) return;
+  if (Number(sched.autoReloadFails || 0) >= MAX_FAILS) return;
+  if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) return;
+
+  let diskMtime = 0;
+  try {
+    diskMtime = Math.round(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs);
+  } catch {
+    return;
+  }
+  if (!diskMtime) return;
+  // 「载入的这一份」= 最近一条 plugin-boot 记下的 codeMtime；没有留痕就不猜。
+  let loadedMtime = 0;
+  const actions = Array.isArray(board.actions) ? board.actions : [];
+  for (let i = actions.length - 1; i >= 0; i -= 1) {
+    const row = actions[i];
+    if (row && row.type === 'plugin-boot' && Number(row.codeMtime || 0) > 0) {
+      loadedMtime = Number(row.codeMtime);
+      break;
+    }
+  }
+  if (!loadedMtime) return;
+  if (diskMtime - loadedMtime < MIN_STALE_MS) return;
+
+  // 到这一步才动手：先落盘「要重载了」，再 spawn（失败也能看出是它触发的）。
+  sched.autoReloadAt = now;
+  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadAt: now };
+  logAction(board, 'scheduler', 'reload-auto', {
+    diskMtime,
+    loadedMtime,
+    staleMin: Math.round((diskMtime - loadedMtime) / 60000),
+  });
+  saveBoard(board);
+
+  try {
+    // 单测里不真的拉起重载（那会把宿主进程的插件换掉）：置 FOCUS_BOARD_NO_SPAWN=1 只留痕。
+    if (process.env.FOCUS_BOARD_NO_SPAWN === '1') return;
+    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scripts', 'reload-plugin.mjs');
+    const child = spawn(process.execPath, [script, '--apply'], {
+      cwd: path.dirname(fileURLToPath(import.meta.url)),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+  } catch (err) {
+    const failBoard = loadBoard();
+    const nextSched = failBoard.sched && typeof failBoard.sched === 'object' ? failBoard.sched : {};
+    nextSched.autoReloadFails = Number(nextSched.autoReloadFails || 0) + 1;
+    if (nextSched.autoReloadFails >= MAX_FAILS) nextSched.autoReloadOff = true;
+    failBoard.sched = nextSched;
+    logAction(failBoard, 'scheduler', 'reload-auto-failed', {
+      error: textOf(err && err.message).slice(0, 200),
+      fails: nextSched.autoReloadFails,
+    });
+    saveBoard(failBoard);
+  }
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
+  // f-610：磁盘比载入新 → 自动重载。d-19 那批调度修复（实质进展判定 / 外部等待过滤 / 卡住计数 /
+  // 在途不重派 / 超焦闸门）全靠这条才真正在跑。没有它「修好的东西不生效」是常态：22:30 实测
+  // 载入比磁盘旧 35 分钟，7 处修复一条都没在跑，空转按旧逻辑继续烧。
+  autoReloadIfStale(board, now);
   // 先补会话归属，再按当前负载给方向调节奏（BE WATER），最后才排活。
   if (backfillItemSessions(board)) saveBoard(board);
   // 子代理结果回收（异步：中断走 fire-and-return），每轮都扫一遍。
