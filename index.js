@@ -1773,6 +1773,9 @@ function doctorScan(board, now = Date.now()) {
 
   for (const item of items) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
+    // f-487：自检条目不是生产动作，它的「产物」就是它对主体条目做了什么（改动/结论/回填）。
+    // 不排除会变成「给自检条目补 artifact → 又生成自检条目」的套娃链（实测 24 条未收尾里约 20 条）。
+    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
     if ((Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact)) continue;
     if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
     // f-380：结论里带了 commit / 文件 / 明确「无需产物」的，算有证据，不再开自检条目。
@@ -1790,6 +1793,9 @@ function doctorScan(board, now = Date.now()) {
   // ⑤ f-350：机机条目 done 了、plan 却还有 todo/doing —— 有产物也逃不掉
   for (const item of items) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
+    // f-487：同 done-no-artifact —— 自检条目的 plan 是「怎么去验」，不是「还没干完的活」，
+    // 不该反过来给它自己再开一条「把 plan 收干净」的条目。
+    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
     const plan = Array.isArray(item.plan) ? item.plan : [];
     const open = plan.filter((step) => step && (step.state === 'todo' || step.state === 'doing'));
     if (!open.length) continue;
