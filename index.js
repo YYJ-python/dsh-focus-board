@@ -14222,7 +14222,9 @@ function schedTick(now = Date.now()) {
       autoSentAt: now,
       // f-538：真正派出一轮 = 有产出机会，空转代次清零（否则 idle 会跨「有产出」的轮次累积，
       // 最后在明明一直在干活时被误判成「连续 5 轮没推进」而停掉）。
-      autoIdle: 0,
+      // f-605：但「可派」不只一种原因 —— 扫描代次前进（会话又说了话）也会走到这里，那不算实质进展。
+      // 只在 substantive 时清零，否则保留，否则 f-576 那种 idle 3→1→2→1 打转永远升不到 4。
+      autoIdle: progress.substantive || rounds === 0 ? 0 : Number(run.autoIdle || 0),
       // 超级焦点零等待：下一轮就在下一次 tick（10 秒后探），别的条目按自己的节奏。
       autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)),
       autoUpdatedAt: Number(item.updatedAt || 0),
