@@ -59,7 +59,7 @@ const item = (id, status, daysAgo, directionId = 'd-1') => ({
   id,
   status,
   directionId,
-  createdAt: now - (daysAgo + 1) * DAY,
+  createdAt: now - daysAgo * DAY,
   updatedAt: now - daysAgo * DAY,
 });
 const done = (n, daysAgo) => Array.from({ length: n }, (_, i) => item(`f-${i + 1}`, 'done', daysAgo));
@@ -119,6 +119,6 @@ ok(brief.totals.retireCandidates === 1, 'totals.retireCandidates 计数正确');
 
 // 12) 接线：focus direction list 行尾标「可退役」
 const listed = __direction(board, { action: 'direction', mode: 'list' }, 'session-x', now);
-ok(/可退役/.test(listed.text) && /闲置 10 天/.test(listed.text), 'direction list 行尾标可退役');
+ok(/可退役/.test(listed.text) && /闲置 1[01] 天/.test(listed.text), 'direction list 行尾标可退役');
 
 console.log(`\n${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);

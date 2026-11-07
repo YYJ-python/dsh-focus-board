@@ -34,8 +34,14 @@ const boardFile = path.join(home, 'focus-board', 'board.json');
 const T0 = 1_800_000_000_000; // 固定时刻，别依赖当前时间
 const tunes = () => (__load().actions || []).filter((entry) => entry && entry.type === 'direction-autotune');
 
-const seed = (jobs, dirOver = {}, items = []) =>
-  __save({
+const seed = (jobs, dirOver = {}, items = []) => {
+  // f-534 之后 saveBoard 会把磁盘上的 items 并回来：先清掉旧文件，避免上一用例的条目泄漏。
+  try {
+    fs.rmSync(boardFile, { force: true });
+  } catch {
+    /* 没有就算了 */
+  }
+  return __save({
     version: 1,
     seq: 0,
     items,
@@ -54,6 +60,7 @@ const seed = (jobs, dirOver = {}, items = []) =>
     sched: { jobs, runs: {}, seq: 0, lastTick: T0, autoAt: T0, scanAt: T0 },
     actions: [],
   });
+};
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -74,7 +81,15 @@ __save(board);
 ok(tunes().length === 0, '目标与当前一致时不写日志', `实际 ${tunes().length} 条`);
 
 // 2) 有积压（queued>=2）→ 收紧到 30：from 必须是改之前的 60
-seed([{ id: 'j1' }, { id: 'j2' }]);
+const qItems = [
+  { id: 'p1', directionId: 'd-1', lane: 'auto', status: 'done', createdAt: T0, updatedAt: T0 },
+  { id: 'p2', directionId: 'd-1', lane: 'auto', status: 'done', createdAt: T0, updatedAt: T0 },
+];
+const qJobs = [
+  { id: 'j1', kind: 'auto', itemId: 'p1' },
+  { id: 'j2', kind: 'auto', itemId: 'p2' },
+];
+seed(qJobs, {}, qItems);
 board = __load();
 const changed = __tune(board, T0);
 __save(board);
@@ -107,7 +122,7 @@ ok(
 );
 
 // 6) 同一状态但有积压 → 积压优先，仍收紧到 30
-seed([{ id: 'j1' }, { id: 'j2' }], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H });
+seed(qJobs, { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H }, qItems);
 board = __load();
 __tune(board, T0);
 __save(board);
@@ -244,6 +259,15 @@ __tune(board, T0);
 __save(board);
 rows = tunes();
 ok(rows.some((row) => row.to === 30), '本方向自己 2 条 job → 收紧到 30', JSON.stringify(rows));
+
+// 16) f-695：doctor 之类只改 item.updatedAt 不算产出 —— createdAt 4h 前、updatedAt 刚刚 → 仍放松
+const bumped = { id: 'f-bump', directionId: 'd-1', lane: 'auto', status: 'done', createdAt: T0 - 4 * H, updatedAt: T0 };
+seed([], { lastRunAt: T0 }, [bumped]);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 120), 'doctor 刷 updatedAt 不算产出（仍放松到 120）', JSON.stringify(rows));
 
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
