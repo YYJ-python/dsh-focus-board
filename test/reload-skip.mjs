@@ -175,5 +175,45 @@ for (const [reason, sched, actions] of cases) {
   fs.rmSync(home, { recursive: true, force: true });
 }
 
+// ⑤ f-701 根因回归：宿主载入的是 profile 里的**副本**，闸必须比仓库源文件（link: 依赖），
+//    否则「副本比副本自己」永远 not-stale —— 2026-11-08 06:44 实测的正是这条。
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-reloadsrc-'));
+  fs.mkdirSync(path.join(home, 'focus-board'), { recursive: true });
+  const repoDir = path.join(home, 'repo');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const repoIndex = path.join(repoDir, 'index.js');
+  fs.writeFileSync(repoIndex, '// 源文件（比副本新 2 小时）\n', 'utf8');
+  const repoMtime = (now - 120 * 60000) / 1000;
+  fs.utimesSync(repoIndex, repoMtime, repoMtime);
+  fs.mkdirSync(path.join(home, 'profiles', 'desktop'), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, 'profiles', 'desktop', 'package.json'),
+    JSON.stringify({ dependencies: { 'dsh-focus-board': `link:${repoDir.replace(/\\/g, '/')}` } }),
+    'utf8',
+  );
+  // 载入的那份 = 副本（比源旧 2 小时）：副本自己永远「不陈旧」，只有比源才判得出来
+  fs.writeFileSync(
+    path.join(home, 'focus-board', 'board.json'),
+    JSON.stringify({
+      version: 1, seq: 1, items: [], directions: [], lessons: [],
+      actions: [boot(now - 180 * 60000)],
+      sched: { runs: {} },
+    }),
+    'utf8',
+  );
+  process.env.DSH_HOME = home;
+  process.env.FOCUS_BOARD_NO_SPAWN = '1';
+  const m = await freshModule();
+  const b = m.__load();
+  m.__reload(b, now);
+  const after = JSON.parse(fs.readFileSync(path.join(home, 'focus-board', 'board.json'), 'utf8'));
+  const autos = (after.actions || []).filter((a) => a.type === 'reload-auto');
+  ok(autos.length === 1, '⑤ 比源文件（link: 依赖）→ 副本与源差 2 小时时触发重载', JSON.stringify((after.actions || []).slice(-2)));
+  ok(autos[0] && autos[0].source === 'link-dep', '⑤ reload-auto 记下来源是 link-dep', String(autos[0] && autos[0].source));
+  ok(autos[0] && autos[0].staleMin === 60, '⑤ staleMin 按源文件算（源比副本新 60 分钟）', String(autos[0] && autos[0].staleMin));
+  fs.rmSync(home, { recursive: true, force: true });
+}
+
 fs.rmSync(copy, { force: true });
 console.log(`\n${pass} passed`);

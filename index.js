@@ -14208,6 +14208,58 @@ function reloadSkip(board, now, reason, detail = {}) {
 }
 
 /**
+ * f-701 **真正的根因**：`import.meta.url` 指的是**被载入的那份**，而宿主是从 profile 的
+ * `node_modules/dsh-focus-board/index.js`（reload-plugin 每次 sync 出来的**副本**，不是符号链接）
+ * 载入的。于是 `diskMtime - loadedMtime` 永远是 0 —— 这道闸在真机上一直「拿自己跟自己比」。
+ *
+ * 证据（2026-11-08 06:44）：
+ *   · 06:44:01 `reload-skip{reason:'not-stale', staleMin:0}`，而同一时刻报告算出的「载入比磁盘旧 96 分钟」
+ *     用的是仓库里的 index.js；
+ *   · profile 副本 `node_modules/dsh-focus-board/index.js` mtime=06:42:03、size=803680，
+ *     仓库 `plugins/dsh-focus-board/index.js` mtime=06:44:38、size=804252 —— 两份不同字节，却只比副本自己；
+ *   · 同目录里躺着一排 `index.js.bak-sync-*`，正是「副本被反复同步」的痕迹。
+ *
+ * 所以「磁盘」必须指向**源**（仓库那份）：从 profile 的 `package.json` 里找 `link:` 依赖解析出来。
+ * 解析不到才回落到自己（并在 detail 里标 `source:'self'`，下次有人看到就知道闸仍然是自指的）。
+ */
+function resolveReloadSourceIndex() {
+  const selfFile = fileURLToPath(import.meta.url);
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  const profiles = path.join(home, 'profiles');
+  const cands = [];
+  try {
+    for (const name of fs.readdirSync(profiles)) {
+      const pkgFile = path.join(profiles, name, 'package.json');
+      let pkg = null;
+      try {
+        pkg = JSON.parse(fs.readFileSync(pkgFile, 'utf8'));
+      } catch {
+        continue;
+      }
+      const deps = (pkg && pkg.dependencies) || {};
+      for (const [dep, spec] of Object.entries(deps)) {
+        if (!/dsh-focus-board/.test(dep)) continue;
+        const raw = String(spec || '');
+        if (!raw.startsWith('link:')) continue;
+        const rel = raw.slice(5);
+        const target = path.isAbsolute(rel) ? rel : path.resolve(path.dirname(pkgFile), rel);
+        cands.push(path.join(target, 'index.js'));
+      }
+    }
+  } catch {
+    /* 没有 profiles 目录就走回落 */
+  }
+  for (const p of cands) {
+    try {
+      if (fs.statSync(p).isFile()) return { file: p, source: 'link-dep' };
+    } catch {
+      /* 试下一个 */
+    }
+  }
+  return { file: selfFile, source: 'self' };
+}
+
+/**
  * f-610 / f-624：磁盘上的 index.js 比「载入的这一份」新出一定时间 → 自动重载一次。
  *
  * 为什么必须有它：提交代码和「它真的在跑」之间原来没有任何闸门。`reload-plugin.mjs --apply`
@@ -14255,13 +14307,19 @@ function autoReloadIfStale(board, now = Date.now()) {
   const reloadPair = `${Math.round(Number(sched.autoReloadPairDisk || 0))}@${Math.round(Number(sched.autoReloadPairLoaded || 0))}`;
 
   let diskMtime = 0;
+  // f-701：比的是**源**（仓库那份），不是被载入的副本 —— 否则就是拿自己跟自己比，永远 not-stale。
+  const src = resolveReloadSourceIndex();
   try {
-    diskMtime = Math.round(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs);
+    diskMtime = Math.round(fs.statSync(src.file).mtimeMs);
   } catch (err) {
-    // f-701：stat 失败（宿主从已被替换/删除的路径载入时就是这条）—— 原来是静默 return，无从得知。
-    return reloadSkip(board, now, 'stat-failed', { error: String((err && err.message) || err).slice(0, 120) });
+    // stat 失败（宿主从已被替换/删除的路径载入时就是这条）—— 原来是静默 return，无从得知。
+    return reloadSkip(board, now, 'stat-failed', {
+      source: src.source,
+      file: src.file.slice(-60),
+      error: String((err && err.message) || err).slice(0, 120),
+    });
   }
-  if (!diskMtime) return reloadSkip(board, now, 'no-disk-mtime', {});
+  if (!diskMtime) return reloadSkip(board, now, 'no-disk-mtime', { source: src.source });
   // 「载入的这一份」= 最近一条 plugin-boot 记下的 codeMtime；没有留痕就不猜。
   let loadedMtime = 0;
   const actions = Array.isArray(board.actions) ? board.actions : [];
@@ -14277,7 +14335,11 @@ function autoReloadIfStale(board, now = Date.now()) {
     return reloadSkip(board, now, 'no-loaded-mtime', { actions: Array.isArray(board.actions) ? board.actions.length : 0 });
   }
   if (diskMtime - loadedMtime < MIN_STALE_MS) {
-    return reloadSkip(board, now, 'not-stale', { staleMin: Math.round((diskMtime - loadedMtime) / 60000), minStaleMin: Math.round(MIN_STALE_MS / 60000) });
+    return reloadSkip(board, now, 'not-stale', {
+      staleMin: Math.round((diskMtime - loadedMtime) / 60000),
+      minStaleMin: Math.round(MIN_STALE_MS / 60000),
+      source: src.source,
+    });
   }
   // 同 pair 保护：磁盘与载入都没变过 → 30 分钟内不重复试（否则重载失败就变成抖动）。
   const thisPair = `${Math.round(diskMtime)}@${Math.round(loadedMtime)}`;
@@ -14322,6 +14384,8 @@ function autoReloadIfStale(board, now = Date.now()) {
     diskMtime,
     loadedMtime,
     staleMin: Math.round((diskMtime - loadedMtime) / 60000),
+    source: src.source,
+    file: src.file.slice(-60),
   });
   saveBoard(board);
 
