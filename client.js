@@ -1215,9 +1215,13 @@ function useBoard() {
 
     /** 可推进的条目按优先级排：有步骤链的先（那是真在动的事），其次最久没轮到的。 */
     function orderPool(snapshot) {
+      // 超级焦点永远第一个被连发（f-368）：连发循环按这个顺序取，取到它就一直推到底。
+      const superId = (snapshot && snapshot.superFocus && snapshot.superFocus.id) || '';
       return (snapshot.open || [])
         .filter((item) => item.loop && item.loop.ok)
         .sort((a, b) => {
+          const nearSuper = (item) => (superId && item.id === superId ? 1 : 0);
+          if (nearSuper(a) !== nearSuper(b)) return nearSuper(b) - nearSuper(a);
           const stepsA = (a.progress && a.progress.total) || 0;
           const stepsB = (b.progress && b.progress.total) || 0;
           if (stepsB !== stepsA) return stepsB - stepsA;
