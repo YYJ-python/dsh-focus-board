@@ -104,6 +104,32 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
   ok(/干活利索/.test(findings[0].detail) && /不怕犯错/.test(findings[0].detail) && /知错就改/.test(findings[0].detail), 'finding 里点名了哪几条没兑现');
 }
 
+// ④ f-600：留痕/不怕犯错按「近 7 天」判，但存量债必须照样报出来
+{
+  const DAY = 24 * 3600 * 1000;
+  const board = {
+    items: [
+      // 老账：30 天前收尾、没产物没证据（存量债）
+      { id: 'f-old', title: '老条目', status: 'done', lane: 'auto', updatedAt: NOW - 30 * DAY },
+      // 新账：近 7 天收尾，都带产物
+      ...Array.from({ length: 20 }, (_, i) => ({
+        id: `f-new-${i}`,
+        title: '新条目',
+        status: 'done',
+        lane: 'auto',
+        artifacts: ['docs/x.md'],
+        updatedAt: NOW - DAY,
+      })),
+    ],
+    lessons: [],
+    actions: [],
+    sched: {},
+  };
+  const snap = __q(board, NOW);
+  const trace = snap.find((row) => row.id === 'trace');
+  ok(trace.state === 'ok', '近 7 天都带产物 → 留痕判 ok（不被 30 天前的老账拖红）', trace.detail);
+  ok(/存量债 1\/21/.test(trace.detail), '存量债照样报出来（1/21）', trace.detail);
+}
 console.log(`\n${pass} passed`);
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });

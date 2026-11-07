@@ -1918,33 +1918,56 @@ function qualitySnapshot(board, now = Date.now()) {
     add('efficient', '干活利索', rate <= 0.5 ? 'ok' : 'gap', `空转 ${noop}/${rounds}（${Math.round(rate * 100)}%，上限 50%）`);
   }
 
-  // 4 留痕：done 条目里「没 artifact 也没证据结论」的比例 ≤ 5%
+  // 4 留痕：**近 7 天**新增的 done 条目里「没 artifact 也没证据结论」的比例 ≤ 5%
+  // f-600：判据不能永远红 —— 存量几十条历史条目永远补不回来，混在一起算会让这条指标失去信号。
+  // 口径改成「新账按新规」：达标看近 7 天，存量债单独报数（不隐藏，但它不再是「永远异常」）。
   {
+    const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
     const dones = items.filter((item) => item && item.status === 'done');
+    const isBare = (item) => {
+      const hasArtifact = (Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact);
+      return !hasArtifact && !conclusionHasEvidence(item);
+    };
+    const recent = dones.filter((item) => Number(item.updatedAt || 0) >= now - RECENT_MS);
+    const scope = recent.length >= 20 ? recent : dones;
+    const scopeName = scope === recent ? '近 7 天' : '全场（近 7 天样本不足 20）';
     if (!dones.length) add('trace', '留痕', 'no-data', '还没有收尾条目');
     else {
-      const bare = dones.filter((item) => {
-        const hasArtifact = (Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact);
-        return !hasArtifact && !conclusionHasEvidence(item);
-      });
-      const rate = bare.length / dones.length;
-      add('trace', '留痕', rate <= 0.05 ? 'ok' : 'gap', `无产物且无证据结论 ${bare.length}/${dones.length}（${Math.round(rate * 100)}%，上限 5%）`);
+      const bare = scope.filter(isBare);
+      const debt = dones.filter(isBare);
+      const rate = bare.length / scope.length;
+      add(
+        'trace',
+        '留痕',
+        rate <= 0.05 ? 'ok' : 'gap',
+        `${scopeName}无产物且无证据 ${bare.length}/${scope.length}（${Math.round(rate * 100)}%，上限 5%）· 存量债 ${debt.length}/${dones.length}`,
+      );
     }
   }
 
-  // 5 不怕犯错：高风险 done 的 rollback 覆盖率 ≥ 80%
+  // 5 不怕犯错：**近 7 天**高风险 done 的 rollback 覆盖率 ≥ 80%（存量债单独报数，口径理由同第 4 条）
   {
-    const risky = items.filter(
+    const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
+    const riskyAll = items.filter(
       (item) =>
         item &&
         item.status === 'done' &&
         (HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) || HIGH_RISK_TEXT.test(textOf(item.title))),
     );
-    if (!risky.length) add('safe', '不怕犯错', 'no-data', '没有高风险收尾条目');
+    if (!riskyAll.length) add('safe', '不怕犯错', 'no-data', '没有高风险收尾条目');
     else {
-      const covered = risky.filter((item) => textOf(item.rollback)).length;
-      const rate = covered / risky.length;
-      add('safe', '不怕犯错', rate >= 0.8 ? 'ok' : 'gap', `rollback 覆盖 ${covered}/${risky.length}（${Math.round(rate * 100)}%，下限 80%）`);
+      const recent = riskyAll.filter((item) => Number(item.updatedAt || 0) >= now - RECENT_MS);
+      const scope = recent.length >= 10 ? recent : riskyAll;
+      const scopeName = scope === recent ? '近 7 天' : '全场（近 7 天样本不足 10）';
+      const covered = scope.filter((item) => textOf(item.rollback)).length;
+      const debt = riskyAll.filter((item) => !textOf(item.rollback)).length;
+      const rate = covered / scope.length;
+      add(
+        'safe',
+        '不怕犯错',
+        rate >= 0.8 ? 'ok' : 'gap',
+        `${scopeName} rollback 覆盖 ${covered}/${scope.length}（${Math.round(rate * 100)}%，下限 80%）· 存量债 ${debt}/${riskyAll.length}`,
+      );
     }
   }
 
