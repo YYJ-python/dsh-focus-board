@@ -377,6 +377,29 @@ const liveAfter = findCard(await renderPanel(), 'f-live');
 ok(!textOf(liveAfter).includes('这条的下一步不该在折叠时露出来'), '点了标题也不会展开（不可被展开）');
 ok(textOf(liveAfter).includes('展开也点不动') || textOf(liveAfter).includes('已折叠'), '卡里有「为什么点不动」的说明');
 
+// ②b 望月 2026-11-07（f-502）：活跃/锁住的卡也必须能设超焦 —— 按钮在标题行，且不跟着卡片一起锁死。
+const liveToggles = liveNodes.filter((node) => node.props && node.props['data-fb-super-toggle']);
+ok(liveToggles.length === 1, `一张卡只有一个超焦开关（实得 ${liveToggles.length}）`);
+const liveToggle = liveToggles[0];
+ok(Boolean(liveToggle && liveToggle.type === 'button'), '超焦开关是个按钮');
+ok(liveToggle && !('disabled' in liveToggle.props), '活跃（锁住）时超焦按钮仍可点（不带 disabled）');
+ok(liveToggle && textOf(liveToggle).includes('设为超焦'), '文案是「☆ 设为超焦」');
+ok(liveHeader !== undefined, '标题行存在（下面验按钮确实在这一行里）');
+ok(Boolean(liveHeader) && textOf(liveHeader).includes('设为超焦'), '超焦按钮就在标题行里，不在展开体里');
+// 点它不能顺带展开：stopPropagation 必须被调用
+const clickEvent = {
+  stopped: false,
+  stopPropagation() {
+    this.stopped = true;
+  },
+};
+if (liveToggle) liveToggle.props.onClick(clickEvent);
+ok(clickEvent.stopped, '点超焦按钮会阻止冒泡（不会顺带展开/收起卡片）');
+if (holdPost) {
+  holdPost({ ok: true, status: 200, json: async () => BOARD, text: async () => JSON.stringify(BOARD) });
+}
+await new Promise((resolve) => setTimeout(resolve, 0));
+
 // ③ 「等你」的卡不被折叠：会话刚动过也一样，点一下就能展开接着动手
 ok(human && human.props.style.opacity === 1, '等你的卡不降透明度（人得能读）');
 const humanHeader = walk(human).find((node) => node.props.role === 'button');

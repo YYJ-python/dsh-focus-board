@@ -8041,6 +8041,40 @@ function TraceBlock(props) {
                   : ''
               } · ${agoText(item.updatedAt)}`,
             ),
+            // 望月 2026-11-07（f-502）：超焦开关放进标题行，且**活跃（锁住）时也能点** ——
+            // 以前活跃卡整张禁用、连展开都不许，于是「最该被提到最前面」的那条反而设不了超焦。
+            (() => {
+              const on = Boolean(board && board.superFocus && board.superFocus.id === item.id);
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  'data-fb-super-toggle': item.id,
+                  onClick: (event) => {
+                    // 标题行本身是「展开」按钮：别让一次点击同时切超焦和展开。
+                    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+                    markSuper(item);
+                  },
+                  title: on
+                    ? '点一下取消超级焦点（交还机器自选）'
+                    : '点一下把这条设为超级焦点：全账本唯一、最高调度优先、单开一条对话专门推它（活跃/锁住时也能设）',
+                  style: {
+                    flex: '0 0 auto',
+                    padding: '1px 8px',
+                    borderRadius: 999,
+                    border: '1px solid #f59e0b',
+                    background: on ? '#f59e0b' : 'transparent',
+                    color: on ? '#3b2400' : '#b45309',
+                    fontFamily: 'inherit',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    lineHeight: '18px',
+                    cursor: 'pointer',
+                  },
+                },
+                on ? '★ 取消超焦' : '☆ 设为超焦',
+              );
+            })(),
             locked
               ? h(
                   'span',
@@ -8093,8 +8127,8 @@ function TraceBlock(props) {
                   },
                 },
                 cardBusy
-                  ? `⏳ 正在执行「${busyLabel}」… 这张卡的所有交互（展开 / 决策 / 回填 / 收尾 / 待定 / 复核 / 发送 / 重新判断）已一起锁住，等它返回再点。`
-                  : `▶ ${cardLockWhy}。为了让你专心看别的，它已被折叠、变灰、展开也点不动；跑完自动恢复。`,
+                  ? `⏳ 正在执行「${busyLabel}」… 这张卡的所有交互（展开 / 决策 / 回填 / 收尾 / 待定 / 复核 / 发送 / 重新判断）已一起锁住，等它返回再点。唯一例外：标题行的「☆ 设为超焦」始终可点。`
+                  : `▶ ${cardLockWhy}。为了让你专心看别的，它已被折叠、变灰、展开也点不动；跑完自动恢复。唯一例外：标题行的「☆ 设为超焦」始终可点 —— 正在跑的那条恰好最需要提到最前面。`,
               )
             : null,
           // 默认折叠；同一时间只展开一条 —— 展开新的，旧的自然收起。
@@ -8559,41 +8593,7 @@ function TraceBlock(props) {
                   `🙋 你提的 · 已被 ${item.directionId || '大方向'} 收录 · 机机在推，你可插手`,
                 )
               : null,
-            // 超级焦点开关（f-376）：状态直接由账本算，不依赖外层作用域里的变量。
-            (() => {
-              const on = Boolean(board && board.superFocus && board.superFocus.id === item.id);
-              return h(
-                'button',
-                {
-                  type: 'button',
-                  'data-fb-super-toggle': item.id,
-                  disabled: locked,
-                  onClick: () => {
-                    if (locked) {
-                      say(cardLockWhy);
-                      return;
-                    }
-                    markSuper(item);
-                  },
-                  title: on
-                    ? '点一下取消超级焦点（交还机器自选）'
-                    : '点一下把这条设为超级焦点（全账本唯一、置顶高亮、机器零等待推进；人工指定后机器不换）',
-                  style: {
-                    padding: '3px 10px',
-                    borderRadius: 6,
-                    border: '1px solid #f59e0b',
-                    background: on ? '#f59e0b' : 'transparent',
-                    color: on ? '#3b2400' : '#b45309',
-                    fontFamily: 'inherit',
-                    fontSize: 12,
-                    fontWeight: 700,
-                    opacity: locked ? 0.45 : 1,
-                    cursor: locked ? 'not-allowed' : 'pointer',
-                  },
-                },
-                on ? '★ 超级焦点 · 点此取消' : '☆ 设为超级焦点',
-              );
-            })(),
+            // 超级焦点开关已上移到标题行（f-502）：活跃/锁住的卡也要能设，body 里不再重复放一个。
             item.review && item.review !== 'fresh'
               ? h(
                   'button',
