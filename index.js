@@ -365,6 +365,8 @@ function mergeWasteRecent(a, b) {
       noteAgoMin: Number(row.noteAgoMin === undefined ? -1 : row.noteAgoMin),
       // f-538：这一轮排的下次间隔（分钟）—— 不加进这张字段表就会被静默丢掉（白名单的又一次）。
       nextInMin: Number(row.nextInMin || 0),
+      // f-549：这一轮是不是超焦 —— 同样必须显式带过，否则报告里看不出「超焦占了多少空转样本」。
+      super: row.super === true,
     }));
   const seen = new Set();
   const out = [];

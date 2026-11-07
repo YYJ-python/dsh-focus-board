@@ -235,10 +235,12 @@ function main() {
       for (const row of wasteRecent) {
         const id = String((row && row.itemId) || '?');
         const at = Number((row && row.at) || 0);
-        const prev = byItem.get(id) || { id, count: 0, idle: 0, lastAt: 0 };
+        const prev = byItem.get(id) || { id, count: 0, idle: 0, lastAt: 0, super: false };
         prev.count += 1;
         prev.idle = Math.max(prev.idle, Number((row && row.idle) || 0));
         prev.lastAt = Math.max(prev.lastAt, at);
+        // f-549：超焦的空转要单独标出来 —— 一条超焦能吃掉当天大部分空转样本（f-539 占过 16/20）。
+        if (row && row.super === true) prev.super = true;
         byItem.set(id, prev);
       }
       const nowMs = Date.now();
@@ -246,7 +248,8 @@ function main() {
       const text = top
         .map((row) => {
           const agoMin = row.lastAt ? Math.max(0, Math.round((nowMs - row.lastAt) / 60000)) : -1;
-          return `${row.id}×${row.count}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
+          const tag = row.super ? ' ⚡超焦' : '';
+          return `${row.id}×${row.count}${tag}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
         })
         .join('、');
       lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
