@@ -14219,6 +14219,11 @@ function schedTick(now = Date.now()) {
       // 跟普通条目用同一把尺子退避（实测 f-539 被 10 秒一轮连烧 16 次、空转样本占满）。
       const superGapMs = isSuperItem && idle >= 3 ? Math.max(SUPER_TICK_GAP_MS, backoffOf(item, idle)) : SUPER_TICK_GAP_MS;
       const nextGapMs = isSuperItem ? superGapMs : backoffOf(item, idle);
+      // f-620：先判「会话是不是被换过」—— 换绑/轮换后新会话的序号从小值重数，
+      // 把「换了会话」读成「没扫描」会让人永远看不见真因（实测 f-560：8133 vs 377）。
+      // 声明在 waste 块外：下面的 runs 写入也要用（把扫描基线跟到新会话）。
+      const runSessionId = textOf(run.autoSessionId);
+      const sessionSwitched = Boolean(runSessionId) && textOf(item.sessionId) !== runSessionId;
       // 浪费台账（f-375）：这一轮没推进 → 记一笔「花了但没用」，供 sched-report 算产出率。
       // f-489：连「是谁、哪一类」一起记（只记样本，不做任何限制），否则 62% 的有效率无从下手。
       if (board.sched && typeof board.sched === 'object') {
@@ -14228,6 +14233,7 @@ function schedTick(now = Date.now()) {
         // f-619：空转要归因 —— 只记 no-write 看不出「为什么没产出」，于是每轮只能靠猜挑下一刀。
         // 三档全部来自当场可查的事实（会话是否存在、派发后会话有没有新活动），不写推测。
         const whyNoop = (() => {
+          if (sessionSwitched) return 'session-switched';
           const sid = textOf(item.sessionId);
           if (!sid) return 'no-session';
           const sessionsMap =
@@ -14247,7 +14253,8 @@ function schedTick(now = Date.now()) {
           why: whyNoop,
           // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；账本被改但只改了 note = note-only；
           // 连 note 都没写 = no-write（f-563 新增 note-only，否则「只写 note」会把自己洗白成有进展）。
-          kind: generation < lastGeneration ? 'no-scan' : noteOnly ? 'note-only' : 'no-write',
+          // f-620：换了会话时序号回落不是「没扫描」，所以这一档永远不判 no-scan。
+          kind: !sessionSwitched && generation < lastGeneration ? 'no-scan' : noteOnly ? 'note-only' : 'no-write',
           idle,
           // f-549：超焦也进浪费台账时标出来，报告里能单独看见「超焦占了几个空转样本」。
           super: isSuperItem,
@@ -14258,7 +14265,22 @@ function schedTick(now = Date.now()) {
         });
       }
       // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
-      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + nextGapMs };
+      // f-620：换了会话就把扫描基线跟过去（autoGeneration 重新对齐 + 记新会话 id），
+      // 否则新会话的序号永远比旧基线小，no-scan 会一直判下去；idle 不动（这不代表有进展）。
+      runs[item.id] = {
+        ...run,
+        autoIdle: idle,
+        autoNextAt: now + nextGapMs,
+        ...(sessionSwitched ? { autoGeneration: generation, autoSessionId: textOf(item.sessionId) } : {}),
+      };
+      if (sessionSwitched) {
+        logAction(board, 'scheduler', 'auto-session-switched', {
+          itemId: item.id,
+          from: runSessionId.slice(0, 36),
+          to: textOf(item.sessionId).slice(0, 36),
+          generation,
+        });
+      }
       machineDirty = true;
       if (isSuperItem && idle >= 3) {
         logAction(board, 'scheduler', 'super-focus-backoff', {
@@ -14382,6 +14404,9 @@ function schedTick(now = Date.now()) {
       // f-563：派车时存下「实质指纹」，下一轮用它判断这一轮到底有没有让活往前走
       // （只写 note 不算 —— updatedAt 会被 note 刷新，那是假进展）。
       autoSig: itemSubstanceSig(item),
+      // f-620：记下这轮是派给哪个会话的 —— 会话被换绑/轮换后，新会话的扫描序号会从小值重新数，
+      // 跟 autoGeneration 一比就会被误读成「没扫描」（实测 f-560：8133 vs 377，从此每轮都记 no-scan）。
+      autoSessionId: textOf(item.sessionId),
       autoStuck: '',
       lastKind: 'auto',
     };
