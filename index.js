@@ -12633,6 +12633,46 @@ function schedSnapshot(live, cfg, over) {
   };
 }
 
+/**
+ * f-409：机机队列的排序依据 —— 「不做的代价」，不是先来先到。
+ *
+ * d-19 判据④：超级焦点 > 被 blocks 引用的条目 > 正在推进的 > 其它；同一档里**停滞越久越优先**。
+ * 以前只有 `superFirst`：超焦第一，其余按 `autoSentAt` 升序（纯轮转），
+ * 于是「停了 6 小时的条目」要排在「2 分钟前刚派过的条目」后面 —— 与判据相反。
+ *
+ * 返回 { rank, why, stallMs }：rank 越小越先；why 会跟着 job 落进账本，sched-report 直接打印，
+ * 让「为什么这么排」可核对（以前报告里一行都没有）。
+ */
+function machinePriority(item, ctx = {}) {
+  const id = textOf(item && item.id);
+  const superFocusId = textOf(ctx.superFocusId);
+  const stillNeeded = ctx.stillNeeded instanceof Set ? ctx.stillNeeded : new Set();
+  const runs = ctx.runs && typeof ctx.runs === 'object' ? ctx.runs : {};
+  const now = Number(ctx.now || Date.now());
+  const run = runs[id] || {};
+  const updatedAt = Number((item && item.updatedAt) || 0);
+  const createdAt = Number((item && item.createdAt) || 0);
+  // 停滞 = 账本最后一次被改写（= 上一轮有产出）到现在；从没改写过就退回 createdAt。
+  const lastProgressAt = Math.max(updatedAt, createdAt);
+  const stallMs = Math.max(0, now - lastProgressAt);
+  if (superFocusId && id === superFocusId) return { rank: 0, why: '超级焦点（零等待）', stallMs };
+  if (stillNeeded.has(id)) return { rank: 1, why: '被 blocks 引用（下游在等）', stallMs };
+  const autoUpdatedAt = Number(run.autoUpdatedAt || 0);
+  if (Number(run.autoSentAt || 0) && autoUpdatedAt && updatedAt > autoUpdatedAt) {
+    return { rank: 2, why: '上一轮有产出，趁热推进', stallMs };
+  }
+  return { rank: 3, why: '其它（停滞越久越先）', stallMs };
+}
+
+/** 排序比较器：rank 升序 → 停滞时长降序 → id 升序（保证同输入同顺序，报告可复现）。 */
+function compareMachinePriority(a, b) {
+  const pa = (a && a.priority) || { rank: 9, stallMs: 0 };
+  const pb = (b && b.priority) || { rank: 9, stallMs: 0 };
+  if (pa.rank !== pb.rank) return pa.rank - pb.rank;
+  if (pa.stallMs !== pb.stallMs) return pb.stallMs - pa.stallMs;
+  return textOf(a && a.item && a.item.id).localeCompare(textOf(b && b.item && b.item.id));
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -12945,24 +12985,23 @@ function schedTick(now = Date.now()) {
   //   ② 部署类仍走串行与部署时段（并发部署会互相覆盖，这是事故不是效率）；
   //   ③ 连续 N 轮没推进仍然停（超像素级连发会把 token 烧穿，那不是快是失控）。
   const superFocusId = textOf(board.superFocus && board.superFocus.id);
-  const superFirst = (a, b) => {
-    const sa = a.id === superFocusId ? 1 : 0;
-    const sb = b.id === superFocusId ? 1 : 0;
-    if (sa !== sb) return sb - sa;
-    return Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0);
-  };
+  // f-409：按「不做的代价」排，不再按「上次派发时间」轮转（见 machinePriority 注释）。
+  const priorityOf = (item) => machinePriority(item, { superFocusId, stillNeeded, runs, now });
   const machineQueue = open
     // 超级焦点即使是「人的待办（lane 非 auto）」也进调度队列（f-374）：
     // 望月把它指定为超级焦点，就是要机器一路推到解决，而不是等他自己去点连发。
     .filter((item) => item.lane === 'auto' || (superFocusId && item.id === superFocusId))
-    .sort(superFirst);
+    .map((item) => ({ item, priority: priorityOf(item) }))
+    .sort(compareMachinePriority);
   // 部署串行的计数起点：队列里已经在途的部署类 job 有几个。
   const openById = new Map(open.map((entry) => [entry.id, entry]));
   let deployQueued = cfg.jobs.filter((job) => {
     const target = openById.get(job.itemId);
     return Boolean(target && looksLikeDeploy(target));
   }).length;
-  for (const item of machineQueue) {
+  for (const entry of machineQueue) {
+    const item = entry.item;
+    const priority = entry.priority || priorityOf(item);
     // 超级焦点不受任何「等一等」的闸限制（f-368）；别的条目照旧。
     const isSuperItem = Boolean(superFocusId) && item.id === superFocusId;
     // 机器车道静默窗口（f-251）：默认全天；人设了窗口就只在窗口内派机机活。
@@ -13091,6 +13130,10 @@ function schedTick(now = Date.now()) {
       // 机机也走宿主：浏览器关着同样能推（宿主直接往它那条会话里发下一轮）。
       executor: hostExecEnabled() ? 'host' : 'client',
       priority: isFastAuto(item),
+      // f-409：排序依据（d-19 判据④）—— rank 越小越先；why 给 sched-report 直接打印，可核对。
+      rank: priority.rank,
+      why: priority.why,
+      stallMin: Math.round(priority.stallMs / 60000),
       // f-335：记下排队那一刻条目的 updatedAt；发车前如果它变大了（被改过/收尾），这轮就不发。
       itemUpdatedAt: Number(item.updatedAt || 0),
     });

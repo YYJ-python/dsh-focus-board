@@ -214,6 +214,20 @@ function main() {
       ? `队列 ${jobs.length} 条，最老 ${oldestJob.kind}:${oldestJob.id} 排于 ${fmtAgo(Number(oldestJob.at || 0))}`
       : '队列空',
   );
+  // f-409：把「为什么这么排」打出来（d-19 判据④：排序按不做的代价，且报告能看到依据）。
+  // job 上的 rank/why/stallMin 是派发那一刻 machinePriority() 算的；队列顺序 = 优先级顺序。
+  {
+    const autoJobs = jobs.filter((job) => job && job.kind === 'auto');
+    if (autoJobs.length) {
+      const basis = autoJobs.slice(0, 5).map((job) => {
+        const rank = job.rank === undefined ? '?' : Number(job.rank);
+        const stall = job.stallMin === undefined ? '?' : `${Number(job.stallMin)}m`;
+        return `${job.itemId}(rank${rank}·${job.why || '未标注'}·停滞${stall})`;
+      });
+      lines.push(`排序依据 ${basis.join(' → ')}`);
+      if (autoJobs.length > 5) lines.push(`  （另有 ${autoJobs.length - 5} 条同序排队，未展开）`);
+    }
+  }
   const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
   if (staleSeen.length) {
     lines.push(
