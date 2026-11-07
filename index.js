@@ -330,9 +330,37 @@ function mergeBoardSidecar(board, file) {
   // 七品质「主动」探针也会读成「从没派发」。与 doctorAt / machineQuietAt 同一口径。
   // f-632：自动重载的节流键也必须跨写者保留 —— 实测 4 分钟内同 pair 连发 4 次、真账本里
   // 一个 reload 键都留不下来，就是被并发旧快照整份覆盖掉了（白名单坑的文件级版本）。
-  for (const key of ['doctorAt', 'doctorTriedAt', 'machineQuietAt', 'autoAt', 'scanAt', 'autoReloadAt', 'autoReloadFails', 'autoReloadCount']) {
+  // f-701：**pair 与小时计数也被漏掉了** —— 真账本 06:40 实测 `autoReloadPairDisk/Loaded/HourAt`
+  // 三个键一个都不在（05:07 那次尝试明明写过），于是「同 pair 30 分钟内只试一次」和「每小时 3 次熔断」
+  // 这两道闸在真机上永远是 0/从未生效：pair 恒为 0@0、hourBase 恒为 0。一并补进保留名单。
+  for (const key of [
+    'doctorAt', 'doctorTriedAt', 'machineQuietAt', 'autoAt', 'scanAt',
+    'autoReloadAt', 'autoReloadFails', 'autoReloadCount',
+    'autoReloadPairDisk', 'autoReloadPairLoaded', 'autoReloadHourAt', 'autoReloadBlockedAt',
+    'reloadSkipAt',
+  ]) {
     const merged = maxNum(diskSched[key], memo[key]);
     if (merged) memo[key] = merged;
+  }
+  // 永久关闸是闩锁（spawn 抛错才置真）：任一写者置过就保住，别被旧快照改回 false。
+  if (diskSched.autoReloadOff || memo.autoReloadOff) memo.autoReloadOff = true;
+  // f-701：reason/detail 不是单调数，得按「谁更新」单独并 —— 实测只并列 reloadSkipAt 时，
+  // 盘上留下了时间戳、reason 却被并发旧快照抹掉（报告只能打出「上次跳过 ?」）。
+  if (Number(diskSched.reloadSkipAt || 0) >= Number(memo.reloadSkipAt || 0)) {
+    if (textOf(diskSched.reloadSkipReason)) memo.reloadSkipReason = textOf(diskSched.reloadSkipReason);
+    if (diskSched.reloadSkipDetail && typeof diskSched.reloadSkipDetail === 'object') {
+      memo.reloadSkipDetail = diskSched.reloadSkipDetail;
+    }
+  }
+  // f-701：跳过留痕的节流表按 reason 取 max（每个 reason 各自 10 分钟一次），别整份覆盖。
+  {
+    const diskLog = diskSched.reloadSkipLog && typeof diskSched.reloadSkipLog === 'object' ? diskSched.reloadSkipLog : {};
+    const memoLog = memo.reloadSkipLog && typeof memo.reloadSkipLog === 'object' ? memo.reloadSkipLog : {};
+    const merged = { ...memoLog };
+    for (const [reason, at] of Object.entries(diskLog)) {
+      merged[reason] = Math.max(Number(merged[reason] || 0), Number(at || 0));
+    }
+    if (Object.keys(merged).length) memo.reloadSkipLog = merged;
   }
   // f-503：超级焦点专用会话 id 是「建一次就该一直在」的旁路键。
   // 实测：`super-session-created` 动作写下了 sessionId、machineSessions 也记了 origin=super，
@@ -14153,6 +14181,33 @@ let AUTO_RELOAD_ATTEMPT_AT = 0;
 let AUTO_RELOAD_ATTEMPTS = 0;
 
 /**
+ * f-701：自动重载「跳过」的归因留痕。
+ *
+ * 现场（2026-11-08 06:40）：载入比磁盘旧 55 分钟、05:07 之后 92 分钟没有一条 `reload-auto`，
+ * 而 tick 明明在跑（lastTick 每 10 秒一跳）。**六道闸按账面都该放行** —— 说明有一处判断在真机上
+ * 恒为真，但它一个字段都不留，只能靠猜。这条函数就是给每个 early-return 挂一个 reason + 关键数值。
+ *
+ * 节流：同一个 reason 10 分钟最多写一条（tick 10 秒一次，不节流会把 8000 条动作环吃光）。
+ * 写入 `sched.reloadSkipLog[reason]` 与最近一次的 `reloadSkipAt/reloadSkipReason/reloadSkipDetail`，
+ * 报告据此打印「上次跳过：reason（数值）」。
+ */
+const RELOAD_SKIP_LOG_MS = 10 * 60 * 1000;
+function reloadSkip(board, now, reason, detail = {}) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const log = sched.reloadSkipLog && typeof sched.reloadSkipLog === 'object' ? sched.reloadSkipLog : {};
+  if (now - Number(log[reason] || 0) < RELOAD_SKIP_LOG_MS) return;
+  board.sched = {
+    ...sched,
+    reloadSkipLog: { ...log, [reason]: now },
+    reloadSkipAt: now,
+    reloadSkipReason: reason,
+    reloadSkipDetail: detail,
+  };
+  logAction(board, 'scheduler', 'reload-skip', { reason, ...detail });
+  saveBoard(board);
+}
+
+/**
  * f-610 / f-624：磁盘上的 index.js 比「载入的这一份」新出一定时间 → 自动重载一次。
  *
  * 为什么必须有它：提交代码和「它真的在跑」之间原来没有任何闸门。`reload-plugin.mjs --apply`
@@ -14172,17 +14227,27 @@ function autoReloadIfStale(board, now = Date.now()) {
   const MIN_INTERVAL_MS = 15 * 60 * 1000;
   const MAX_FAILS = 2;
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
-  if (sched.autoReloadOff) return;
-  if (Number(sched.autoReloadFails || 0) >= MAX_FAILS) return;
+  if (sched.autoReloadOff) return reloadSkip(board, now, 'off', { note: 'spawn 抛错后置的永久闩锁' });
+  if (Number(sched.autoReloadFails || 0) >= MAX_FAILS) {
+    return reloadSkip(board, now, 'fails', { fails: Number(sched.autoReloadFails || 0), maxFails: MAX_FAILS });
+  }
   // f-624：**进程内**节流兜底。真机 70 秒里触发 3 次的原因不是公式错，而是 `sched.autoReloadAt`
   // 被并发写者整份覆盖抹掉了（board 3.7MB、秒级整份重写，谁最后写谁赢）—— 白名单那个坑的
   // 文件级版本。板上那个键只能当「跨进程提示」，真正拦住抖动的是这里的模块级变量。
-  if (now - AUTO_RELOAD_ATTEMPT_AT < MIN_INTERVAL_MS) return;
+  if (now - AUTO_RELOAD_ATTEMPT_AT < MIN_INTERVAL_MS) {
+    return reloadSkip(board, now, 'throttle-inproc', {
+      waitedMin: Math.round((now - AUTO_RELOAD_ATTEMPT_AT) / 60000), intervalMin: Math.round(MIN_INTERVAL_MS / 60000),
+    });
+  }
   // f-644：这里原来还有一条 `if (AUTO_RELOAD_ATTEMPTS >= MAX_FAILS) return;` —— 它把「同一陈旧
   // 状态重试 2 次」写成了「这个进程永久不再重载」：长命进程用满 2 次就自锁，实测磁盘陈旧 27 分钟、
   // 过了 15 分钟窗口 68 分钟毫无动作。删掉它：真正的闸已经是下面 f-632 的「同 pair 30 分钟 +
   // 每小时 3 次熔断（每小时自解）」，那套会自恢复；永久关闸只留给「spawn 抛错」的 autoReloadOff。
-  if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) return;
+  if (now - Number(sched.autoReloadAt || 0) < MIN_INTERVAL_MS) {
+    return reloadSkip(board, now, 'throttle-board', {
+      waitedMin: Math.round((now - Number(sched.autoReloadAt || 0)) / 60000), intervalMin: Math.round(MIN_INTERVAL_MS / 60000),
+    });
+  }
   // f-632：同一 (磁盘版本@载入版本) 组合 30 分钟内只试一次；一小时最多 3 次，超了就熔断。
   // 理由：重载失败时 pair 不变，重试同一个 pair 只会反复抖动（实测 23:08–23:12 连发 4 次同 pair）。
   const PAIR_INTERVAL_MS = 30 * 60 * 1000;
@@ -14192,10 +14257,11 @@ function autoReloadIfStale(board, now = Date.now()) {
   let diskMtime = 0;
   try {
     diskMtime = Math.round(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs);
-  } catch {
-    return;
+  } catch (err) {
+    // f-701：stat 失败（宿主从已被替换/删除的路径载入时就是这条）—— 原来是静默 return，无从得知。
+    return reloadSkip(board, now, 'stat-failed', { error: String((err && err.message) || err).slice(0, 120) });
   }
-  if (!diskMtime) return;
+  if (!diskMtime) return reloadSkip(board, now, 'no-disk-mtime', {});
   // 「载入的这一份」= 最近一条 plugin-boot 记下的 codeMtime；没有留痕就不猜。
   let loadedMtime = 0;
   const actions = Array.isArray(board.actions) ? board.actions : [];
@@ -14206,11 +14272,18 @@ function autoReloadIfStale(board, now = Date.now()) {
       break;
     }
   }
-  if (!loadedMtime) return;
-  if (diskMtime - loadedMtime < MIN_STALE_MS) return;
+  if (!loadedMtime) {
+    // f-701：动作环里找不到带 codeMtime 的 plugin-boot（被环挤掉 / 宿主没记）—— 这条会永久卡住重载。
+    return reloadSkip(board, now, 'no-loaded-mtime', { actions: Array.isArray(board.actions) ? board.actions.length : 0 });
+  }
+  if (diskMtime - loadedMtime < MIN_STALE_MS) {
+    return reloadSkip(board, now, 'not-stale', { staleMin: Math.round((diskMtime - loadedMtime) / 60000), minStaleMin: Math.round(MIN_STALE_MS / 60000) });
+  }
   // 同 pair 保护：磁盘与载入都没变过 → 30 分钟内不重复试（否则重载失败就变成抖动）。
   const thisPair = `${Math.round(diskMtime)}@${Math.round(loadedMtime)}`;
-  if (thisPair === reloadPair && now - Number(sched.autoReloadAt || 0) < PAIR_INTERVAL_MS) return;
+  if (thisPair === reloadPair && now - Number(sched.autoReloadAt || 0) < PAIR_INTERVAL_MS) {
+    return reloadSkip(board, now, 'same-pair', { pair: thisPair, waitedMin: Math.round((now - Number(sched.autoReloadAt || 0)) / 60000) });
+  }
   // 小时熔断：窗口内已试 3 次就停手，并把「需要人跑 reload-plugin.mjs --apply」写进报告。
   const hourBase = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? 0 : Number(sched.autoReloadCount || 0);
   if (hourBase >= 3) {
@@ -14226,7 +14299,7 @@ function autoReloadIfStale(board, now = Date.now()) {
       });
       saveBoard(board);
     }
-    return;
+    return reloadSkip(board, now, 'hour-cap', { attemptsInHour: hourBase });
   }
 
   // 到这一步才动手：先落盘「要重载了」，再 spawn（失败也能看出是它触发的）。

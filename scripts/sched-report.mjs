@@ -814,6 +814,28 @@ function main() {
         );
       }
     }
+    // f-701：自动重载「上次尝试 / 上次跳过」—— 静默停摆时，靠这一行定位到底卡在哪道闸。
+    // 06:40 实测：载入比磁盘旧 55 分钟、92 分钟没有 reload-auto，而六道闸账面全放行、哪里都没留痕。
+    {
+      const st = board.sched && typeof board.sched === 'object' ? board.sched : {};
+      const lastAt = Number(st.autoReloadAt || 0);
+      const skipAt = Number(st.reloadSkipAt || 0);
+      const reason = String(st.reloadSkipReason || '').trim();
+      const detail = st.reloadSkipDetail && typeof st.reloadSkipDetail === 'object' ? st.reloadSkipDetail : {};
+      if (lastAt || skipAt) {
+        const bits = [];
+        if (lastAt) bits.push(`上次尝试 ${fmtAgo(lastAt)}`);
+        if (skipAt) {
+          const kv = Object.entries(detail)
+            .map(([k, v]) => `${k}=${String(v).slice(0, 40)}`)
+            .join(' ');
+          bits.push(`上次跳过 ${fmtAgo(skipAt)}（${reason || '?'}${kv ? `：${kv}` : ''}）`);
+        }
+        lines.push(`自动重载：${bits.join(' · ')}`);
+      } else {
+        lines.push('自动重载：没有尝试也没有跳过留痕（要么从没判断过，要么载入的是没有归因的旧版本）');
+      }
+    }
     // f-632：自动重载熔断时别静默循环 —— 报告里直接说「需要人跑一次」。
     const st = (board.sched && typeof board.sched === 'object' ? board.sched : {});
     const blockedAt = Number(st.autoReloadBlockedAt || 0);
