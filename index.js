@@ -655,6 +655,26 @@ function normalizeSuperFocus(board, now = Date.now()) {
   return board.superFocus;
 }
 
+/**
+ * f-537：调度侧取「当前生效的超级焦点」—— 与显示层用**同一个出口**。
+ *
+ * 以前 hostDispatch / schedTick 直接读 `board.superFocus.id`（raw）：超焦条目一收尾，raw 就永远
+ * 停在那个已收尾的 id 上 —— 派发匹配不到、「人车道条目被提优先级」也不会发生，而面板/注入
+ * 因为各自 normalize 过所以看起来一切正常（静默失效，2026-11-07 真机实测 f-509 收尾后如此）。
+ *
+ * 换了人就落盘并留痕 `super-focus-normalized{from,to}`，让「谁把它换掉的」可核对。
+ */
+function effectiveSuperFocus(board, now = Date.now()) {
+  const before = textOf(board && board.superFocus && board.superFocus.id);
+  const state = normalizeSuperFocus(board, now);
+  const after = textOf(state && state.id);
+  if (after !== before) {
+    logAction(board, 'scheduler', 'super-focus-normalized', { from: before, to: after });
+    saveBoard(board);
+  }
+  return state;
+}
+
 /** 人指定（by='human'）/ 交还机器（id 为空）。返回结果给工具层拼话术。 */
 function setSuperFocus(board, id, now = Date.now()) {
   const wanted = textOf(id);
@@ -3975,7 +3995,9 @@ async function hostDispatch() {
     // f-503：超级焦点的 job 抢在所有人前面 —— 大方向轮、其它机机活都得给它让路。
     // 以前这里按 kind 取（direction → auto → rejudge），于是一条 rank=0 的超焦 job
     // 会被排在后面的大方向 job 直接跳过；现在先认超焦，再走原来的顺序。
-    const superFocusId = textOf(board.superFocus && board.superFocus.id);
+    // f-537：取「生效中的」超焦（normalize + 落盘），别读 raw —— 条目收尾后 raw 会停在它身上。
+    const superState = effectiveSuperFocus(board, Date.now());
+    const superFocusId = textOf(superState && superState.id);
     const superJob = superFocusId
       ? cfg.jobs.find(
           (entry) =>
@@ -4095,7 +4117,8 @@ async function hostDispatch() {
       const text = resumePromptOf(freshItem);
       // f-503：超级焦点不跟人的会话排队 —— 直接投到专用会话（第一次用时创建）。
       // 先判它，再决定要不要走「会话健康检查换会话」，否则刚换到的专用会话会被换回去。
-      const superId = textOf(board.superFocus && board.superFocus.id);
+      // f-537：用本函数开头算好的「生效中的」超焦（同一个出口），别再读一次 raw。
+      const superId = superFocusId;
       const isSuperTarget = Boolean(superId) && freshItem.id === superId;
       if (isSuperTarget) {
         try {
@@ -13731,7 +13754,9 @@ function schedTick(now = Date.now()) {
   //   ① 只推 open / doing（已收尾的不许再派）；
   //   ② 部署类仍走串行与部署时段（并发部署会互相覆盖，这是事故不是效率）；
   //   ③ 连续 N 轮没推进仍然停（超像素级连发会把 token 烧穿，那不是快是失控）。
-  const superFocusId = textOf(board.superFocus && board.superFocus.id);
+  // f-537：同一出口取「生效中的」超焦 —— 否则 raw 指着已收尾条目时，超焦与人车道提权一起失效。
+  const superState = effectiveSuperFocus(board, now);
+  const superFocusId = textOf(superState && superState.id);
   // f-409：按「不做的代价」排，不再按「上次派发时间」轮转（见 machinePriority 注释）。
   const priorityOf = (item) => machinePriority(item, { superFocusId, stillNeeded, runs, now });
   const machineQueue = open
@@ -14234,7 +14259,9 @@ function schedReport(jobId, result, note) {
     const prev = runsAuto[job.itemId] || {};
     const ok = isSentResult(result);
     // 超级焦点：一轮跑完立刻排下一轮（零等待）；失败了也只等 2 分钟重试，不当成「冷静期」。
-    const isSuperJob = textOf(board.superFocus && board.superFocus.id) === textOf(job.itemId);
+    // f-537：同样走同一个出口 —— 原来读 raw，超焦条目收尾后这里照样把它当超焦排下一轮。
+    const superNow = effectiveSuperFocus(board, now);
+    const isSuperJob = textOf(superNow && superNow.id) === textOf(job.itemId);
     const idle = ok ? Number(prev.autoIdle || 0) : Number(prev.autoIdle || 0) + 1;
     runsAuto[job.itemId] = {
       ...prev,
