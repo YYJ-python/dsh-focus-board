@@ -86,6 +86,24 @@ try {
 }
 ok(/sessionController\.create/.test(threw), '宿主没有 create 时报明确错误', threw);
 
+/* 3b) f-530：工作空间链 —— 条目自己带 cwd 时必须优先用它 */
+writeBoard();
+const beforeCwdCalls = calls.length;
+await __ensure(controller, readBoard(), { id: 'f-super', directionId: 'd-x', cwd: 'D:/workspaces/demo' });
+const cwdCall = calls[beforeCwdCalls];
+ok(cwdCall && cwdCall.cwd === 'D:/workspaces/demo', 'item.cwd 优先（create 收到它）', JSON.stringify(cwdCall));
+const cwdLog = (readBoard().actions || []).filter((a) => a.type === 'super-session-created').pop();
+ok(cwdLog && cwdLog.workspaceFrom === 'item.cwd', '留痕写明 workspaceFrom=item.cwd', JSON.stringify(cwdLog));
+
+/* 3c) f-530：既没方向也没 item.cwd → 才用 process.cwd()，且必须留痕标出来（不静默） */
+writeBoard();
+const beforeFallback = calls.length;
+await __ensure(controller, readBoard(), { id: 'f-super' });
+const fbCall = calls[beforeFallback];
+ok(fbCall && String(fbCall.cwd) === String(process.cwd()), '两样都没有才回落 process.cwd', JSON.stringify(fbCall));
+const fbLog = (readBoard().actions || []).filter((a) => a.type === 'super-session-created').pop();
+ok(fbLog && fbLog.workspaceFrom === 'process.cwd', '回落必须留痕（workspaceFrom=process.cwd）', JSON.stringify(fbLog));
+
 /* 5) 静态落点：派发分支里超级焦点先于「会话健康换会话」，且有路由留痕 */
 ok(/const isSuperTarget = Boolean\(superId\) && freshItem\.id === superId/.test(src), '派发前判定是不是超级焦点');
 ok(/super-session-routed/.test(src), '换到专用会话要留痕');
