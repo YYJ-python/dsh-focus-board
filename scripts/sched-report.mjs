@@ -155,6 +155,11 @@ function main() {
     staleSeen,
     staleSeenSkipped: staleSkipped,
     autoDay: sched.autoDay || null,
+    // f-407：报告自己的 stats 也是一张白名单 —— 漏了这两个键，下面「有效轮次 / 串行跳过」
+    // 永远走空分支（waste 明明在账本里，报告却打不出来）。与 f-60 的 sched 白名单同形。
+    waste: sched.waste && typeof sched.waste === 'object' ? sched.waste : null,
+    serializedSkipped: Number(sched.serializedSkipped || 0),
+    serializedAt: Number(sched.serializedAt || 0),
     mode: sched.mode || '',
     lastTickAt: Number(sched.lastTick || 0),
   };
