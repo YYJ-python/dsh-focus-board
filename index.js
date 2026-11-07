@@ -14372,17 +14372,48 @@ function schedTick(now = Date.now()) {
           logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle, super: isSuperItem });
         } else if (decision.switchRoute) {
           const switchGapMs = backoffOf(item, idle);
-          // f-565：换路子**不清零 idle** —— 以前这里写 autoIdle: 0，于是「换路子 → 重派 →
-          // 只写 note 又算空转」把 idle 打回 1，实测 f-541 在 1→2→3→1→2→3 之间打转 12 轮，
-          // 退避永远升不到 4 以上。卡住计数要跨「换路子」保留，只有实质进展（f-563 的 substantive）才归零。
-          runs[item.id] = { ...(runs[item.id] || run), autoIdle: Math.max(Number(run.autoIdle || 0), idle), autoNextAt: now + switchGapMs };
-          item.next = `换一条路子：换通道 / 换会话 / 换参数（超焦不许因空转被停；同一路子再推一轮没意义）`;
+          // f-634：以前这里**只把 item.next 改成一句话**，派发参数一个没动 —— 文案说「换通道」，
+          // 下一轮还是同一个会话、同一份参数（实测 f-560×16 / f-626×9 在 idle≥3 上反复）。
+          // 现在至少换一个可观测的参数：机器自己建的会话交还给 autoTargetSession 重选；
+          // 人的会话（被机机借用的）不动 —— 那是人正在跑的线程，机器无权把它从条目上摘掉。
+          const oldSessionId = textOf(item.sessionId);
+          const machineSessionsNow =
+            board.sched && board.sched.machineSessions && typeof board.sched.machineSessions === 'object'
+              ? board.sched.machineSessions
+              : {};
+          const machineOwned = Boolean(oldSessionId) && Boolean(machineSessionsNow[oldSessionId]);
+          let switched = 'none';
+          if (machineOwned) {
+            item.sessionId = '';
+            item.sendSessionId = '';
+            switched = 'session';
+          }
+          runs[item.id] = {
+            ...(runs[item.id] || run),
+            autoIdle: Math.max(Number(run.autoIdle || 0), idle),
+            autoNextAt: now + switchGapMs,
+            // 换了什么要能被下一轮与报告读到（不写进 run 就等于没换）。
+            ...(machineOwned
+              ? {
+                  autoPrevSessionId: oldSessionId,
+                  autoSessionId: '',
+                  autoGeneration: 0, // 让下一轮按新会话的序号重新对齐（f-620 的口径）
+                  autoSwitches: Number(run.autoSwitches || 0) + 1,
+                }
+              : {}),
+          };
+          item.next = machineOwned
+            ? `换一条路子：已把机器会话交还重选（旧会话 ${oldSessionId.slice(0, 18)}…），下一轮换一条通道/会话再推`
+            : `换一条路子：这条活在人的会话里跑（${oldSessionId ? `${oldSessionId.slice(0, 18)}…` : '无会话'}），机器不改人的线程 —— 只调退避与参数，下一轮仍由人那条会话推进`;
           item.updatedAt = now;
           logAction(board, 'scheduler', 'super-idle-switch', {
             itemId: item.id,
             idle,
             limit: decision.limit,
             nextInMin: Math.round(switchGapMs / 60000),
+            // f-634：把「这轮到底换了什么」写清（session / none），否则日志看不出换路子有没有落地。
+            switched,
+            prevSessionId: machineOwned ? oldSessionId.slice(0, 36) : '',
           });
           machineDirty = true;
         }
