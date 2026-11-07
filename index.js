@@ -1726,6 +1726,9 @@ function doctorScan(board, now = Date.now()) {
   for (const item of items) {
     if (item.status !== 'done') continue;
     if (textOf(item.rollback)) continue;
+    // 自检条目本身不是生产动作：它们的标题里常带「上线/迁移/发版」（抄的是被抓的那条），
+    // 不排除会永远在「补 rollback」上打转（2026-11-07 实测 f-428/f-440/f-443 连成一条链）。
+    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
     if (now - Number(item.updatedAt || 0) > 14 * 86400000) continue;
     // 只认「显式高风险」：grantCategory 命中，或标题里就写了部署/迁移/上线/合并/发版。
     // 不拿 conclusion 正文匹配 —— 那会把「结论文里提了一句部署」的普通条目也当成高风险（实测会刷出 f-370 这类）。
@@ -5281,6 +5284,11 @@ const TOOL = {
           '卡在谁身上：human=等望月；machine=等机器跑完；authorization=机器能做但缺人类授权；policy=被 AI 规则或禁区拦住；none=解除卡点。',
       },
       stallNote: { type: 'string', description: '卡点的具体说明（一句话，写清在等什么）。' },
+      rollback: {
+        type: 'string',
+        description:
+          '回滚口径（f-402）：一条能直接执行的命令（git revert -m 1 <sha> / DROP TABLE backup.x）。确实不可一条命令回滚，就写「不可回滚：原因 + 备份在哪 + 恢复步骤」。高风险动作收尾必须有。',
+      },
       verify: {
         type: 'string',
         enum: ['machine', 'human', 'blind'],
