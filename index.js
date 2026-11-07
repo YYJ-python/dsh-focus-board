@@ -1913,6 +1913,34 @@ function doctorScan(board, now = Date.now()) {
     });
   }
 
+  // ⑥ f-499：知错就改的第三样（同类还有没有）—— 改口留痕有了，但没有「举一反三」的判断。
+  // 第 6 条的判据是「说错了之后账本里能找到三样：错在哪 / 改成什么 / 同类还有没有」，
+  // 现在 recordCorrection 只保证前两样，第三样没人问也没人查。
+  const CORRECTION_SAID = ['同类', '举一反三', '还有几处', '无需沉淀'];
+  const correctedIds = new Set();
+  for (const act of Array.isArray(board.actions) ? board.actions : []) {
+    if (act && textOf(act.type) === 'conclusion-corrected' && textOf(act.itemId)) correctedIds.add(textOf(act.itemId));
+  }
+  for (const item of items) {
+    const notes = Array.isArray(item.notes) ? item.notes : [];
+    const correctionNotes = notes.filter((note) => /^改口留痕：/.test(textOf(note && note.text)));
+    if (!correctionNotes.length && !correctedIds.has(textOf(item.id))) continue;
+    const says = notes.filter((note) => {
+      const t = textOf(note && note.text);
+      // 自动加的那句提示不算「说了」——否则 recordCorrection 一写提示，判据就自动通过了。
+      return !t.startsWith('（还差第三样：');
+    });
+    const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
+    if (CORRECTION_SAID.some((word) => blob.includes(word))) continue;
+    pushItem('correction-half-done', 'item', {
+      id: item.id,
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
+      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」改过口，但没说「同类还有没有」`,
+      next: `给 ${item.id} 补一句：同类问题还有几处 / 是否需要沉淀 lesson（不需要就写「无需沉淀：原因」）。第 6 条要的三样是「错在哪 / 改成什么 / 同类还有没有」，只做前两样等于救完火没查火源。`,
+    });
+  }
+
   return findings;
 }
 
@@ -4130,6 +4158,11 @@ function recordCorrection(board, item, nextConclusion, now = Date.now()) {
   notes.push({
     at: now,
     text: `改口留痕：原结论「${before.slice(0, 300)}」→ 新结论「${after.slice(0, 300)}」`,
+  });
+  // f-499：第三样（同类还有没有）要当场写，别等 doctor 来问。
+  notes.push({
+    at: now,
+    text: '（还差第三样：同类问题还有几处？没有就写「无需沉淀：原因」。只写「错在哪 + 改成什么」的话，doctor 会开一条 correction-half-done 追着问。）',
   });
   item.notes = notes.slice(-MAX_NOTES);
   logAction(board, 'scheduler', 'conclusion-corrected', {

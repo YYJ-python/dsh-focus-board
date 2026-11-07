@@ -41,6 +41,10 @@ const board = {
     { id: 'f-14', title: '自检：某条已上线的东西没写回滚', status: 'done', lane: 'auto', directionId: 'd-1', source: 'doctor', artifacts: ['docs/x.md'], createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, conclusion: '已处置', links: [], plan: [] },
     // f-487：自检条目没 artifact、plan 也没收干净，但它不是生产动作 → 不该再被开条目
     { id: 'f-15', title: '自检：给 f-99 补 artifact', status: 'done', lane: 'auto', directionId: 'd-1', source: 'doctor', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, conclusion: '已处置', links: [], plan: [{ title: '核对', state: 'todo' }] },
+    // f-499：改过口，但没说「同类还有没有」
+    { id: 'f-16', title: '改口只说了一半', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, artifacts: ['docs/x.md'], conclusion: '新结论：确实是 X', notes: [{ at: NOW - 3600 * 1000, text: '改口留痕：原结论「是 Y」→ 新结论「是 X」' }], links: [], plan: [] },
+    // f-499：改过口，并且写了同类判断 → 不该再报
+    { id: 'f-17', title: '改口并查了同类', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, artifacts: ['docs/x.md'], conclusion: '新结论：确实是 X', notes: [{ at: NOW - 3600 * 1000, text: '改口留痕：原结论「是 Y」→ 新结论「是 X」' }, { at: NOW - 3600 * 1000 + 1000, text: '同类还有 2 处：a.ts / b.ts，已一并修掉' }], links: [], plan: [] },
     // f-414：同方向有 done + 「等宿主重载」的 blocked —— 这是合法等待态，不是「完成判断不一致」
     { id: 'f-14', title: '已收尾的一条', status: 'done', lane: 'auto', directionId: 'd-7', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '做完了，见 docs/a.md', artifacts: ['docs/a.md'], links: [], plan: [] },
     { id: 'f-15', title: '代码已落地等重载', status: 'blocked', lane: 'auto', directionId: 'd-7', createdAt: NOW - DAY, updatedAt: NOW - 600 * 1000, stall: { owner: 'machine', note: '代码与单测已落地；真机回读要等宿主重载' }, next: '重载后回读三条判据再收尾', links: [], plan: [] },
@@ -138,6 +142,10 @@ ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id =
 // f-487：自检条目不再被「收尾无产物 / plan 没收干净」当成主体（否则会无限套娃）
 ok(!findings.some((row) => row.kind === 'done-no-artifact' && row.id === 'f-15'), '自检条目没 artifact → 不报 done-no-artifact');
 ok(!findings.some((row) => row.kind === 'done-with-open-plan' && row.id === 'f-15'), '自检条目 plan 没收干净 → 不报 done-with-open-plan');
+// f-499：知错就改的第三样（同类还有没有）
+ok(findings.some((row) => row.kind === 'correction-half-done' && row.id === 'f-16'), '改过口但没说同类 → 报 correction-half-done');
+ok(!findings.some((row) => row.kind === 'correction-half-done' && row.id === 'f-17'), '改口并写了「同类还有 2 处」→ 不报');
+ok(!findings.some((row) => row.kind === 'correction-half-done' && row.id === 'f-5'), '没改过口的条目 → 不报');
 
 // f-403：机器条目 blocked 太久没换路子
 const stalled = findings.filter((row) => row.kind === 'stalled-too-long').map((row) => row.id);
