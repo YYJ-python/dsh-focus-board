@@ -59,7 +59,8 @@ export function classifyRecovery(text, stall = {}, nowDate = new Date()) {
     const mm = hm ? Number(hm[2]) : 0;
     due = new Date(nowDate);
     due.setHours(hh, mm, 0, 0);
-    if (due <= nowDate) due.setDate(due.getDate() + 1); // 过点 → 明天同一时刻
+    // 不做过点顺延：写「04:10」就是今天的 04:10 —— 过了就是「已到点该复查了」，
+    // 顺延到明天会把「早就该查」误报成「还没到」（f-640 第一次实跑就是这么想的）。
     reasons.push('time-window');
   } else if (tomorrow) {
     due = new Date(nowDate);
