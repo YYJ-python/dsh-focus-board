@@ -1,0 +1,120 @@
+/**
+ * f-362 单测：超级焦点——唯一、人指定优先、机器只补位、收尾后自动换人。
+ *
+ * 跑法：node test/super-focus.mjs
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-super-'));
+process.env.DSH_HOME = home;
+process.env.FB_USE_SCHEDULES = '0';
+fs.mkdirSync(path.join(home, 'focus-board'), { recursive: true });
+
+const NOW = new Date('2026-11-07T12:00:00+08:00').getTime();
+const DAY = 86400000;
+const board = {
+  version: 1,
+  seq: 10,
+  items: [
+    { id: 'f-1', title: '等人拍板的事', status: 'blocked', lane: '', kind: 'choice', stall: { owner: 'human', note: '等选择' }, createdAt: NOW - DAY, updatedAt: NOW - 60000, links: [], plan: [] },
+    { id: 'f-2', title: '正在推进的事', status: 'doing', lane: '', stall: { owner: 'machine', note: '' }, createdAt: NOW - 2 * DAY, updatedAt: NOW - 3600000, links: [], plan: [] },
+    { id: 'f-3', title: '机机的活', status: 'open', lane: 'auto', stall: { owner: 'machine', note: '' }, createdAt: NOW - 3 * DAY, updatedAt: NOW - 5 * 3600000, links: [], plan: [] },
+    { id: 'f-4', title: '已收尾的', status: 'done', lane: '', createdAt: NOW - 3 * DAY, updatedAt: NOW - 2 * DAY, links: [], plan: [] },
+  ],
+  sched: { jobs: [], runs: {} },
+  actions: [],
+};
+fs.writeFileSync(path.join(home, 'focus-board', 'board.json'), JSON.stringify(board, null, 2), 'utf8');
+fs.writeFileSync(path.join(home, 'focus-board', 'grants.json'), JSON.stringify({ version: 1, seq: 0, grants: [] }), 'utf8');
+
+const src = new URL('../index.js', import.meta.url);
+const tmpDir = path.join(process.cwd(), 'test', '.tmp');
+fs.mkdirSync(tmpDir, { recursive: true });
+const copy = path.join(tmpDir, `idx-super-${Date.now()}.mjs`);
+fs.writeFileSync(
+  copy,
+  `${fs.readFileSync(src, 'utf8')}
+export { normalizeSuperFocus as __norm, setSuperFocus as __set, pickSuperFocus as __pick, loadBoard as __load, saveBoard as __save, digest as __digest, panelPayload as __payload };
+`,
+);
+const m = await import(pathToFileURL(copy).href);
+
+let pass = 0;
+const ok = (cond, name) => {
+  if (!cond) {
+    console.error(`FAIL ${name}`);
+    process.exitCode = 1;
+  } else {
+    pass += 1;
+    console.log(`ok   ${name}`);
+  }
+};
+
+// ① 没有超级焦点 → 机器自选「最需要人的注意力」的那条
+const b1 = m.__load();
+const picked = m.__norm(b1, NOW);
+ok(picked && picked.id === 'f-1', `机器自选命中「等人拍板」的 f-1（实得 ${picked && picked.id}）`);
+ok(picked.by === 'machine', '自选的来源标记为 machine');
+
+// ② 人指定 → 机器不许换（哪怕 f-1 更急）
+const b2 = m.__load();
+const set = m.__set(b2, 'f-2', NOW);
+ok(set.ok && b2.superFocus.id === 'f-2' && b2.superFocus.by === 'human', '人工指定 f-2 生效');
+const after = m.__norm(b2, NOW);
+ok(after.id === 'f-2', '人指定之后，机器再算也不会换成更急的 f-1');
+
+// ③ 唯一：账本里只有一个 superFocus
+ok(typeof b2.superFocus === 'object' && !Array.isArray(b2.superFocus), '超级焦点是单值，不是列表');
+
+// ④ 人指定的那条收尾 → 机器自动补选一个
+const b3 = m.__load();
+m.__set(b3, 'f-2', NOW);
+b3.items.find((item) => item.id === 'f-2').status = 'done';
+const repick = m.__norm(b3, NOW);
+ok(repick && repick.id !== 'f-2' && repick.by === 'machine', `人指定的那条收尾后机器补选（实得 ${repick && repick.id}）`);
+ok(repick.id === 'f-1', '补选命中最急的 f-1');
+
+// ⑤ 交还机器
+const b4 = m.__load();
+m.__set(b4, 'f-3', NOW);
+const rel = m.__set(b4, '-', NOW);
+ok(rel.ok && rel.released, '「-」= 交还机器');
+ok(b4.superFocus.by === 'machine', '交还后来源回到 machine');
+
+// ⑥ 不能把已收尾的设为超级焦点
+const b5 = m.__load();
+const bad = m.__set(b5, 'f-4', NOW);
+ok(!bad.ok && /未收尾|done/.test(bad.error || ''), '已收尾条目不能当超级焦点');
+
+// ⑦ 注入里排第一并带 ★
+const b6 = m.__load();
+m.__set(b6, 'f-3', NOW);
+const text = m.__digest(b6);
+const lines = String(text).split('\n').filter((line) => line.startsWith('- '));
+ok(lines[0] && lines[0].includes('★'), '注入里第一条带 ★');
+ok(lines[0] && lines[0].includes('f-3'), '注入里 ★ 的就是超级焦点本身');
+
+// ⑧ 面板 payload：人指定 → 置顶 + 带 by；机机条目 → 走 superFocus.item 摘要
+const b7 = m.__load();
+m.__set(b7, 'f-2', NOW); // f-2 是人的 doing 条目
+m.__save(b7);
+const payload = m.__payload();
+ok(payload.superFocus && payload.superFocus.id === 'f-2' && payload.superFocus.by === 'human', 'payload 带 superFocus 且 by=human');
+ok(payload.open && payload.open[0] && payload.open[0].id === 'f-2', 'payload.open 第一条就是超级焦点');
+ok(payload.open.filter((item) => item.id === 'f-2').length === 1, '超级焦点在列表里只出现一次');
+
+// 机机条目当超级焦点：它不在 open 里，必须靠 superFocus.item 提供摘要
+const b8 = m.__load();
+m.__set(b8, 'f-3', NOW);
+m.__save(b8);
+const payload8 = m.__payload();
+ok(payload8.superFocus && payload8.superFocus.id === 'f-3', '机机条目也能当超级焦点');
+ok(payload8.superFocus.item && payload8.superFocus.item.title, '机机超级焦点带 item 摘要（前端横幅靠它渲染）');
+ok(!payload8.open.some((item) => item.id === 'f-3'), '机机条目不会混进人的 open 列表');
+
+fs.rmSync(copy, { force: true });
+fs.rmSync(home, { recursive: true, force: true });
+console.log(`\n${pass} passed`);

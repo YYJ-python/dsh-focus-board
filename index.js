@@ -460,6 +460,114 @@ function reviewMark(state) {
   return '';
 }
 
+/* ── 超级焦点（f-362）──────────────────────────────────────────────
+ * 人的注意力是稀缺资源：账本再全，也需要一条「现在最该看这条」的指针。
+ * 规则（望月 2026-11-07）：
+ *  · 唯一：账本里最多一条；
+ *  · 人指定（by='human'）> 机器自选（by='machine'）—— 人指定的机器不许换，
+ *    只有当它自己收尾/弃用了（不在未收尾清单里），机器才自选下一条；
+ *  · 没指定时机器自选，判据单一：谁最需要人的注意力（等人 > 等授权 > 受阻 > 推进中 > 待办，
+ *    同分取更近更新、且人自己的事优先于机机条目）。
+ * 机制上不做特殊照顾（不插队、不改变调度），只影响「显示与注入的排序/标记」。
+ */
+const SUPER_STALL_SCORE = { human: 60, authorization: 45, policy: 30, machine: 10 };
+
+function superItemScore(item, now) {
+  if (!item) return -1;
+  const owner = item.stall && typeof item.stall === 'object' ? textOf(item.stall.owner) : '';
+  let score = SUPER_STALL_SCORE[owner] ?? 0;
+  if (item.status === 'blocked') score += 30;
+  if (item.status === 'doing') score += 25;
+  if (item.status === 'open') score += 15;
+  if (item.lane !== 'auto') score += 8; // 人自己的事优先于机机条目
+  if (item.kind === 'choice' || item.kind === 'clarify') score += 6; // 卡在等人决策
+  const ageDays = Math.max(0, (now - Number(item.updatedAt || now)) / DAY_MS);
+  score += Math.max(0, 10 - ageDays); // 新鲜度：刚动过的更值得看
+  return score;
+}
+
+function pickSuperFocus(board, now = Date.now()) {
+  const open = (Array.isArray(board.items) ? board.items : []).filter((item) => OPEN_STATUSES.has(item.status));
+  let best = null;
+  let bestScore = -1;
+  for (const item of open) {
+    const score = superItemScore(item, now);
+    if (score > bestScore) {
+      best = item;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/**
+ * 把 board.superFocus 收敛成合法状态，返回 { id, by, at, auto }。
+ * 纯内存操作：调用方决定要不要 saveBoard（注入路径只读，工具路径才落盘）。
+ */
+function normalizeSuperFocus(board, now = Date.now()) {
+  const current = board.superFocus && typeof board.superFocus === 'object' ? board.superFocus : null;
+  const items = Array.isArray(board.items) ? board.items : [];
+  const item = current && current.id ? items.find((entry) => entry.id === current.id) : null;
+  // 人指定的那条还开着 → 原样不动（机器不许换）
+  if (item && OPEN_STATUSES.has(item.status)) return { ...current, auto: false };
+  const next = pickSuperFocus(board, now);
+  if (!next) {
+    board.superFocus = null;
+    return null;
+  }
+  board.superFocus = {
+    id: next.id,
+    by: 'machine',
+    at: now,
+    auto: true,
+    reason: current && current.id ? `${current.id} 已不在未收尾清单，机器补选` : '没有超级焦点，机器自选',
+  };
+  return board.superFocus;
+}
+
+/** 人指定（by='human'）/ 交还机器（id 为空）。返回结果给工具层拼话术。 */
+function setSuperFocus(board, id, now = Date.now()) {
+  const wanted = textOf(id);
+  const items = Array.isArray(board.items) ? board.items : [];
+  if (!wanted || wanted === '-' || wanted === 'auto') {
+    board.superFocus = null;
+    const picked = normalizeSuperFocus(board, now);
+    return { ok: true, released: true, picked };
+  }
+  const item = items.find((entry) => entry.id === wanted);
+  if (!item) return { ok: false, error: `账本里没有 ${wanted}` };
+  if (!OPEN_STATUSES.has(item.status)) {
+    return { ok: false, error: `${wanted} 已经是「${item.status}」，超级焦点只能是未收尾条目` };
+  }
+  board.superFocus = { id: item.id, by: 'human', at: now, auto: false, reason: '人工指定' };
+  return { ok: true, item };
+}
+
+function superAction(board, args, now = Date.now()) {
+  const res = setSuperFocus(board, args && args.id, now);
+  if (!res.ok) return { ok: false, text: res.error };
+  saveBoard(board);
+  const state = normalizeSuperFocus(board, now);
+  if (!state) {
+    saveBoard(board);
+    return { ok: true, text: '超级焦点已清空：账本里没有未收尾条目可选' };
+  }
+  const item = (board.items || []).find((entry) => entry.id === state.id);
+  const title = item ? textOf(item.title) : '';
+  logAction(board, res.released ? 'scheduler' : 'human', 'super-focus', {
+    id: state.id,
+    by: state.by,
+    released: Boolean(res.released),
+  });
+  saveBoard(board);
+  return {
+    ok: true,
+    text: res.released
+      ? `已交还机器自选：超级焦点 = ${state.id}「${title}」（机器自选，下一条更急的会替它）`
+      : `超级焦点 = ${state.id}「${title}」（**人工指定**：机器不会换它，除非它收尾/搁置）。`,
+  };
+}
+
 function digest(board) {
   const open = humanOpen(board);
   const machine = machineOpen(board);
@@ -469,11 +577,23 @@ function digest(board) {
     : '';
   if (open.length === 0) return machineLine ? machineLine.replace('\\n- ', '') : '';
   const now = Date.now();
-  const shown = open.slice(0, DIGEST_ITEMS);
+  // 超级焦点排最前（f-362）：显示上永远第一，标记 ★ 并说清它是人指定还是机器自选。
+  const superState = normalizeSuperFocus(board, now);
+  const allOpen = (Array.isArray(board.items) ? board.items : []).filter((item) => OPEN_STATUSES.has(item.status));
+  const superItem = superState ? allOpen.find((item) => item.id === superState.id) : null;
+  const superLine = superItem
+    ? `- ★【超级焦点·${superState.by === 'human' ? '人工指定' : '机器自选'}】${oneLine(superItem)}`
+    : '';
+  // 超级焦点可能是机机条目：那种情况下它不在下面的「人的清单」里，必须单独置顶一行。
+  const superIsHuman = superItem && open.some((item) => item.id === superItem.id);
+  const ordered = superIsHuman ? [superItem, ...open.filter((item) => item.id !== superItem.id)] : open;
+  const shown = ordered.slice(0, DIGEST_ITEMS);
   const lines = shown.map((item) => {
     const mark = reviewMark(reviewState(item, now));
+    if (superItem && item.id === superItem.id) return superLine;
     return `- ${mark ? `[${mark}] ` : ''}${oneLine(item)}`;
   });
+  if (superLine && !superIsHuman) lines.unshift(superLine);
   const more = open.length > shown.length ? `\n- …另有 ${open.length - shown.length} 项未收尾，用 focus list 查看` : '';
   const due = open.filter((item) => reviewState(item, now).state !== 'fresh').length;
   const audit =
@@ -4590,8 +4710,10 @@ function runAction(args, sessionId) {
       return directionAction(board, args, sessionId, now);
     case 'doctor':
       return doctorAction(board, args, now);
+    case 'super':
+      return superAction(board, args, now);
     default:
-      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / outline / direction / doctor。` };
+      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / outline / direction / doctor / super。` };
   }
 }
 
@@ -4603,9 +4725,9 @@ const TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction', 'doctor'],
+        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction', 'doctor', 'super'],
         description:
-          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲（topic=rules 取规则全文）；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）；doctor=自检（默认只报，apply=true 才修：悬空引用/卡点已满足直接修，方向说做不一致与收尾无产物落成机机条目）。',
+          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲（topic=rules 取规则全文）；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）；doctor=自检（默认只报，apply=true 才修）；super=超级焦点（id=f-N 人工指定，机器不再更换；id=- 交还机器自选）。',
       },
       mode: {
         type: 'string',
@@ -5253,6 +5375,14 @@ function itemTone(item, now, liveAt) {
 function panelPayload() {
   const board = loadBoard();
   const open = humanOpen(board);
+  // 超级焦点（f-362）：面板与条带都按 payload 顺序渲染，所以在这里就把它排到第一位，
+  // 前端只需照着画（不用各自再排一遍，避免两处排序口径漂移）。
+  const superState = normalizeSuperFocus(board, Date.now());
+  const superItem = superState ? open.find((item) => item.id === superState.id) : null;
+  if (superItem) {
+    open.splice(open.indexOf(superItem), 1);
+    open.unshift(superItem);
+  }
   const machine = machineOpen(board);
   const pendingItems = board.items
     .filter((item) => item.status === 'pending')
@@ -5305,6 +5435,30 @@ function panelPayload() {
     .filter((item) => (item.status === 'done' || item.status === 'dropped') && item.lane !== 'auto')
     .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
   return {
+    // 超级焦点：唯一一条、永远排最前；by=human 时机器不换（f-362）。
+    superFocus: superState
+      ? {
+          id: superState.id,
+          by: superState.by,
+          auto: superState.by !== 'human',
+          reason: textOf(superState.reason),
+          at: Number(superState.at || 0),
+          // 摘要也要给：超级焦点可能是机机条目，那种情况下它不在下面的 open 列表里，
+          // 前端光靠 open 找不到它（2026-11-07 单测踩到）。
+          item: (() => {
+            const found = (Array.isArray(board.items) ? board.items : []).find((entry) => entry.id === superState.id);
+            if (!found) return null;
+            return {
+              id: found.id,
+              title: textOf(found.title),
+              status: textOf(found.status),
+              lane: textOf(found.lane) || '',
+              next: textOf(found.next).slice(0, 240),
+              stallNote: found.stall && typeof found.stall === 'object' ? textOf(found.stall.note).slice(0, 240) : '',
+            };
+          })(),
+        }
+      : null,
     counts: {
       open: open.length,
       doing: open.filter((item) => item.status === 'doing').length,
@@ -5682,7 +5836,15 @@ async function itemRoute(req, res) {
   const item = findItem(board, body && body.id);
   if (!item) return sendJson(res, 404, { error: 'unknown item' });
   const status = textOf(body.status);
-  if (status === 'pending') {
+  if (status === 'super') {
+    // f-362：面板上人工指定「超级焦点」——人工指定后机器不再替换，直到它收尾。
+    board.superFocus = { id: item.id, by: 'human', at: Date.now(), auto: false, reason: '面板上人工指定' };
+    logAction(board, 'human', 'super-focus', { id: item.id, by: 'human' });
+  } else if (status === 'unsuper') {
+    board.superFocus = null;
+    normalizeSuperFocus(board, Date.now());
+    logAction(board, 'human', 'super-focus', { id: item.id, by: 'machine', released: true });
+  } else if (status === 'pending') {
     item.status = 'pending';
     item.parkedAt = Date.now();
     item.parkReason = textOf(body.reason) || item.parkReason || '';

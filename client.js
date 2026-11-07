@@ -1933,6 +1933,49 @@ function useBoard() {
         ...(folded
           ? []
           : [
+              (() => {
+                // 超级焦点（f-362）：条带里也用金色标出来，和面板同一条，不各说各话。
+                const sf = board && board.superFocus;
+                if (!sf || !sf.id) return null;
+                const item = (items || []).find((entry) => entry.id === sf.id);
+                if (!item) return null;
+                return h(
+                  'div',
+                  {
+                    'data-fb-super-strip': item.id,
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 10px',
+                      borderRadius: 8,
+                      border: '2px solid #f59e0b',
+                      background: 'linear-gradient(90deg, rgba(245,158,11,.18), rgba(245,158,11,.04))',
+                    },
+                  },
+                  h('span', { style: { fontSize: 14, lineHeight: 1 } }, '★'),
+                  h(
+                    'span',
+                    { style: { fontSize: 11, fontWeight: 800, color: '#b45309', letterSpacing: 1, whiteSpace: 'nowrap' } },
+                    sf.by === 'human' ? '超级焦点' : '超级焦点·自选',
+                  ),
+                  h(
+                    'span',
+                    {
+                      style: {
+                        fontSize: 12,
+                        fontWeight: 700,
+                        flex: 1,
+                        minWidth: 0,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      },
+                    },
+                    `${item.id} ${item.title}`,
+                  ),
+                );
+              })(),
               ...shown.map((item) => {
           const step = currentStep(item);
           const progress =
@@ -4212,6 +4255,12 @@ function useBoard() {
           chip(`每轮最多产出 ${cfg.maxPerTick} 条`),
           chip(`级联发送：${cfg.cascade ? '开' : '关'}`, cfg.cascade ? 'var(--dsw-alias-brand-primary)' : ''),
           chip(`待执行 ${jobs.length}`, jobs.length ? 'var(--dsw-alias-state-warn-primary)' : ''),
+          chip(
+            cfg.machineWindow
+              ? `机器窗口 ${cfg.machineWindow.startHour}–${cfg.machineWindow.endHour}`
+              : '机器窗口 全天',
+            cfg.machineWindow ? 'var(--dsw-alias-brand-primary)' : '',
+          ),
           chip(`上次 tick ${cfg.lastTick ? agoText(cfg.lastTick) : '尚未运行'}`),
         ),
         (() => {
@@ -7511,9 +7560,25 @@ function TraceBlock(props) {
           }
         });
 
+      /** 超级焦点（f-362）：唯一一条、置顶；人工指定后机器不再替换，直到它收尾。 */
+      const markSuper = (item) =>
+        runOp(item, '超级焦点', async () => {
+          const isSuper = Boolean(board && board.superFocus && board.superFocus.id === item.id);
+          const next = await postItem({ id: item.id, status: isSuper ? 'unsuper' : 'super' });
+          if (next) {
+            setBoard(next);
+            say(
+              isSuper
+                ? `已交还机器自选（原超级焦点「${item.id}」保留为普通条目）`
+                : `★「${item.id}」现在是超级焦点：机器不再替换它，直到它收尾或搁置`,
+            );
+          } else {
+            say(`超级焦点设置失败：「${item.id}」未能写入账本`);
+          }
+        });
+
       const audit = (item) =>
-        runOp(item, '复核', async () => {
-          const next = await postItem({ id: item.id, status: 'review' });
+        runOp(item, '复核', async () => {          const next = await postItem({ id: item.id, status: 'review' });
           diag({ event: 'panel-review', id: item.id, ok: Boolean(next) });
           if (next) {
             setBoard(next);
@@ -8436,6 +8501,35 @@ function TraceBlock(props) {
                   `🙋 你提的 · 已被 ${item.directionId || '大方向'} 收录 · 机机在推，你可插手`,
                 )
               : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                'data-fb-super-toggle': item.id,
+                disabled: locked,
+                onClick: () => {
+                  if (locked) {
+                    say(cardLockWhy);
+                    return;
+                  }
+                  markSuper(item);
+                },
+                title: '设为 / 取消超级焦点：全账本唯一一条、面板与条带置顶。人工指定后机器不再替换，直到它收尾。',
+                style: {
+                  padding: '3px 10px',
+                  borderRadius: 6,
+                  border: '1px solid #f59e0b',
+                  background: board && board.superFocus && board.superFocus.id === item.id ? 'rgba(245,158,11,.16)' : 'transparent',
+                  color: '#b45309',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                  fontWeight: 700,
+                  opacity: locked ? 0.45 : 1,
+                  cursor: locked ? 'not-allowed' : 'pointer',
+                },
+              },
+              board && board.superFocus && board.superFocus.id === item.id ? '★ 超级焦点' : '☆ 设为超级焦点',
+            ),
             item.review && item.review !== 'fresh'
               ? h(
                   'button',
@@ -8717,6 +8811,67 @@ function TraceBlock(props) {
             background: 'var(--dsw-alias-bg-base)',
           },
         },
+        (() => {
+          // 超级焦点（f-362）：面板最顶一条金色横幅 —— 唯一、最刺眼，扫一眼就知道现在该看哪条。
+          const sf = board && board.superFocus;
+          if (!sf || !sf.id) return null;
+          // 超级焦点可能是机机条目（不在 open 列表里），所以优先用 payload 直接给的那份摘要。
+          const item = sf.item || (items || []).find((entry) => entry.id === sf.id);
+          if (!item) return null;
+          const gold = '#b45309';
+          return h(
+            'div',
+            {
+              'data-fb-super': item.id,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                padding: '10px 12px',
+                borderRadius: 12,
+                border: '2px solid #f59e0b',
+                background: 'linear-gradient(90deg, rgba(245,158,11,.18), rgba(245,158,11,.04))',
+                boxShadow: '0 0 0 1px rgba(245,158,11,.25), 0 6px 18px rgba(245,158,11,.16)',
+              },
+            },
+            h('span', { style: { fontSize: 18, lineHeight: 1 } }, '★'),
+            h(
+              'span',
+              { style: { fontSize: 11, fontWeight: 800, color: gold, letterSpacing: 1.5, whiteSpace: 'nowrap' } },
+              sf.by === 'human' ? '超级焦点 · 人工指定' : '超级焦点 · 机器自选',
+            ),
+            h(
+              'span',
+              {
+                style: {
+                  fontSize: 13,
+                  fontWeight: 700,
+                  color: 'var(--dsw-alias-label-primary)',
+                  flex: 1,
+                  minWidth: 0,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                },
+              },
+              `${item.id} ${item.title}`,
+            ),
+            h(
+              'span',
+              {
+                style: {
+                  fontSize: 12,
+                  color: gold,
+                  maxWidth: '42%',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                },
+              },
+              item.next || item.stallNote || '',
+            ),
+          );
+        })(),
         h(
           'div',
           { style: { display: 'flex', alignItems: 'baseline', gap: 10 } },
@@ -9094,7 +9249,11 @@ function TraceBlock(props) {
                         color: sched && sched.enabled ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
                       },
                     },
-                    `调度器：${sched && sched.enabled ? '开' : '暂停'} · 待执行 ${(sched && Array.isArray(sched.jobs) && sched.jobs.length) || 0} · 每 ${(sched && sched.tickSec) || 60}s`,
+                    `调度器：${sched && sched.enabled ? '开' : '暂停'} · 在途 ${(sched && Array.isArray(sched.jobs) && sched.jobs.length) || 0}${
+                      sched && sched.enabled === false && !(Array.isArray(sched.jobs) && sched.jobs.length)
+                        ? ' · 可重启/关机'
+                        : ''
+                    } · 每 ${(sched && sched.tickSec) || 60}s`,
                   ),
                 ),
         listMode === 'closed'
