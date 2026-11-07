@@ -1309,6 +1309,299 @@ function scanInstalledPlugins() {
 }
 
 /**
+ * 自检 + 自修（f-345）——「BE WATER」的可执行那一半。
+ *
+ * 信条 15 说：规则只定边界不定形状，容器不合适就换容器。这句话落到代码上就是这个函数：
+ * 账本每隔几小时量一次自己的形状（引用还成不成立、卡点还成不成立、方向的「说」和「做」对得上吗），
+ * 形状对了就什么都不做；不对就**当场改形状**（能安全修的修），改不了的落成一条机器待办。
+ *
+ * 为什么需要它：此前已有零散自愈（代码新鲜度 f-203、依据指纹、等重载复活 f-256、经验自动收），
+ * 但都是各管一段且**只报不做** —— 大方向日报里的「矛盾点」列出来没人处置，悬空引用越积越多，
+ * 人得自己盯着看。自检把「发现 → 分类 → 处置 → 留痕」收成一条链：
+ *   · fix：不改业务判断的（悬空方向/悬空关联/卡点已满足）—— 直接修；
+ *   · item：需要判断或动手的（方向自相矛盾、说好要跑没跑、收尾无产物）—— 落成机机条目，去重 3 天。
+ */
+const DOCTOR_DEDUP_MS = 3 * 86400000;
+const DOCTOR_TITLE_PREFIX = '自检：';
+const DOCTOR_MAX_PER_KIND = 5;
+
+function doctorDayStart(now) {
+  const date = new Date(now);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+/** 卡点里写的是哪一类授权（只认能落到授权台账 category 的那几种；认不出就不动）。 */
+function doctorGrantCategory(note) {
+  const text = textOf(note);
+  if (/git-push|\bpush\b/.test(text)) return 'git-push';
+  if (/合并|merge/.test(text)) return 'merge';
+  if (/生产库写|db-write-prod/.test(text)) return 'db-write-prod';
+  if (/部署|deploy/.test(text)) return 'deploy';
+  if (/花钱|api-spend/.test(text)) return 'api-spend';
+  return '';
+}
+
+function doctorScan(board, now = Date.now()) {
+  const items = Array.isArray(board.items) ? board.items : [];
+  const dirs = normalizeDirections(board.directions);
+  const dirIds = new Set(dirs.map((dir) => dir.id));
+  const itemIds = new Set(items.map((item) => item.id));
+  const findings = [];
+  let grantsStore = null;
+  const grantStore = () => {
+    if (!grantsStore) {
+      try {
+        grantsStore = loadGrants();
+      } catch {
+        grantsStore = { grants: [] };
+      }
+    }
+    return grantsStore;
+  };
+
+  // ① 悬空引用：能安全修的，直接归类为 fix
+  for (const item of items) {
+    if (item.directionId && !dirIds.has(item.directionId)) {
+      findings.push({
+        kind: 'orphan-direction',
+        severity: 'fix',
+        id: item.id,
+        detail: `指向已不存在的大方向 ${item.directionId}`,
+      });
+    }
+    const deadLinks = (Array.isArray(item.links) ? item.links : []).filter(
+      (link) => link && link.to && !itemIds.has(link.to),
+    );
+    if (deadLinks.length) {
+      findings.push({
+        kind: 'orphan-link',
+        severity: 'fix',
+        id: item.id,
+        detail: `关联到不存在的条目 ${deadLinks.map((link) => link.to).join('、')}`,
+        drop: deadLinks.map((link) => link.to),
+      });
+    }
+  }
+
+  // ② 机机条目卡在「等授权」，但授权台账早就 allow 了（2026-11-06 踩过：可执行的活被挂成等人）
+  for (const item of items) {
+    if (item.lane !== 'auto' || item.status !== 'blocked') continue;
+    const note = `${(item.stall && item.stall.note) || ''} ${textOf(item.next)}`;
+    const category = doctorGrantCategory(note);
+    if (!category) continue;
+    const decision = checkGrant(grantStore(), { category }, now);
+    if (decision.decision === 'allow') {
+      findings.push({
+        kind: 'blocked-satisfied',
+        severity: 'fix',
+        id: item.id,
+        detail: `卡在「等 ${category}」，但台账已 ${decision.why} —— 该自己继续`,
+      });
+    }
+  }
+
+  // ③ 飞书的「说」和「做」对不上（与日报同口径，但这里要处置而不只是列出来）
+  const dayStart = doctorDayStart(now);
+  const hour = new Date(now).getHours();
+  const perKind = new Map();
+  const pushItem = (kind, severity, payload) => {
+    const n = perKind.get(kind) || 0;
+    if (n >= DOCTOR_MAX_PER_KIND) return;
+    perKind.set(kind, n + 1);
+    findings.push({ kind, severity, ...payload });
+  };
+  for (const dir of dirs) {
+    if (!dir.enabled) continue;
+    const mine = items.filter((item) => item.lane === 'auto' && item.directionId === dir.id);
+    const runsToday = (Array.isArray(dir.runs) ? dir.runs : []).filter((run) => Number(run.at || 0) >= dayStart);
+    const createdToday = mine.filter((item) => Number(item.createdAt || 0) >= dayStart).length;
+    const touchedToday = mine.filter((item) => Number(item.updatedAt || 0) >= dayStart).length;
+    const done = mine.filter((item) => item.status === 'done').length;
+    const blocked = mine.filter((item) => item.status === 'blocked').length;
+    if (done > 0 && blocked > 0) {
+      pushItem('direction-mixed', 'item', {
+        directionId: dir.id,
+        detail: `${dir.id}「${textOf(dir.title).slice(0, 30)}」里既有已收尾又有受阻：对「完成」的判断不一致`,
+        next: `把 ${dir.id} 里已收尾的条目与受阻的条目逐对核：是「一部分真做完、另一部分真卡住」（那就把 done 的结论写清、blocked 的卡点写实），还是「同一件事两边说法矛盾」（那就以代码/日志为准改写其中一条）。核完把这条自检收尾。`,
+      });
+    }
+    if (hour >= 10 && runsToday.length === 0) {
+      // 「没跑」不能只看 dir.runs：宿主原生任务（fireViaSchedule）在有些路径上只写
+      // nativeDeliveredAt / lastRunAt，不写 runs；条目被这轮动过也算跑过。
+      // 三者都空、且排期时间已过，才算真没跑 —— 否则自检会天天喊狼来了。
+      const activityAt = Math.max(
+        Number(dir.lastRunAt || 0),
+        Number(dir.nativeDeliveredAt || 0),
+        ...mine.map((item) => Math.max(Number(item.createdAt || 0), Number(item.updatedAt || 0))),
+      );
+      const clock = dir.schedule && dir.schedule.type === 'interval' ? 0 : clockMinutes((dir.schedule || {}).time);
+      if (activityAt < dayStart && hour * 60 >= clock) {
+        pushItem('direction-silent', 'item', {
+          directionId: dir.id,
+          detail: `${dir.id} 说好要到点跑，今天到 ${hour} 点一次都没跑起来`,
+          next: `查 ${dir.id} 的排期与实际派发：/focus-board/sched 的 directions[x].scheduleText 与 nativeScheduleId 是否还在、宿主原生任务是否被删（sched-report 的「原生对账」段）—— 不在就重新注册，注册了不跑就查宿主任务列表。`,
+        });
+      }
+    }
+    if (hour >= 10 && runsToday.length > 0 && createdToday === 0 && touchedToday === 0) {
+      pushItem('direction-spinning', 'item', {
+        directionId: dir.id,
+        detail: `${dir.id} 今天跑了 ${runsToday.length} 轮，但既没派新活也没动过任何条目（空转）`,
+        next: `看 ${dir.id} 最近的轮次结果是否都是 'done' 但没落条目：如果活已经做完，把方向的 cadence 调慢或停用；如果没做完，把「下一轮该查什么」写进方向 prompt，别让它每轮重新摸索。`,
+      });
+    }
+  }
+
+  // ④ 机机条目收尾了没留产物：结论不可核对，等于没收尾
+  for (const item of items) {
+    if (item.status !== 'done' || item.lane !== 'auto') continue;
+    if ((Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact)) continue;
+    if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
+    pushItem('done-no-artifact', 'item', {
+      id: item.id,
+      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」已收尾但没登记产物`,
+      next: `给 ${item.id} 补 artifact（改了哪个文件 / 哪份报告 / 哪条命令输出）：有产物就 focus update 补上；确实没有可交付物就把它改回 done 并在 conclusion 里写清「无需产物」的理由。`,
+    });
+  }
+
+  return findings;
+}
+
+/**
+ * 把自检结论落下去：fix 类直接改，item 类落成机机条目（按标题前缀 + 3 天去重）。
+ * 返回 { fixed, opened, skipped }，由调用方决定是否 saveBoard/logAction。
+ */
+function doctorApply(board, findings, now = Date.now(), opts = {}) {
+  const apply = opts.apply === true;
+  const result = { fixed: [], opened: [], skipped: [] };
+  const items = Array.isArray(board.items) ? board.items : [];
+  const findItemById = (id) => items.find((item) => item.id === id);
+
+  for (const finding of findings) {
+    if (finding.severity === 'fix') {
+      const item = finding.id ? findItemById(finding.id) : null;
+      if (!item) {
+        result.skipped.push({ ...finding, why: '条目已不在' });
+        continue;
+      }
+      if (!apply) {
+        result.fixed.push({ ...finding, dryRun: true });
+        continue;
+      }
+      if (finding.kind === 'orphan-direction') {
+        delete item.directionId;
+        item.updatedAt = now;
+      } else if (finding.kind === 'orphan-link') {
+        const drop = new Set(finding.drop || []);
+        item.links = (Array.isArray(item.links) ? item.links : []).filter((link) => !drop.has(link.to));
+        item.updatedAt = now;
+      } else if (finding.kind === 'blocked-satisfied') {
+        item.status = 'open';
+        item.stall = { ...(item.stall && typeof item.stall === 'object' ? item.stall : {}), note: '' };
+        item.updatedAt = now;
+        rearmMachineRun(board, item, now, { reason: 'doctor-unblocked', from: 'blocked' });
+      }
+      result.fixed.push(finding);
+      continue;
+    }
+
+    // item 类：落成一条机机待办（同题 3 天内不重复开）
+    const key = `${DOCTOR_TITLE_PREFIX}${textOf(finding.detail).slice(0, 40)}`;
+    const dup = items.find(
+      (item) =>
+        textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX) &&
+        Number(item.createdAt || 0) > now - DOCTOR_DEDUP_MS &&
+        OPEN_STATUSES.has(item.status) &&
+        // 必须比「同一条问题」：只按前缀找会把 A 的问题当成 B 的重复，于是每轮都新开一条
+        textOf(item.title).slice(0, 40) === key.slice(0, 40),
+    );
+    if (dup) {
+      result.skipped.push({ ...finding, why: `${dup.id} 已在办` });
+      continue;
+    }
+    if (!apply) {
+      result.opened.push({ ...finding, dryRun: true });
+      continue;
+    }
+    board.seq = Number(board.seq || 0) + 1;
+    const created = {
+      id: `f-${board.seq}`,
+      title: key.slice(0, 120),
+      intent: `焦点台自检发现：${finding.detail}。`,
+      status: 'open',
+      createdAt: now,
+      updatedAt: now,
+      notes: [],
+      next: textOf(finding.next) || '核一次这条自检指出的问题，给出结论并按需修复。',
+      artifacts: [],
+      plan: [
+        { title: '核对自检指出的问题', state: 'todo' },
+        { title: '修 / 或写清为什么不用修', state: 'todo' },
+        { title: '收尾（conclusion + artifact）', state: 'todo' },
+      ],
+      links: [],
+      kind: 'task',
+      options: [],
+      issues: [],
+      lane: 'auto',
+      directionId: textOf(finding.directionId) || '',
+      origin: 'machine',
+      stall: { owner: 'machine', note: '' },
+      verify: { mode: 'machine', checklist: [], result: null },
+      decision: null,
+      conclusion: '',
+      source: 'doctor',
+    };
+    items.push(created);
+    items[items.length - 1] = created;
+    board.items = items;
+    result.opened.push({ ...finding, id: created.id });
+  }
+  return result;
+}
+
+function doctorAction(board, args, now = Date.now()) {
+  const apply = args && args.apply === true;
+  const findings = doctorScan(board, now);
+  const result = doctorApply(board, findings, now, { apply });
+  if (apply && (result.fixed.length || result.opened.length)) {
+    saveBoard(board);
+    logAction(board, 'scheduler', 'doctor', {
+      fixed: result.fixed.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+      opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+      skipped: result.skipped.length,
+    });
+  }
+  const lines = [`自检：发现问题 ${findings.length} 条（${apply ? '已处置' : 'dry-run，未处置'}）`];
+  for (const row of result.fixed) lines.push(`  ✓ 修：${row.kind} ${row.id} —— ${row.detail}`);
+  for (const row of result.opened) lines.push(`  ＋ 条目：${row.kind}${row.id ? ` → ${row.id}` : ''} —— ${row.detail}`);
+  for (const row of result.skipped) lines.push(`  · 跳过：${row.kind} —— ${row.detail}（${row.why}）`);
+  if (!findings.length) lines.push('  ✓ 没有任何问题（引用/卡点/方向说做/产物都对得上）');
+  return { ok: true, text: lines.join('\n'), findings };
+}
+
+/** 自检节奏：每 6 小时一次，落进 sched 里免得每分钟都跑。 */
+const DOCTOR_INTERVAL_MS = 6 * 60 * 60 * 1000;
+function doctorTick(board, now = Date.now()) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  const last = Number(sched.doctorAt || 0);
+  if (last && now - last < DOCTOR_INTERVAL_MS) return null;
+  sched.doctorAt = now;
+  const findings = doctorScan(board, now);
+  if (!findings.length) return null;
+  const result = doctorApply(board, findings, now, { apply: true });
+  if (result.fixed.length || result.opened.length) {
+    logAction(board, 'scheduler', 'doctor', {
+      fixed: result.fixed.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+      opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
+      skipped: result.skipped.length,
+    });
+  }
+  return result;
+}
+
+/**
  * 一轮自动维护。返回改了哪些台账（只用于日志与面板展示）。
  * 经验只自动生成「草稿」：不进注入、不进摘要，采纳后才生效 —— 自动生成的东西不该直接当事实。
  */
@@ -4295,8 +4588,10 @@ function runAction(args, sessionId) {
       return outlineAction(args);
     case 'direction':
       return directionAction(board, args, sessionId, now);
+    case 'doctor':
+      return doctorAction(board, args, now);
     default:
-      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / outline / direction。` };
+      return { ok: false, text: `未知 action：${action || '（空）'}。可选 open / update / close / drop / list / review / decide / auto / brief / outline / direction / doctor。` };
   }
 }
 
@@ -4308,9 +4603,9 @@ const TOOL = {
     properties: {
       action: {
         type: 'string',
-        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction'],
+        enum: ['open', 'update', 'close', 'drop', 'list', 'review', 'decide', 'auto', 'brief', 'outline', 'direction', 'doctor'],
         description:
-          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲（topic=rules 取规则全文）；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）。',
+          'open=新建；update=推进；close=收尾；drop=搁置；list=读账本；review=重建产物基线；decide=记录选择；auto=按历史偏好自动决策安全的选择题；brief=看当前读到的项目大纲（topic=rules 取规则全文）；direction=大方向（AI 归纳人类提示词规律后提议候选 / 采纳 / 改 / 删）；doctor=自检（默认只报，apply=true 才修：悬空引用/卡点已满足直接修，方向说做不一致与收尾无产物落成机机条目）。',
       },
       mode: {
         type: 'string',
@@ -4322,6 +4617,11 @@ const TOOL = {
         type: 'string',
         description:
           'brief 用：缺省=看项目大纲；rules=完整规则全文（每步注入的只是 31 条各一句，理由与案例在全文里）。',
+      },
+      apply: {
+        type: 'boolean',
+        description:
+          'doctor 用：缺省=false 只报不改（dry-run）；true 才真修/落条目（都是不改业务判断的安全动作，会留痕 doctor）。',
       },
       confidence: { type: 'number', description: 'direction propose：你对这条方向的置信度 0-1。>=0.8 且工作空间可用时自动采纳（可被 sched.dirAutoAccept=false 关掉）。' },
       evidence: {
@@ -13082,6 +13382,13 @@ export function apply(ctx) {
           schedTick();
         } catch {
           /* 单轮失败不影响下一轮 */
+        }
+        // f-345：每 6 小时量一次自己的形状（引用/卡点/方向说做/产物），能修的当场修。
+        try {
+          const board = loadBoard();
+          if (doctorTick(board, Date.now())) saveBoard(board);
+        } catch {
+          /* 自检失败不拖垮调度 */
         }
         // 大方向到点后由宿主自己发（不需要浏览器）；面板只负责其余动作。
         try {
