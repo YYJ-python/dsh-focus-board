@@ -386,6 +386,24 @@ ok(liveToggle && !('disabled' in liveToggle.props), '活跃（锁住）时超焦
 ok(liveToggle && textOf(liveToggle).includes('设为超焦'), '文案是「☆ 设为超焦」');
 ok(liveHeader !== undefined, '标题行存在（下面验按钮确实在这一行里）');
 ok(Boolean(liveHeader) && textOf(liveHeader).includes('设为超焦'), '超焦按钮就在标题行里，不在展开体里');
+// f-542（望月 2026-11-07「没找到提升为超级焦点的按钮」）：按钮必须**排得上号** —— 原来它在很长的
+// 状态徽章后面，窗口窄时被挤出卡片右侧；现在改为「标题之后、徽章之前」，且标题行允许换行。
+ok(liveHeader && liveHeader.props.style.flexWrap === 'wrap', '标题行允许换行（长徽章不会把后面的东西挤出卡片）');
+const headerKids = liveHeader ? kidsOf(liveHeader) : [];
+const toggleIndex = headerKids.findIndex((node) => node && node.props && node.props['data-fb-super-toggle']);
+const badgeIndex = headerKids.findIndex(
+  (node) =>
+    node &&
+    node.props &&
+    typeof node.props.title === 'string' &&
+    node.props.title !== '' &&
+    !node.props['data-fb-super-toggle'] &&
+    textOf(node).includes('·'),
+);
+ok(toggleIndex >= 0, `超焦按钮是标题行的直接子节点（实得 index=${toggleIndex}）`);
+ok(badgeIndex < 0 || toggleIndex < badgeIndex, `超焦按钮排在状态徽章之前（toggle=${toggleIndex} badge=${badgeIndex}）`);
+const badge = badgeIndex >= 0 ? headerKids[badgeIndex] : null;
+ok(badge && (badge.props.style.flex === '0 1 auto' || badge.props.style.minWidth === 0), '状态徽章可收缩（minWidth:0），不再挤占空间');
 // 点它不能顺带展开：stopPropagation 必须被调用
 const clickEvent = {
   stopped: false,

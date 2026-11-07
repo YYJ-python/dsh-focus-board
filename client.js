@@ -5361,7 +5361,7 @@ function TraceBlock(props) {
                             title:
                               (board.superFocus && board.superFocus.by === 'human'
                                 ? '人工指定：机器不会换它，直到它收尾或搁置'
-                                : '机器自选：出现更急的会自动换') + '（点下面按钮可切换）',
+                                : '机器自选：出现更急的会自动换') + '（在「焦点」页这张卡的标题行点「☆ 设为超焦」切换）',
                             style: {
                               display: 'inline-flex',
                               alignItems: 'center',
@@ -7964,7 +7964,16 @@ function TraceBlock(props) {
                 : expanded
                   ? '收起这条'
                   : '展开这条（同一时间只展开一条）',
-              style: { display: 'flex', alignItems: 'center', gap: 8, cursor: locked ? 'not-allowed' : 'pointer' },
+              // f-542：允许换行 + 标题可收缩 —— 否则长状态徽章会把后面的东西挤出卡片（按钮看不见）。
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                rowGap: 6,
+                flexWrap: 'wrap',
+                minWidth: 0,
+                cursor: locked ? 'not-allowed' : 'pointer',
+              },
             },
             dot(item.status),
             h(
@@ -7977,31 +7986,10 @@ function TraceBlock(props) {
               { style: { fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis' } },
               item.title,
             ),
-            h(
-              'span',
-              {
-                title: owner.title,
-                style: {
-                  marginLeft: 'auto',
-                  flex: '0 0 auto',
-                  padding: '1px 7px',
-                  borderRadius: 999,
-                  border: '1px solid var(--dsw-alias-border-l1)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              `${(STATUS_META[item.status] || STATUS_META.open).label} · ${
-                { choice: '选择题', task: '执行', blocked: '受阻', waiting: '等待', clarify: '待澄清' }[item.kind || 'task']
-              } · ${owner.text}${
-                item.verify && item.verify.mode && item.verify.mode !== 'machine' && !item.verify.result
-                  ? item.verify.mode === 'blind'
-                    ? ' · 🙈 待回填'
-                    : ' · 📝 待回报'
-                  : ''
-              } · ${agoText(item.updatedAt)}`,
-            ),
             // 望月 2026-11-07（f-502）：超焦开关放进标题行，且**活跃（锁住）时也能点** ——
             // 以前活跃卡整张禁用、连展开都不许，于是「最该被提到最前面」的那条反而设不了超焦。
+            // f-542（望月 2026-11-07「没找到提升为超级焦点的按钮」）：开关挪到标题之后、状态徽章之前，
+            // 并且标题行允许换行 —— 原来它在长徽章后面，窗口窄时被挤出卡片右侧，等于看不见。
             (() => {
               const on = Boolean(board && board.superFocus && board.superFocus.id === item.id);
               return h(
@@ -8034,6 +8022,34 @@ function TraceBlock(props) {
                 on ? '★ 取消超焦' : '☆ 设为超焦',
               );
             })(),
+            h(
+              'span',
+              {
+                title: owner.title,
+                style: {
+                  marginLeft: 'auto',
+                  flex: '0 1 auto',
+                  minWidth: 0,
+                  maxWidth: '100%',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  padding: '1px 7px',
+                  borderRadius: 999,
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              `${(STATUS_META[item.status] || STATUS_META.open).label} · ${
+                { choice: '选择题', task: '执行', blocked: '受阻', waiting: '等待', clarify: '待澄清' }[item.kind || 'task']
+              } · ${owner.text}${
+                item.verify && item.verify.mode && item.verify.mode !== 'machine' && !item.verify.result
+                  ? item.verify.mode === 'blind'
+                    ? ' · 🙈 待回填'
+                    : ' · 📝 待回报'
+                  : ''
+              } · ${agoText(item.updatedAt)}`,
+            ),
             locked
               ? h(
                   'span',
