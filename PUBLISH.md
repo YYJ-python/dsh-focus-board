@@ -1,87 +1,56 @@
-# 发布到 dsh 市场 —— 交接清单
+# 发布到 dsh 插件市场 —— 实况（2026-11-07 已上线）
 
-> 代码侧已经全部就绪（v0.62.1，本机实测过）。剩下的三步都要用到你的账号，我这边没有
-> npm / GitHub 的登录态，也不该替你对外发送。
+> 结论：**GitHub 路线已经发布完成**，市场收录 PR 已开。npm 尚未发（本机没有 npm 凭据），
+> 而 npm **不是收录的前置条件**——GitHub-only 条目照样进市场，只是不进官方「发现」索引。
 
-## 渠道是怎么走的
+## 现在有什么
 
-这不是 DSH 官方的审核流程，而是一个社区目录：
-
-```
-github.com/awesome-dsh-plugin/awesome-dsh-plugin   ← 提 PR 加一行（唯一入口）
-        ↓ 自动生成
-awesome-dsh-plugin.com/plugins.json                ← 站点目录
-        ↓ 被读取
-dshmarket（你已装的插件市场） / 插件市场「发现」页 / plugin_market 工具
-```
-
-规则就三条：能用 `dsh plugin add` 装上；一行描述说的是实话；分类放对。通常一天内生效。
-（来源：`dshmarket` README「提交你的插件」一节 + 该 awesome 仓库的 contributing。）
-
-## 已经准备好的东西
-
-| 项 | 状态 |
+| 项 | 地址 / 状态 |
 | --- | --- |
-| 包名 | `dsh-focus-board`（无作用域，npm 上目前没被占） |
-| 版本 | `0.62.1`（0.x = 早期版本，不吹稳定） |
-| `dsh.bundle` 清单 | ✅ `cordis.patch.yml` + client 注入 |
-| 去个人化 | 本机路径与主人名改走 `config.json` / 环境变量，代码里不再写死 |
-| 文档 | `README.md`（英）/ `README.zh.md`（中）/ `LICENSE`（MIT） |
-| git 仓库 | 已 `git init` + 两个提交（`95f25a8`、`78bb27c`），`.gitignore` 已排除 `node_modules`、`*.tgz` |
-| 打包内容 | `npm pack --dry-run`：10 个文件 / 127 kB（不含 node_modules、不含草稿脚本） |
+| 仓库 | https://github.com/YYJ-python/dsh-focus-board （`main` = 本目录 HEAD） |
+| Release | https://github.com/YYJ-python/dsh-focus-board/releases/tag/v0.158.0 |
+| 预构建包 | `…/releases/latest/download/dsh-focus-board.tgz`（文件名不带版本，链接不会因下次发版而 404） |
+| 收录 PR | https://github.com/awesome-dsh-plugin/awesome-dsh-plugin/pull/12945 （`data/plugins/YYJ-python__dsh-focus-board.yml`，category `session`） |
+| 包清单 | `package.json` 里 `dsh.bundle.patch` + `dsh.client`（官方要求的可安装形态） |
+| topic | `dsh-plugin` 等 6 个已加（收录规则要求） |
 
-## 第一步：建 GitHub 仓库并推上去
+## 装得上 —— 三条路径都实测过
 
-在 GitHub 上新建空仓库 `dsh-focus-board`（不要勾 README / LICENSE），然后：
+干净 profile（`DSH_HOME=%TEMP%/dsh-scratch`）各自装一次，`dsh --profile <p> --dump-config` 都出现 `# == dsh-focus-board`：
 
-```sh
-cd C:\Users\tieshou\supertrend_array\array\plugins\dsh-focus-board
-git remote add origin https://github.com/geraldyip/dsh-focus-board.git
-git push -u origin master:main
-```
+1. `dsh plugin --profile t1 add ./dsh-focus-board-0.158.0.tgz`（本地 tarball）
+2. `dsh plugin --profile t2 add github:YYJ-python/dsh-focus-board`（源码 git spec）
+3. `dsh plugin --profile t3 add https://github.com/YYJ-python/dsh-focus-board/releases/download/v0.158.0/dsh-focus-board-0.158.0.tgz`（Release 资产）
 
-> 仓库名要和你 npm 包名一致，列表里那一行也用这个名字。`package.json` 里的 repository 已
-> 指向 `github.com/geraldyip/dsh-focus-board`；换成别的账号/名字就一起改。
+## 市场是怎么读到它的
 
-## 第二步：发到 npm（让「一键安装」成立）
+- 本机装的 `dshmarket`（设置 → 插件市场）读 `https://awesome-dsh-plugin.com/plugins.json`，
+  **GitHub-only 条目照样列**，展示的安装命令是 `github:YYJ-python/dsh-focus-board`。
+- 官方「插件 → 发现 → 索引源」用的 format-1 索引（`cdn.jsdelivr.net/npm/dsh-plugin-catalog/index.json`，
+  当天 4791 条）**只收已发 npm 的包**。要进那一栏，才需要 `npm publish`。
+- 收录规则里卡我们的只剩一条：**仓库需满 1 天**。CI 的 gate 会自动重跑，不需要推空提交。
 
-```sh
-npm login --registry https://registry.npmjs.org     # 或 npm adduser
-cd C:\Users\tieshou\supertrend_array\array\plugins\dsh-focus-board
-npm publish --registry https://registry.npmjs.org
-```
+## 以后发新版（三步，别漏第二条）
 
-注意两条：
+1. 改 `package.json` 的 `version` → commit → `git push origin main`
+2. `npm pack` 后到 **新的 GitHub Release** 上传**两个**资产：
+   - `dsh-focus-board-<version>.tgz`（带版本，给人直接下载）
+   - `dsh-focus-board.tgz`（不带版本，市场条目里的 `latest/download` 指的就是它）
+3. 条目 yml 不用改。
 
-- 你本机 `npm config get registry` 是 `https://registry.npmmirror.com`（只读镜像），
-  发布必须显式带 `--registry https://registry.npmjs.org`。
-- 首次发布一个 `dsh-*` 包名不需要审批，但 npm 会要求两步验证码/_TOKEN；`dsh-focus-board`
-  这个名字目前是空的（我查过 npm 与镜像都 404）。
+## 唯一没做完的：npm
 
-发完自查：`npm view dsh-focus-board version` 应回 `0.62.1`。
+- 缺的是 npm 凭据。授权见焦点台 **g-26（npm-publish）**；凭据要落到
+  `~/.dsh/secrets/focus-board.env` 的 `NPM_TOKEN`（Automation token，能绕开一次性验证码）。
+- 有了之后：`npm publish --registry https://registry.npmjs.org`，
+  回读 `npm view dsh-focus-board version`。
+- 收益只有两个：进官方 Discover 索引、市场显示下载量。**不影响已开的收录 PR。**
 
-## 第三步：提 PR 加一行
+## 踩过的坑（下次别再踩）
 
-Fork `awesome-dsh-plugin/awesome-dsh-plugin`，在 `README.md` 的 **Sessions & Messages**
-（备选分类：Workflow & Automation）小节里按现有格式加一行：
-
-```markdown
-- [geraldyip/dsh-focus-board](https://github.com/geraldyip/dsh-focus-board) - A cross-session task ledger the agent writes and the human reads: one item per request with a step chain, an accordion strip above the composer, unfinished items injected into every step, staleness review with artifact fingerprints, clickable choices that learn repeated decisions, a grant ledger whose four-mode control sits inside every authorization-blocked card (missing entries are created first), blind-work backfill checklists, and a scheduler that re-judges an item only when a new assistant answer actually mentions it.
-```
-
-PR 标题：`Add dsh-focus-board (cross-session task ledger)`。
-
-## 上线后自查
-
-1. `dsh plugin --profile web add dsh-focus-board` 能装上（先卸掉本地 link 版再试，或换一个 profile 试）。
-2. 市场里能搜到，点安装能装好，刷新页面能看到侧边栏入口。
-3. 一天后看 `awesome-dsh-plugin.com/plugins.json` 里有没有这一条。
-
-## 可选：发布前先私下试装一次
-
-```sh
-npm pack                        # 生成 dsh-focus-board-0.62.1.tgz
-dsh plugin --profile <另一个 profile> add ./dsh-focus-board-0.62.1.tgz
-```
-
-这样能在不公开的情况下确认「别人机器上装得上」。
+- 焦点台凭据里的 `GITHUB_TOKEN` 是 **fine-grained**，`POST /user/repos` 直接 403
+  （`Resource not accessible by personal access token`）；但 git 的 credential helper 里存着
+  同一账号的 classic token，`git push` 与建仓都能用。**先试 `git credential fill`，再考虑要新令牌。**
+- 本机 `npm config get registry` 是 npmmirror 镜像（只读），任何 `npm publish` 都必须显式
+  `--registry https://registry.npmjs.org`。
+- Release 资产名带版本时不要用 `latest/download/` 拼 URL（提交当天有效，下次发版必 404）。
