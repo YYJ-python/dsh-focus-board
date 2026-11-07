@@ -1950,6 +1950,20 @@ function doctorScan(board, now = Date.now()) {
     });
   }
 
+  // ⑤ 回滚口径写着 revert 却给了 tag / 分支名：真出事时执行不了（f-511）
+  for (const item of items) {
+    if (item.status !== 'done') continue;
+    const bad = rollbackShaProblem(item.rollback);
+    if (!bad) continue;
+    pushItem('rollback-not-sha', 'item', {
+      id: item.id,
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
+      detail: `${item.id} 的回滚写着 revert ${bad}，那不是 commit sha`,
+      next: '把 rollback 里的 revert 参数换成真正新增这些产物的 commit sha（用 git log --diff-filter=A --oneline -1 -- <文件> 查），或改写成「删文件 + 说明」。',
+    });
+  }
+
   return findings;
 }
 
@@ -1971,6 +1985,33 @@ function conclusionHasEvidence(item) {
   const text = textOf(item && item.conclusion);
   if (!text) return false;
   return CONCLUSION_EVIDENCE_RE.test(text);
+}
+
+/**
+ * f-511：回滚口径要能直接执行，不能只「看着像」。
+ *
+ * 实测：f-182 的 rollback 写的是 `git -C superassets revert --no-edit v2026.11.06.9` ——
+ * 拿一个**tag 名**当 revert 参数（真正该 revert 的是新增脚本那个 commit `a2e8015`）；
+ * 这种文本填进去，doctor 的「有 rollback」判据就放行了，真出事时才发现执行不了。
+ * 判据（只查能机械判定的那类错）：出现 `revert <token>` 时，token 必须是 7–40 位十六进制 sha。
+ */
+const REVERT_SHA_RE = /revert\s+(?:-\S+\s+)*([^\s;&|]+)/g;
+const SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+function rollbackShaProblem(rollbackText) {
+  const text = textOf(rollbackText);
+  if (!text) return '';
+  for (const m of text.matchAll(/revert\s+([^;&|\n]+)/g)) {
+    for (const raw of m[1].split(/\s+/)) {
+      const token = raw.trim();
+      if (!token || token.startsWith('-')) continue; // 选项
+      if (/^\d+$/.test(token)) continue; // -m 1 里的 1
+      if (SHA_RE.test(token)) continue; // 合法 sha
+      if (!/[a-z]/i.test(token)) continue; // 纯符号不管
+      return token; // 形如 v2026.11.06.9 / main 这类 → 报
+    }
+  }
+  return '';
 }
 
 function doctorDirectionFor(board, finding) {
