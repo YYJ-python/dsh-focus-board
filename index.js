@@ -14392,9 +14392,11 @@ function autoReloadIfStale(board, now = Date.now()) {
   try {
     // 单测里不真的拉起重载（那会把宿主进程的插件换掉）：置 FOCUS_BOARD_NO_SPAWN=1 只留痕。
     if (process.env.FOCUS_BOARD_NO_SPAWN === '1') return;
-    const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'scripts', 'reload-plugin.mjs');
+    // f-701：脚本也取**源**目录那份 —— 载入副本旁边的这份 `scripts/` 是 sync 过去的，
+    // 在里面跑会把「磁盘」解析成副本自己（06:53 实测：reload-auto 发了，但没有新 boot、没有 reload-log 条目）。
+    const script = path.join(path.dirname(src.file), 'scripts', 'reload-plugin.mjs');
     const child = spawn(process.execPath, [script, '--apply'], {
-      cwd: path.dirname(fileURLToPath(import.meta.url)),
+      cwd: path.dirname(src.file),
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

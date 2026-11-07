@@ -212,6 +212,12 @@ for (const [reason, sched, actions] of cases) {
   ok(autos.length === 1, '⑤ 比源文件（link: 依赖）→ 副本与源差 2 小时时触发重载', JSON.stringify((after.actions || []).slice(-2)));
   ok(autos[0] && autos[0].source === 'link-dep', '⑤ reload-auto 记下来源是 link-dep', String(autos[0] && autos[0].source));
   ok(autos[0] && autos[0].staleMin === 60, '⑤ staleMin 按源文件算（源比副本新 60 分钟）', String(autos[0] && autos[0].staleMin));
+  // f-701：重载脚本也必须取源目录那份（副本旁边的 scripts/ 会把「磁盘」解析成副本自己）
+  {
+    const raw = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+    ok(/const script = path\.join\(path\.dirname\(src\.file\), 'scripts', 'reload-plugin\.mjs'\)/.test(raw), '⑤ spawn 用源目录的 reload-plugin.mjs');
+    ok(/cwd: path\.dirname\(src\.file\)/.test(raw), '⑤ spawn 的 cwd 也指源目录');
+  }
   fs.rmSync(home, { recursive: true, force: true });
 }
 
