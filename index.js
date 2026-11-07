@@ -3617,12 +3617,39 @@ function enqueueDownstreamRejudge(board, upstream, now) {
   return queued;
 }
 
+/**
+ * 知错就改（d-18 第 6 条）：结论改口必须留痕。
+ * 为什么：旧结论被静默覆盖是最坏的一种「假装没发生」——后人只能看到改后的版本，
+ * 既不知道当初判断错过、也不知道为什么改。所以改口时把旧结论原样追加进 notes
+ * （不删、不覆盖历史），并留一条 `conclusion-corrected` 动作。
+ */
+function recordCorrection(board, item, nextConclusion, now = Date.now()) {
+  const before = textOf(item.conclusion);
+  const after = textOf(nextConclusion);
+  if (!before || !after || before === after) return false;
+  const notes = Array.isArray(item.notes) ? item.notes : [];
+  notes.push({
+    at: now,
+    text: `改口留痕：原结论「${before.slice(0, 300)}」→ 新结论「${after.slice(0, 300)}」`,
+  });
+  item.notes = notes.slice(-MAX_NOTES);
+  logAction(board, 'scheduler', 'conclusion-corrected', {
+    itemId: item.id,
+    before: before.slice(0, 200),
+    after: after.slice(0, 200),
+  });
+  return true;
+}
+
 function closeAction(board, args, now) {
   const item = findItem(board, args.id);
   if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
   item.status = 'done';
   const conclusion = textOf(args.conclusion) || textOf(args.note);
-  if (conclusion) item.conclusion = conclusion.slice(0, 800);
+  if (conclusion) {
+    recordCorrection(board, item, conclusion, now);
+    item.conclusion = conclusion.slice(0, 800);
+  }
   item.next = '';
   const artifact = textOf(args.artifact);
   if (artifact) addArtifact(item, artifact);
@@ -3646,7 +3673,10 @@ function dropAction(board, args, now) {
   item.status = 'dropped';
   item.next = '';
   const reason = textOf(args.note) || textOf(args.conclusion);
-  if (reason) item.conclusion = reason.slice(0, 800);
+  if (reason) {
+    recordCorrection(board, item, reason, now);
+    item.conclusion = reason.slice(0, 800);
+  }
   touch(item);
   enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);
@@ -5851,7 +5881,9 @@ async function itemRoute(req, res) {
     item.next = textOf(body.next) || item.next || '';
   } else if (status === 'done') {
     item.status = 'done';
-    item.conclusion = textOf(body.conclusion) || item.conclusion || '';
+    const next = textOf(body.conclusion) || item.conclusion || '';
+    if (next) recordCorrection(board, item, next, Date.now());
+    item.conclusion = next;
     item.next = '';
   } else if (status === 'review') {
     applyReview(item, Date.now(), body.base);
@@ -5864,7 +5896,9 @@ async function itemRoute(req, res) {
     recordChoice(board, item, chosen, Boolean(body.auto), Date.now(), '在焦点台面板上点选');
   } else if (status === 'drop') {
     item.status = 'dropped';
-    item.conclusion = textOf(body.conclusion) || item.conclusion || '';
+    const next = textOf(body.conclusion) || item.conclusion || '';
+    if (next) recordCorrection(board, item, next, Date.now());
+    item.conclusion = next;
     item.next = '';
   } else if (body.lane !== undefined) {
     // 车道切换：叫停一条机机条目、或把机器卡死的活收回人工。
