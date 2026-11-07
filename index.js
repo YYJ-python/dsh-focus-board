@@ -2613,6 +2613,41 @@ async function ensureDirectionSession(controller, board, dir, probe = sessionSan
   return sessionId;
 }
 
+/**
+ * f-503（望月原话）：「超级焦点所在的对话，其相关的提示词需求具备最高优先级，被提升到最优先去发送；
+ * 如果与 dsh 的设定冲突、在同一个对话里无法被提升最高优先级，那么就单开一个新对话去专门做超级焦点的需求。」
+ *
+ * 现状（改之前）：超级焦点在队列里是 rank 0、零等待，**投递仍然走它所在的会话** ——
+ * 那条会话里如果正压着人的若干轮（宿主每条会话一个队列，插件没有插队的接口），
+ * 超级焦点的提示词就排在人后面，等于只在「排队顺序」上最高、不在「发送时刻」上最高。
+ *
+ * 所以这里给超级焦点留一条**专用会话**（第一次用时创建，之后复用）：它不和任何人抢队列，
+ * 进来的提示词几乎立刻被执行。会话 id 记在 `board.sched.superSessionId`，人/机都能看见这条会话。
+ */
+async function ensureSuperSession(controller, board, item) {
+  if (!controller || typeof controller.create !== 'function') throw new Error('宿主没有 sessionController.create');
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const existing = textOf(sched.superSessionId);
+  if (existing && !isBadSandboxMode(sessionSandboxMode(existing))) return existing;
+  // 工作空间：跟这条超级焦点所属方向一致（没有方向就用条目会话的 cwd，再没有就当前进程目录）。
+  const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item && item.directionId));
+  const wanted = dir ? directionWorkspace(dir) : process.cwd();
+  const created = await controller.create({ cwd: wanted });
+  const sessionId = textOf(created && created.sessionId);
+  if (!sessionId) throw new Error('宿主没能建出超级焦点会话');
+  markMachineSession(sessionId, { origin: 'super', directionId: textOf(item && item.directionId) });
+  board.sched = {
+    ...sched,
+    superSessionId: sessionId,
+    superSessionAt: Date.now(),
+    superSessionCwd: wanted,
+  };
+  saveBoard(board);
+  logAction(board, 'machine', 'super-session-created', { sessionId, cwd: wanted, from: existing || '' });
+  saveBoard(board);
+  return sessionId;
+}
+
 /** 跑掉队首那条「该由主机执行」的大方向。一次只跑一条。 */
 /**
  * DSH 自带「自动化任务」（宿主服务 ctx.schedule）：durable、重启不丢、有投递历史，
@@ -3660,6 +3695,57 @@ async function relabelMachineSessions(controller) {
   return { labeled: Object.keys(labels).length, skipped: skipped.length };
 }
 
+/**
+ * 望月 2026-11-07（f-503）：超级焦点的提示词要「最优先送达」。
+ *
+ * 同一个对话里做不到插队 —— 宿主的投递契约写得很死：到期投递只能在「当前这一轮跑完之后」
+ * 作为普通追加消息进来，agent 永不打断正在跑的回合（@deepseek-ai/dsh-schedule README：
+ * "Due reminders appear as ordinary follow-up messages after the conversation becomes idle;
+ * the agent never interrupts a running turn."）。实测也印证：f-497 在 session-99393c83 里
+ * 每 3 分钟派一次，但它前面还排着 f-470 / f-476 / f-478 的旧「自动推进」（2026-11-07
+ * 17:05–17:09 的会话尾部），一条没过期的旧投递就要占掉一整轮。
+ *
+ * 所以超级焦点**单开一条专用对话**：里面只放它自己的提示词，永远排在自己那条队列的最前面。
+ * 会话跟着 superFocus.id 走 —— 换了超级焦点就另开一条，旧的留着不影响谁。
+ * 条目本身也一并挪过去（扫描是按 item.sessionId 找回答的，不挪 = 它在新会话里说什么都没人认）。
+ */
+async function ensureSuperFocusSession(controller, board, item, now = Date.now()) {
+  const itemId = textOf(item && item.id);
+  const state = board && board.superFocus && typeof board.superFocus === 'object' ? board.superFocus : {};
+  const pinned = state.session && typeof state.session === 'object' ? state.session : {};
+  const existing = textOf(pinned.sessionId);
+  if (existing && textOf(pinned.itemId) === itemId && sessionFresh(existing, now).ok) {
+    return { sessionId: existing, created: false };
+  }
+  const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item && item.directionId));
+  const wanted = textOf(item && item.sessionCwd) || (dir ? directionWorkspace(dir) : '');
+  let created;
+  try {
+    created = await controller.create(wanted ? { cwd: wanted } : {});
+  } catch (error) {
+    throw new Error(`建超焦会话失败：${String((error && error.message) || error)}`);
+  }
+  const sessionId = textOf(created && created.sessionId);
+  if (!sessionId) throw new Error('宿主没能建出超焦专用会话');
+  markMachineSession(sessionId, { origin: 'super', itemId });
+  const settled = loadBoard();
+  const moved = rehomeDeadSession(settled, item, sessionId, '超级焦点单开专用对话（同对话内无法插队）', now);
+  if (moved) {
+    settled.superFocus = {
+      ...(settled.superFocus && typeof settled.superFocus === 'object' ? settled.superFocus : {}),
+      session: { itemId, sessionId, at: now },
+    };
+    saveBoard(settled);
+    logAction(loadBoard(), 'scheduler', 'super-session', { itemId, from: moved.from, to: sessionId });
+  }
+  try {
+    await labelMachineSession(controller, sessionId, `★ 超焦 · ${itemId} ${String(textOf(item && item.title)).slice(0, 50)}`);
+  } catch {
+    /* 命名失败不影响投递 */
+  }
+  return { sessionId, created: true, from: moved ? moved.from : '' };
+}
+
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
@@ -3672,7 +3758,20 @@ async function hostDispatch() {
     const cfg = schedCfg(board);
     // 先跑大方向那一轮（它负责派活），再跑机机（它负责把派出来的活推下去）。
     // rejudge 也归宿主：以前只有客户端执行器认它，浏览器不在线时它会一直躺在队列里（f-6 的 j-126 就是这样）。
+    // f-503：超级焦点的 job 抢在所有人前面 —— 大方向轮、其它机机活都得给它让路。
+    // 以前这里按 kind 取（direction → auto → rejudge），于是一条 rank=0 的超焦 job
+    // 会被排在后面的大方向 job 直接跳过；现在先认超焦，再走原来的顺序。
+    const superFocusId = textOf(board.superFocus && board.superFocus.id);
+    const superJob = superFocusId
+      ? cfg.jobs.find(
+          (entry) =>
+            textOf(entry.itemId) === superFocusId &&
+            (entry.kind === 'auto' || entry.kind === 'rejudge' || entry.kind === 'send') &&
+            (!entry.executor || entry.executor === 'host'),
+        )
+      : null;
     const job =
+      superJob ||
       cfg.jobs.find((entry) => entry.kind === 'direction' && entry.executor === 'host') ||
       cfg.jobs.find((entry) => entry.kind === 'auto' && (!entry.executor || entry.executor === 'host')) ||
       cfg.jobs.find((entry) => entry.kind === 'rejudge' && (!entry.executor || entry.executor === 'host')) ||
@@ -3780,9 +3879,31 @@ async function hostDispatch() {
         return { ok: true, ran: false };
       }
       const text = resumePromptOf(freshItem);
+      // f-503：超级焦点不跟人的会话排队 —— 直接投到专用会话（第一次用时创建）。
+      // 先判它，再决定要不要走「会话健康检查换会话」，否则刚换到的专用会话会被换回去。
+      const superId = textOf(board.superFocus && board.superFocus.id);
+      const isSuperTarget = Boolean(superId) && freshItem.id === superId;
+      if (isSuperTarget) {
+        try {
+          const superSid = await ensureSuperSession(controller, loadBoard(), freshItem);
+          if (superSid && superSid !== sessionId) {
+            logAction(loadBoard(), 'scheduler', 'super-session-routed', {
+              itemId: freshItem.id,
+              from: sessionId,
+              to: superSid,
+            });
+            sessionId = superSid;
+          }
+        } catch (error) {
+          logAction(loadBoard(), 'scheduler', 'super-session-fallback', {
+            itemId: freshItem.id,
+            reason: String((error && (error.message || error.code)) || error).slice(0, 160),
+          });
+        }
+      }
       // f-130：投递只认 sessionId，不认它还能不能产出回答。派之前先判一次会话健康：
       // 真死会话（6 小时没回答 + 文件也不长）才换到这条大方向自己的活会话，其余照发。
-      if (sessionId) {
+      if (sessionId && !isSuperTarget) {
         const plan = await autoTargetSession(controller, board, item, sessionId);
         if (plan.skipped) {
           schedReport(job.id, 'skipped', plan.skipped);
