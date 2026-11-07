@@ -461,21 +461,51 @@ function main() {
     );
   }
   // f-640：blocked 条目的恢复判据没人复查 —— 车道会静默停摆（实测 open 1 / blocked 10）。
-  // 这里点出「现在就能机器复查」的条数，并指向可读清单；判据实现复用 blocked-audit.mjs。
+  // f-648：**必须分三桶**。上一版把 machine-check 与「已到点」糊成一句「恢复判据满足或已到点」，
+  // 把「等 7 小时的事」写成了「现在能动」（实测 6/10 里 4 条其实未到点）。
+  // 判据实现复用 blocked-audit.mjs 的 classifyRecovery，不在这里另写一套。
   {
     const blockedItems = items.filter((it) => it && it.status === 'blocked');
-    const recheckable = [];
+    const immediate = [];
+    const waiting = [];
+    const others = { human: 0, unknown: 0 };
     for (const it of blockedItems) {
       const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
       const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
       const rc = classifyRecovery(text, stall, new Date(now));
-      if (rc.kinds.includes('machine-check') || rc.duePassed === true) recheckable.push(it.id);
+      if (rc.unknownNote) {
+        /* 保留给未来的扩展字段 */
+      }
+      // 未到点的排进「等时间点」——哪怕它也有 machine-check 判据，现在也跑不了。
+      if (rc.dueAt && rc.duePassed !== true) {
+        waiting.push({ id: it.id, dueAt: Number(new Date(rc.dueAt).getTime() || 0), dueLocal: rc.dueLocal || '' });
+        continue;
+      }
+      if (rc.kinds.includes('machine-check') || rc.duePassed === true) {
+        immediate.push(it.id);
+        continue;
+      }
+      if (rc.kinds.includes('human')) others.human += 1;
+      else others.unknown += 1;
     }
     if (blockedItems.length) {
-      const head = recheckable.slice(0, 6).join('、') + (recheckable.length > 6 ? ' …' : '');
+      waiting.sort((a, b) => a.dueAt - b.dueAt);
+      const nowMs = Date.now();
+      const parts = [];
+      parts.push(
+        `可立即复查 ${immediate.length} 条${immediate.length ? `（${immediate.slice(0, 6).join('、')}${immediate.length > 6 ? ' …' : ''}）` : ''}`,
+      );
+      parts.push(
+        `等时间点 ${waiting.length} 条${waiting.length ? `（${waiting.slice(0, 4).map((w) => `${w.id} ${w.dueLocal}`).join('、')}${waiting.length > 4 ? ' …' : ''}）` : ''}`,
+      );
+      if (waiting.length) {
+        const mins = Math.max(0, Math.round((waiting[0].dueAt - nowMs) / 60000));
+        parts.push(`最近一个 ${waiting[0].dueLocal} 还有 ${mins} 分钟`);
+      }
+      parts.push(`等人 ${others.human} 条${others.unknown ? ` · 条件不明 ${others.unknown} 条（blocked 却没写可判定条件）` : ''}`);
       lines.push(
-        `blocked 可复查 ${recheckable.length}/${blockedItems.length} 条（恢复判据满足或已到点）：${head || '无'}` +
-          ' —— 清单跑 `node scripts/blocked-audit.mjs`；车道停摆时先解这些，别再加派发',
+        `blocked 复查 ${blockedItems.length} 条 = ${parts.join(' · ')}` +
+          ' —— 清单跑 `node scripts/blocked-audit.mjs`；「可立即复查」要跑命令，别把「等时间点」当成现在能动',
       );
     }
   }
