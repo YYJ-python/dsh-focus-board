@@ -3847,8 +3847,18 @@ function updateAction(board, args, now) {
   if (args.rollback !== undefined) item.rollback = textOf(args.rollback).slice(0, 300);
   if (textOf(args.kind)) item.kind = normalizeKind(args.kind);
   if (textOf(args.stall)) {
+    // f-403：换 stall 文案不能把「停住的时刻」冲掉。原来 args.stall 直接整体替换 stall 对象，
+    // 只要队友用 `focus update stall=machine` 补一句说明，`at` 就丢了、又被重新打成 now ——
+    // 「卡了 50 小时」的条目会瞬间变成「刚卡 0.4 小时」，stalled-too-long 就永远抓不到它。
+    const prevAt = item.stall && typeof item.stall === 'object' ? Number(item.stall.at || 0) : 0;
+    const wasBlocked = item.status === 'blocked';
     const stall = normalizeStall(args.stall, args.stallNote);
-    if (stall !== undefined) item.stall = stall;
+    if (stall !== undefined) {
+      item.stall = stall && typeof stall === 'object' ? stall : stall;
+      if (wasBlocked && prevAt && stall && typeof stall === 'object' && !Number(stall.at || 0)) {
+        item.stall = { ...stall, at: prevAt };
+      }
+    }
   }
   // f-333：停住的时刻单独记（`stall.at`）。不能拿 updatedAt 当代理 —— 条目停住之后
   // 任何一次 note 更新都会把它推后，于是「blockedAt < 本次启动时刻」永远不成立，

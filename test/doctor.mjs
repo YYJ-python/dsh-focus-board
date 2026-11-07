@@ -73,11 +73,11 @@ const copy = new URL(`./index-doctor-${Date.now()}.mjs`, tmp);
 fs.writeFileSync(
   copy,
   `${fs.readFileSync(src, 'utf8')}
-export { doctorScan as __scan, doctorApply as __apply, loadBoard as __load, saveBoard as __save, loadGrants as __grants };
+export { doctorScan as __scan, doctorApply as __apply, loadBoard as __load, saveBoard as __save, loadGrants as __grants, updateAction as __update };
 `,
   'utf8',
 );
-const { __scan, __apply, __load, __save } = await import(copy.href);
+const { __scan, __apply, __load, __save, __update } = await import(copy.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -185,6 +185,13 @@ const afterClose = __load();
 const rerun = __apply(afterClose, __scan(afterClose, NOW + 62 * 1000), NOW + 62 * 1000, { apply: true });
 ok(rerun.opened.length === 0, '自检条目收尾后，同题 3 天内不再重开');
 ok(rerun.skipped.some((row) => /3 天内已处置过/.test(String(row.why))), '跳过理由写清「已处置过」而不是「已在办」');
+
+// f-403：给 blocked 条目补一句 stall 说明，不能把「停住的时刻」冲掉（否则 50 小时会显示成 0.4 小时）
+const stallBefore = __load().items.find((i) => i.id === 'f-11').stall.at;
+__update(__load(), { id: 'f-11', stall: 'machine', stallNote: '换个说法' }, NOW + 120 * 1000);
+const stallAfter = __load().items.find((i) => i.id === 'f-11').stall;
+ok(stallAfter.at === stallBefore, '更新 stall 文案保留原 stall.at（不被重打成 now）');
+ok(/换个说法/.test(String(stallAfter.note)), '说明文字确实更新了');
 
 // ④ 修完之后再扫，fix 类问题不该再出现
 const board4 = __load();
