@@ -718,11 +718,13 @@ function normalizeSuperFocus(board, now = Date.now()) {
   // 人指定的那条还开着 → 原样不动（机器不许换）
   // f-556：机器自己的选择要能被自己纠偏 —— 机器选中的条目一旦变成 blocked，就重新挑一条能推的；
   // 否则 ★ 会永远挂在一个不会被派发的条目上（实测：f-229 被机器选了之后就再没挪过）。
+  // f-575：纠偏口径与「选」同源 —— 机器选的条目一旦变成「等人/等授权」（machineCanAdvance=false），
+  // 同样重新挑。教训：只改 pick 不改 keep，选出来的结果会被旧保留规则原样消化掉（f-556 已踩过一次）。
   const keep =
     item &&
-    ((current.by === 'human' && OPEN_STATUSES.has(item.status)) ||
-      item.status === 'open' ||
-      item.status === 'doing');
+    (current.by === 'human'
+      ? OPEN_STATUSES.has(item.status)
+      : (item.status === 'open' || item.status === 'doing') && machineCanAdvance(item));
   if (keep) return { ...current, auto: current.by !== 'human' };
   const next = pickSuperFocus(board, now);
   if (!next) {

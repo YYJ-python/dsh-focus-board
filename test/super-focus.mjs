@@ -144,6 +144,23 @@ ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3�
   ok(/都在等人|等授权/.test(picked11.reason || ''), 'reason 写明「剩下的都在等人/等授权」', picked11.reason);
 }
 
+// ④e f-575：机器选的条目变成「等人/等授权」时，也要被纠偏（与 pick 同口径）
+{
+  const b12 = m.__load();
+  b12.superFocus = { id: 'f-2', by: 'machine', at: NOW, auto: true, reason: '机器自选' };
+  b12.items.find((i) => i.id === 'f-2').stall = { owner: 'human', note: '等望月填凭据' };
+  const re12 = m.__norm(b12, NOW);
+  ok(re12 && re12.id !== 'f-2', `机器选的「等人」条目会被换掉（实得 ${re12 && re12.id}）`);
+  ok(re12 && re12.by === 'machine', '换掉之后仍是机器自选');
+}
+// ④f 口径同源：keep 判据必须复用 machineCanAdvance（否则选与保又会分叉）
+{
+  const srcText = fs.readFileSync(src, 'utf8');
+  ok(/function machineCanAdvance\(item\)/.test(srcText), 'machineCanAdvance 存在');
+  ok(/const advanceable = tier\.filter\(machineCanAdvance\);/.test(srcText), 'pick 用它过滤');
+  ok(/\(item\.status === 'open' \|\| item\.status === 'doing'\) && machineCanAdvance\(item\)/.test(srcText), 'keep 也用它（同一口径）');
+}
+
 // ⑤ 交还机器
 const b4 = m.__load();
 m.__set(b4, 'f-3', NOW);
