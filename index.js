@@ -1664,7 +1664,27 @@ function doctorScan(board, now = Date.now()) {
     }
   }
 
-  // ④ 机机条目收尾了没留产物：结论不可核对，等于没收尾
+  // ⑤ 高风险动作收尾了却没有结构化回滚口径（f-402）：
+  //    判据是「出事时能不能一条命令退回」，所以只看 `rollback` 字段，不看 conclusion 散文里有没有
+  //    写「可回滚」—— 那正是这条要治的毛病。确实不可回滚的，也要显式写「不可回滚 + 为什么 + 备份在哪」。
+  const HIGH_RISK_GRANTS = new Set(['deploy', 'db-write-prod', 'db-migrate-prod', 'merge', 'release-tag', 'git-push']);
+  const HIGH_RISK_TEXT = /部署|生产库写|生产写|迁移|合并|打\s*tag|发版|上线/;
+  for (const item of items) {
+    if (item.status !== 'done') continue;
+    if (textOf(item.rollback)) continue;
+    if (now - Number(item.updatedAt || 0) > 14 * 86400000) continue;
+    const blob = `${textOf(item.next)} ${textOf(item.conclusion)} ${(Array.isArray(item.artifacts) ? item.artifacts : []).join(' ')}`;
+    if (!HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) && !HIGH_RISK_TEXT.test(blob)) continue;
+    pushItem('high-risk-done-no-rollback', 'item', {
+      id: item.id,
+      itemId: item.id,
+      directionId: textOf(item.directionId) || '',
+      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」是高风险收尾，但没有结构化回滚口径`,
+      next: `给 ${item.id} 补 rollback（一条能直接执行的命令，如 \`git revert -m 1 <sha>\` / \`DROP TABLE backup.x\`）；确实不可一条命令回滚，就写「不可回滚：原因 + 备份在哪 + 恢复步骤」，不要只在 conclusion 里写「可回滚」。`,
+    });
+  }
+
+
   for (const item of items) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
     if ((Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact)) continue;
@@ -3627,6 +3647,9 @@ function openAction(board, args, sessionId, now) {
     notes: [],
     next: textOf(args.next).slice(0, 400),
     artifacts: [],
+    // 回滚口径（f-402）：一条能直接执行的命令/口径。高风险动作收尾必须有它，
+    // 没有就明确写「不可回滚 + 为什么」—— 不许只在 conclusion 散文里提一句「可回滚」。
+    rollback: textOf(args.rollback).slice(0, 300),
     plan: normalizePlan(args.plan),
     links: [],
     kind: normalizeKind(args.kind),
@@ -3713,6 +3736,8 @@ function updateAction(board, args, now) {
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
   // 题类可以显式给（同类题跨标题时用）；不给就按标题前 12 字 + 选项 id 自动归（见 choiceClassOf）。
   if (textOf(args.choiceClass)) item.choiceClass = textOf(args.choiceClass).slice(0, 48);
+  // 回滚口径（f-402）：一条能直接执行的命令；显式传空串表示「清掉这条记录」。
+  if (args.rollback !== undefined) item.rollback = textOf(args.rollback).slice(0, 300);
   if (textOf(args.kind)) item.kind = normalizeKind(args.kind);
   if (textOf(args.stall)) {
     const stall = normalizeStall(args.stall, args.stallNote);
@@ -3844,6 +3869,8 @@ function closeAction(board, args, now) {
   item.next = '';
   const artifact = textOf(args.artifact);
   if (artifact) addArtifact(item, artifact);
+  // 回滚口径（f-402）：收尾时可以补写；高风险动作没有就写「不可回滚 + 为什么」。
+  if (args.rollback !== undefined) item.rollback = textOf(args.rollback).slice(0, 300);
   touch(item);
   const woken = enqueueDownstreamRejudge(board, item, now);
   saveBoard(board);

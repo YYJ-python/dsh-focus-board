@@ -29,6 +29,10 @@ const board = {
     { id: 'f-6', title: '同一方向里受阻的活', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - DAY, stall: { owner: 'machine', note: '等数据' }, next: '等数据', links: [], plan: [] },
     // f-372：doctor 落的条目没带 directionId 时就是这样 —— 空方向 = 没人派活
     { id: 'f-7', title: '没有大方向的机机条目', status: 'open', lane: 'auto', directionId: '', createdAt: NOW - DAY, updatedAt: NOW - DAY, links: [], plan: [] },
+    // f-402：高风险动作收尾了但没有结构化回滚口径
+    { id: 'f-8', title: '部署上线了但没写回滚', status: 'done', lane: 'auto', directionId: 'd-1', grantCategory: 'deploy', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '已部署到生产并回读 200', artifacts: ['docs/deploy.md'], links: [], plan: [] },
+    { id: 'f-9', title: '部署上线且写了一条回滚命令', status: 'done', lane: 'auto', directionId: 'd-1', grantCategory: 'deploy', rollback: 'git revert -m 1 abc1234', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '已部署到生产', artifacts: ['docs/deploy.md'], links: [], plan: [] },
+    { id: 'f-10', title: '整理了一份文档', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '整理完成，见 docs/x.md', artifacts: ['docs/x.md'], links: [], plan: [] },
   ],
   directions: [
     { id: 'd-1', title: '方向一', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
@@ -104,6 +108,11 @@ ok(silent.includes('d-6'), '建了 3 小时还没跑的方向要报');
 
 // f-372：没有大方向的机机条目 = 没人派活，要被抓到并补挂
 ok(findings.some((row) => row.kind === 'auto-item-orphan' && row.id === 'f-7'), '抓到没有大方向的机机条目');
+
+// f-402：高风险收尾必须有结构化回滚口径
+ok(findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-8'), '高风险收尾没写 rollback → 报出');
+ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-9'), '写了 rollback → 不报');
+ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-10'), '非高风险收尾 → 不报');
 
 // ① dry-run 不许改内存
 const dry = __apply(live, findings, NOW, { apply: false });
