@@ -14069,7 +14069,10 @@ function schedTick(now = Date.now()) {
           logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle, super: isSuperItem });
         } else if (decision.switchRoute) {
           const switchGapMs = backoffOf(item, idle);
-          runs[item.id] = { ...(runs[item.id] || run), autoIdle: 0, autoNextAt: now + switchGapMs };
+          // f-565：换路子**不清零 idle** —— 以前这里写 autoIdle: 0，于是「换路子 → 重派 →
+          // 只写 note 又算空转」把 idle 打回 1，实测 f-541 在 1→2→3→1→2→3 之间打转 12 轮，
+          // 退避永远升不到 4 以上。卡住计数要跨「换路子」保留，只有实质进展（f-563 的 substantive）才归零。
+          runs[item.id] = { ...(runs[item.id] || run), autoIdle: Math.max(Number(run.autoIdle || 0), idle), autoNextAt: now + switchGapMs };
           item.next = `换一条路子：换通道 / 换会话 / 换参数（超焦不许因空转被停；同一路子再推一轮没意义）`;
           item.updatedAt = now;
           logAction(board, 'scheduler', 'super-idle-switch', {
