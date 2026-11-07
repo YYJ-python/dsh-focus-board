@@ -55,7 +55,13 @@ const item = () => ({
 const makeBoard = () => ({
   version: 1,
   seq: 10,
-  items: [item()],
+  // f-559：机器会自己挑一条 ★ 超焦（优先人的 open），而 ★ 的间隔是 10 秒 —— 用它来验
+  // 「快车道 3 分钟」会把结论污染成 10s。这里放一条人的 open 条目把 ★ 占住，
+  // 让本用例只验「机机 fast 条目的间隔」（这正是文件头写的意图）。
+  items: [
+    item(),
+    { id: 'f-human', title: '人的条目（占住超焦）', status: 'open', lane: 'human', createdAt: NOW - MIN, updatedAt: NOW - 1000 },
+  ],
   directions: [],
   actions: [],
   sched: {
@@ -83,10 +89,13 @@ ok(autoJobs().length === 1, '第一轮排出机机任务', `实际 ${autoJobs().
 const nextAt = Number((readBoard().sched.runs['f-9'] || {}).autoNextAt || 0);
 ok(nextAt - NOW === 3 * MIN, '下一轮排在 3 分钟后（不是 30 秒）', `实际 ${Math.round((nextAt - NOW) / 1000)}s`);
 
-// 模拟这一轮被派出去（清空队列）；同时条目被 agent 改写过 —— 这是线上「1 分钟两轮」的真实形状。
+// 模拟这一轮被派出去（清空队列）；同时条目真被 agent 推进过（plan 步骤变了）——
+// f-563 之后「只写 note / 只刷 updatedAt」不算进展，会被判空转并退避，所以要验快车道间隔
+// 必须用实质进展（plan 状态变化），否则测的是退避而不是间隔。
 const dispatched = readBoard();
 dispatched.sched.jobs = [];
 dispatched.items[0].updatedAt = NOW + 30 * 1000;
+dispatched.items[0].plan = [{ title: '第一步', state: 'done' }];
 writeBoard(dispatched);
 
 // 第 2 轮（61 秒后）：条目有改写也不再排，间隔没到
