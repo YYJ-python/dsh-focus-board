@@ -10458,6 +10458,8 @@ function normalizeDirections(raw) {
       // 下一轮 loadBoard 就被抹掉 —— 面板永远显示「没跑过」，autotune 也永远看不到它。
       nativeDeliveredAt: Number(entry.nativeDeliveredAt || 0),
       nativeNextAt: Number(entry.nativeNextAt || 0),
+      // f-339：上次自适应调节奏的时刻（30 分钟滞后用）。不进白名单就会被读盘抹掉（l-395）。
+      tunedAt: Number(entry.tunedAt || 0),
       // 退役 / 候选一律不启用：只信 enabled 会被旧账本里的 true 顶回来，出现「已退役却在跑」。
       enabled: entry.enabled !== false && status !== 'proposed' && status !== 'retired',
       schedule: normalizeDirectionSchedule(entry.schedule),
@@ -11747,6 +11749,8 @@ function runsWithinHour(run, now) {
  * base 只记一次（dir.baseIntervalMin），所以「被人手动改过节奏」不会被这条逻辑吃掉：
  * 改了 intervalMin 就等于换了新基准。每次调整都记 action `direction-autotune`，可回看。
  */
+const TUNE_MIN_GAP_MS = 30 * 60 * 1000;
+
 function directionAutoTune(board, now = Date.now()) {
   const cfg = board.sched && typeof board.sched === 'object' ? board.sched : {};
   const queued = Array.isArray(cfg.jobs) ? cfg.jobs.length : 0;
@@ -11766,15 +11770,15 @@ function directionAutoTune(board, now = Date.now()) {
     if (dir.schedule.type !== 'interval') continue;
     const base = Math.max(30, Math.min(240, Number(dir.baseIntervalMin || dir.schedule.intervalMin) || 60));
     dir.baseIntervalMin = base;
-    // f-337：原生任务驱动的方向 lastRunAt 永远是 0（投递回写只写 nativeDeliveredAt），
-    // 只看 lastRunAt 会让「空闲 3h+ 放松」对它们永不成立。取三者中最新的一个。
-    const lastRunEntry = Array.isArray(dir.runs) && dir.runs.length ? dir.runs[dir.runs.length - 1] : null;
-    const lastRun = Math.max(
-      Number(dir.lastRunAt || 0),
-      Number(dir.nativeDeliveredAt || 0),
-      Number((lastRunEntry && lastRunEntry.at) || 0),
-    );
-    const idleHours = lastRun ? (now - lastRun) / 3600000 : 0;
+    // f-339：idle 看「最近一次产出」（该方向名下条目的 createdAt/updatedAt），不看「最近一次跑」。
+    // 原生任务每 30–60 分钟都会唤醒一次并刷新 lastRun/nativeDeliveredAt —— 按那些字段算，
+    // 一个每轮都无事可做的方向永远「不闲」，「空闲 3h+ 放松」这一档永不触发（实测 d-16）。
+    let lastProduced = Number(dir.createdAt || 0);
+    for (const item of Array.isArray(board.items) ? board.items : []) {
+      if (textOf(item.directionId) !== dir.id) continue;
+      lastProduced = Math.max(lastProduced, Number(item.createdAt || 0), Number(item.updatedAt || 0));
+    }
+    const idleHours = lastProduced ? (now - lastProduced) / 3600000 : 0;
     let target = base;
     if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));
     else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);
@@ -11784,8 +11788,13 @@ function directionAutoTune(board, now = Date.now()) {
     // 日志里就永远是 from==to（30→30），「调了还是没调」从日志上看不出来。
     const before = Number(dir.schedule.intervalMin) || 0;
     if (target === before) continue;
+    // f-339：同一条方向 30 分钟内只调一次。open/doing 在阈值 3 附近抖动时，
+    // 原来每 tick 都能调：05:23:46 60→30、05:24:46 又 30→60，每次都触发一次原生任务重排。
+    if (Number(dir.tunedAt || 0) && now - Number(dir.tunedAt || 0) < TUNE_MIN_GAP_MS) continue;
+    dir.tunedAt = now;
     if (raw) {
       raw.schedule = { ...(raw.schedule || {}), intervalMin: target };
+      raw.tunedAt = now;
       raw.updatedAt = now;
     }
     dir.schedule = { ...dir.schedule, intervalMin: target };

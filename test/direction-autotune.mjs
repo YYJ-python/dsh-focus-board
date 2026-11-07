@@ -47,8 +47,8 @@ const seed = (jobs, dirOver = {}, items = []) =>
         enabled: true,
         cwd: process.cwd(),
         lastRunAt: T0,
-        ...dirOver,
         schedule: { type: 'interval', intervalMin: 60 },
+        ...dirOver,
       },
     ],
     sched: { jobs, runs: {}, seq: 0, lastTick: T0, autoAt: T0, scanAt: T0 },
@@ -93,9 +93,9 @@ ok(tunes().length === 1, '第二轮不再重复写', `实际 ${tunes().length} �
 // 4) 从没写过 from==to 的记录（这就是 f-194 的根因形态）
 ok(tunes().every((row) => row.from !== row.to), '日志里没有 from==to 的噪音记录');
 
-// 5) f-337：原生驱动 —— lastRunAt=0，但 nativeDeliveredAt=4h 前 → 空闲放松到 120
+// 5) f-337：原生驱动 —— lastRunAt=0，但方向 4h 前就建好、一直没有产出 → 空闲放松到 120
 const H = 3600000;
-seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H });
+seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H, createdAt: T0 - 4 * H });
 board = __load();
 __tune(board, T0);
 __save(board);
@@ -130,15 +130,16 @@ ok(
   'normalize 保留 nativeDeliveredAt/nativeNextAt',
 );
 
-// 9) f-337：blocked 不算积压 —— 10 条 blocked + 原生 4h 空闲，仍然放松到 120
+// 9) f-337：blocked 不算积压 —— 10 条 blocked（4h 没动）+ 方向 4h 无产出，仍然放松到 120
 const blockedItems = Array.from({ length: 10 }, (_, i) => ({
   id: `f-b${i}`,
   lane: 'auto',
   status: 'blocked',
   directionId: 'd-1',
-  updatedAt: T0,
+  createdAt: T0 - 4 * H,
+  updatedAt: T0 - 4 * H,
 }));
-seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H }, blockedItems);
+seed([], { lastRunAt: 0, nativeDeliveredAt: T0 - 4 * H, createdAt: T0 - 4 * H }, blockedItems);
 board = __load();
 __tune(board, T0);
 __save(board);
@@ -159,6 +160,52 @@ __tune(board, T0);
 __save(board);
 rows = tunes();
 ok(rows.some((row) => row.to === 30), '3 条 doing 仍算积压（收紧到 30）');
+
+// 11) f-339：每 30 分钟都在跑（lastRunAt/nativeDeliveredAt 都是刚刚），但 3h 没有新产出 → 仍放松
+const oldItem = { id: 'f-old', directionId: 'd-1', status: 'done', createdAt: T0 - 4 * H, updatedAt: T0 - 4 * H };
+seed([], { lastRunAt: T0, nativeDeliveredAt: T0 }, [oldItem]);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(
+  rows.some((row) => row.to === 120 && row.why === '空闲 3h+，放松'),
+  '每轮都在跑但 3h 无产出 → 仍放松到 120',
+  JSON.stringify(rows),
+);
+
+// 12) 有产出（1h 前更新过）→ 回到 base
+const freshItem = { id: 'f-new', directionId: 'd-1', status: 'done', createdAt: T0 - 2 * H, updatedAt: T0 - 1 * H };
+seed([], { lastRunAt: T0, baseIntervalMin: 60, schedule: { type: 'interval', intervalMin: 120 } }, [freshItem]);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 60 && row.why === '回到基准'), '有产出 → 从 120 回到 base 60', JSON.stringify(rows));
+
+// 13) f-339 滞后：1 分钟内 openAuto 2→3，只允许调一次
+const twoDoing = Array.from({ length: 2 }, (_, i) => ({
+  id: `f-x${i}`,
+  lane: 'auto',
+  status: 'doing',
+  directionId: 'd-1',
+  createdAt: T0,
+  updatedAt: T0,
+}));
+seed([], { lastRunAt: T0, baseIntervalMin: 60, schedule: { type: 'interval', intervalMin: 30 } }, twoDoing);
+board = __load();
+__tune(board, T0);
+__save(board);
+const afterFirst = tunes().length;
+board = __load();
+board.items.push({ id: 'f-x2', lane: 'auto', status: 'doing', directionId: 'd-1', createdAt: T0, updatedAt: T0 });
+__tune(board, T0 + 60 * 1000);
+__save(board);
+ok(
+  afterFirst === 1 && tunes().length === 1,
+  '1 分钟内 openAuto 2→3 只调一次（不翻烧饼）',
+  `first=${afterFirst} total=${tunes().length}`,
+);
 
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
