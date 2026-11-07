@@ -12950,6 +12950,11 @@ function mergeSchedFromDisk(local) {
     superSessionId: textOf(local.superSessionId),
     superSessionAt: Number(local.superSessionAt || 0),
     superSessionCwd: textOf(local.superSessionCwd),
+    // f-629：轮换下来的旧超焦会话（superRetired）也在这个坑里 —— 同一类坑第三次了。
+    // ensureSuperSession 建完会话写盘时，tick 手里还是「建会话之前」的快照，收尾整份覆盖就把它抹掉
+    // （真机证据：23:11:56 有 super-session-rotated 留痕，sched.superRetired 却是 null）。
+    // 与 seen / machineSent 同口径：只增不减，同 id 去重，留最近 5 条。
+    superRetired: Array.isArray(local.superRetired) ? [...local.superRetired] : [],
   };
   let disk = null;
   try {
@@ -12993,6 +12998,10 @@ function mergeSchedFromDisk(local) {
     out.superSessionAt = diskSuperAt;
     out.superSessionCwd = textOf(sched.superSessionCwd) || out.superSessionCwd;
   }
+
+  // f-629：superRetired 只增不减（盘上 + 内存并集，去重，留最近 5 条）—— 轮换记录不许被旧快照抹掉。
+  const diskRetired = Array.isArray(sched.superRetired) ? sched.superRetired : [];
+  out.superRetired = [...new Set([...out.superRetired, ...diskRetired].filter(Boolean))].slice(-5);
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
@@ -14469,6 +14478,8 @@ function schedTick(now = Date.now()) {
       superSessionId: merged.superSessionId || '',
       superSessionAt: merged.superSessionAt || 0,
       superSessionCwd: merged.superSessionCwd || '',
+      // f-629：轮换记录显式带过去（live 打底也会保留，但写明白，免得下次重构又漏）。
+      superRetired: Array.isArray(merged.superRetired) ? merged.superRetired : [],
       unmatched: Array.isArray(live.unmatched) ? live.unmatched : [],
       discoverCursor: Number(live.discoverCursor || 0),
       lastDiscoverAt: Number(live.lastDiscoverAt || 0),

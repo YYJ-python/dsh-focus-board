@@ -18,8 +18,8 @@ const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const tmpDir = new URL('./.tmp/', import.meta.url);
 fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = new URL('./index-super.mjs', tmpDir);
-fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure, mergeBoardSidecar as __merge };\n`, 'utf8');
-const { __ensure, __merge } = await import(copyPath.href);
+fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure, mergeBoardSidecar as __merge, mergeSchedFromDisk as __mergeSched };\n`, 'utf8');
+const { __ensure, __merge, __mergeSched } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -157,6 +157,27 @@ ok(/super-session-fallback/.test(src), '建会话失败要留痕并退回原会�
   const reused = await __ensure(controller, readBoard(), { id: 'f-super', directionId: 'd-x' }, { sessionBytes: () => 1 * 1024 * 1024 });
   ok(reused === 'session-old-small', `没超限就复用（实得 ${reused}）`);
   ok(calls.length === before, '没超限时不新建', String(calls.length - before));
+}
+
+/* 9) f-629：sched 键存活 —— 轮换写下的记录不许被 tick 的旧快照抹掉（同类坑第三次，做成机制） */
+{
+  const MB = 1024 * 1024;
+  writeBoard({ sched: { superSessionId: 'session-old-big', superSessionAt: 1 } });
+  await __ensure(controller, readBoard(), { id: 'f-super', directionId: 'd-x' }, { sessionBytes: () => 3.1 * MB });
+  const onDisk = readBoard();
+  ok(Array.isArray(onDisk.sched.superRetired) && onDisk.sched.superRetired.includes('session-old-big'), 'ensureSuperSession 把旧会话记进 superRetired');
+  // 模拟 tick 收尾：它手里是「建会话之前」的旧 sched（没有 superRetired），走一遍并回
+  const stale = { seen: {}, autoDay: null, lastDirectionAt: 0, machineSent: [], superSessionId: '', superSessionAt: 0, superSessionCwd: '' };
+  const merged = __mergeSched(JSON.parse(JSON.stringify(stale)));
+  ok(Array.isArray(merged.superRetired) && merged.superRetired.includes('session-old-big'), '旧快照并回后 superRetired 仍在（不被抹掉）', JSON.stringify(merged.superRetired));
+  ok(merged.superSessionId === onDisk.sched.superSessionId, '并回后 superSessionId 也仍在', merged.superSessionId);
+
+  // 机制：ensureSuperSession 往 sched 上写的每个键，mergeSchedFromDisk 的 out 里都必须有
+  const srcText = src; // 本测试里 src 就是 index.js 的全文
+  const outBlock = (srcText.match(/function mergeSchedFromDisk\(local\) \{\s*const out = \{([\s\S]*?)\n {2}\};/) || [])[1] || '';
+  for (const key of ['superSessionId', 'superSessionAt', 'superSessionCwd', 'superRetired']) {
+    ok(new RegExp(`\\b${key}:`).test(outBlock), `mergeSchedFromDisk 并回名单里有 ${key}（加了字段忘了并回 = 红灯）`);
+  }
 }
 
 console.log(`\n${pass} passed`);
