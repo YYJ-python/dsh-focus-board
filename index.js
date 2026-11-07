@@ -14747,21 +14747,10 @@ function schedTick(now = Date.now()) {
   const pending = new Set(cfg.jobs.map((job) => `${job.itemId}:${job.kind}`));
   // f-696：哪些会话「正排着方向原生活」—— 队列里还没发出去的 direction job 指向的方向宿主会话。
   // 用它来避免机机轮次与方向活共用同一会话（两条流互相等，机机那轮必然没产出）。
-  const directionBusySessions = new Set();
-  {
-    const pendingDirectionIds = new Set(
-      (Array.isArray(cfg.jobs) ? cfg.jobs : [])
-        .filter((job) => job && job.kind === 'direction' && textOf(job.directionId))
-        .map((job) => textOf(job.directionId)),
-    );
-    if (pendingDirectionIds.size) {
-      for (const dir of normalizeDirections(board.directions)) {
-        if (!dir || !pendingDirectionIds.has(textOf(dir.id))) continue;
-        const host = textOf(dir.hostSessionId);
-        if (host) directionBusySessions.add(host);
-      }
-    }
-  }
+  // f-703：**这个集合不能在这里算** —— 本轮新排的方向 job 是下面 directionDue 之后才并进 cfg.jobs 的，
+  // 在这儿建集合等于「真正发生的那一刻看不见它」。实测 07:0x：`sched.directionBusySkipped` 一直是
+  // undefined，护栏一次都没拦过（载入的 06:54 版已含 f-696）。改成机机循环前现算（见 busyTargets 之后）。
+  let directionBusySessions = new Set();
   let skippedDirectionBusy = 0;
   const runs = { ...cfg.runs };
   const enqueued = [];
@@ -14927,6 +14916,28 @@ function schedTick(now = Date.now()) {
     const target = openById.get(job.itemId);
     if (!target) continue;
     for (const key of targetKeysOf(target)) busyTargets.set(key, target.id);
+  }
+  // f-703：这里才是「方向活待发」的完整口径 —— 上一 tick 遗留的（cfg.jobs）∪ **本 tick 刚排的**（enqueued）。
+  // 机机循环马上要用，所以现算；同时把「认出几个忙会话」记下来（directionBusySeen），
+  // 免得下次又只能靠「跳过数一直是 undefined」反推护栏到底有没有工作。
+  {
+    const pendingDirectionIds = new Set(
+      [...(Array.isArray(cfg.jobs) ? cfg.jobs : []), ...enqueued]
+        .filter((job) => job && job.kind === 'direction' && textOf(job.directionId))
+        .map((job) => textOf(job.directionId)),
+    );
+    if (pendingDirectionIds.size) {
+      for (const dirEntry of normalizeDirections(board.directions)) {
+        if (!dirEntry || !pendingDirectionIds.has(textOf(dirEntry.id))) continue;
+        const host = textOf(dirEntry.hostSessionId);
+        if (host) directionBusySessions.add(host);
+      }
+    }
+    if (directionBusySessions.size && board.sched && typeof board.sched === 'object') {
+      board.sched.directionBusySeen = directionBusySessions.size;
+      board.sched.directionBusySeenAt = now;
+      machineDirty = true;
+    }
   }
   let serializedOut = 0;
   for (const entry of machineQueue) {

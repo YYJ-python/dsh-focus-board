@@ -813,12 +813,25 @@ function main() {
       }
     }
     // f-696：因「该会话正排着方向原生活」跳过的机机轮次（不算空转，得让人看见）。
+    // f-703：还要能看出**护栏有没有在工作** —— 原来只有「累计跳过」，装了没触发时只能靠猜。
+    // 现在并排给「本 tick 认出几个忙会话」（directionBusySeen）与「最近认出时刻」。
     {
       const bs = board.sched && typeof board.sched === 'object' ? board.sched : {};
-      if (Number(bs.directionBusySkipped || 0) > 0) {
+      const seen = Number(bs.directionBusySeen || 0);
+      const seenAt = Number(bs.directionBusySeenAt || 0);
+      const skipped = Number(bs.directionBusySkipped || 0);
+      if (skipped > 0) {
         lines.push(
-          `方向会话占用：累计跳过 ${Number(bs.directionBusySkipped)} 条机机轮次（最近 ${new Date(Number(bs.directionBusyAt || 0)).toLocaleTimeString('zh-CN', { hour12: false })}）—— 这些轮次不记空转`,
+          `方向会话占用：累计跳过 ${skipped} 条机机轮次（最近 ${new Date(Number(bs.directionBusyAt || 0)).toLocaleTimeString('zh-CN', { hour12: false })}）—— 这些轮次不记空转` +
+            (seenAt ? `；最近一次认出 ${seen} 个忙会话（${new Date(seenAt).toLocaleTimeString('zh-CN', { hour12: false })}）` : ''),
         );
+      } else if (seenAt) {
+        lines.push(
+          `方向会话占用：护栏认出过 ${seen} 个忙会话（最近 ${new Date(seenAt).toLocaleTimeString('zh-CN', { hour12: false })}），` +
+            '但还没真跳过任何一轮 —— 说明那些轮次本来也轮不到派（看可推进/节流那两行）',
+        );
+      } else {
+        lines.push('方向会话占用：护栏从未认出过忙会话（本版本之前它建在 directionDue 之前，看不见本 tick 新排的方向活，见 f-703）');
       }
     }
     // f-701：自动重载「上次尝试 / 上次跳过」—— 静默停摆时，靠这一行定位到底卡在哪道闸。

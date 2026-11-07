@@ -86,6 +86,45 @@ writeBoard(makeBoard([]));
 __tick(NOW);
 ok(autoJobs().length === 1, '方向队列清空后：恢复派机机轮次', `实际 ${autoJobs().length}`);
 
+// ③ f-703：**本 tick 才排出来的**方向活也必须被认出来。
+// 原实现（f-696）在 directionDue 之前就把 busy 集合建好了，而本轮新排的 direction job 是
+// directionDue 之后才并进 cfg.jobs 的 —— 真正发生的那一刻护栏看不见它，directionBusySkipped 一直是 undefined。
+{
+  const board = makeBoard([]);
+  board.directions[0] = {
+    ...board.directions[0],
+    enabled: true,
+    prompt: '把这件事往下推',
+    nativeScheduleId: '',
+    createdAt: NOW - 90 * MIN, // 归一化后 intervalMin 默认 30，要 90 分钟前创建才到点
+    schedule: { type: 'interval', intervalMin: 30 },
+  };
+  delete board.sched.lastDirectionAt;
+  writeBoard(board);
+  __tick(NOW);
+  {
+    const b = readBoard();
+    const dirJobs = (b.sched.jobs || []).filter((job) => job && job.kind === 'direction');
+    ok(dirJobs.length === 1, '本轮新排出一条方向活（前提成立）', `实际 ${dirJobs.length}`);
+    ok(autoJobs().length === 0, '本 tick 新排的方向活：同会话的机机条目不排队', `实际 ${autoJobs().length}`);
+    ok(Number(b.sched.directionBusySkipped || 0) >= 1, '跳过条数落盘（本 tick 口径）', String(b.sched.directionBusySkipped));
+    ok(Number(b.sched.directionBusySeen || 0) >= 1, 'directionBusySeen 记下认出的忙会话数', String(b.sched.directionBusySeen));
+  }
+}
+
+// ④ 结构守卫：busy 集合必须在机机循环之前现算，并且把 enqueued 也并进去
+{
+  const raw = fs.readFileSync(src, 'utf8');
+  ok(/\.\.\.\(Array\.isArray\(cfg\.jobs\) \? cfg\.jobs : \[\]\), \.\.\.enqueued\]/.test(raw),
+    'busy 集合同时看 cfg.jobs 与 enqueued');
+  const idxSet = raw.indexOf('let directionBusySessions = new Set();');
+  const idxDue = raw.indexOf('const dir = directionDue(board, cfg, now);');
+  const idxUse = raw.indexOf('directionBusySessions.has(textOf(item.sessionId))');
+  const idxFill = raw.indexOf('directionBusySeen = directionBusySessions.size');
+  ok(idxSet > 0 && idxDue > 0 && idxUse > 0 && idxFill > 0, '四处锚点都在', `${idxSet}/${idxDue}/${idxUse}/${idxFill}`);
+  ok(idxDue < idxFill && idxFill < idxUse, '填充点在 directionDue 之后、机机循环使用之前', `${idxDue} < ${idxFill} < ${idxUse}`);
+}
+
 console.log(`\n${pass} passed`);
 try {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
