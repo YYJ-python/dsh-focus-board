@@ -368,9 +368,16 @@ function main() {
       whyCount.set(key, (whyCount.get(key) || 0) + 1);
     }
     if (whyCount.size) {
+      const LABELS = {
+        // f-633：有会话但不是机器建的 = 人的对话被借用，属正常状态，不算缺陷（别跟「没会话」混）。
+        'human-session': '人的会话被借用（正常，不算缺陷）',
+        'no-session': '条目没有会话归属（真缺陷）',
+        'session-busy': '会话还在跑上一轮',
+        'session-silent': '会话说完了没落账',
+        'session-switched': '换了会话（扫描基线已对齐）',
+      };
       const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => {
-        const label =
-          key === 'no-session' ? '无机器会话' : key === 'session-busy' ? '会话还在跑上一轮' : key === 'session-silent' ? '会话说完了没落账' : key;
+        const label = LABELS[key] || key;
         return `${label} ${n}`;
       });
       const total = [...whyCount.values()].reduce((a, b) => a + b, 0);

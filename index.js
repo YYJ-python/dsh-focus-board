@@ -14302,7 +14302,9 @@ function schedTick(now = Date.now()) {
               ? board.sched.machineSessions
               : {};
           const session = sessionsMap[sid] && typeof sessionsMap[sid] === 'object' ? sessionsMap[sid] : null;
-          if (!session) return 'no-session';
+          // f-633：有会话但不是「插件自己建的」= 人的对话被机机车道借用 —— 这是正常状态，
+          // 以前跟「根本没有会话」混成一类，于是 15/20 样本指向一个不是缺陷的地方。
+          if (!session) return 'human-session';
           const sessionAt = Number(session.at || 0);
           const sentAtMs = Number(run.autoSentAt || 0);
           // 会话在本轮派发之后又活跃过 = 它说了话但账本没被改写；否则很可能还在跑上一轮。
