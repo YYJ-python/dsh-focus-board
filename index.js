@@ -1737,8 +1737,13 @@ function qualitySnapshot(board, now = Date.now()) {
   {
     const log = Array.isArray(board.choiceLog) ? board.choiceLog : [];
     const withClass = log.filter((row) => row && textOf(row.choiceClass));
+    // 判「机制坏了」需要证据：只有在「自动拍板」的记录里出现缺 choiceClass，才说明计票链路没记题类；
+    // 人工裁决的老记录（choiceClass 上线之前写的）不算，否则会误报（实测 choiceLog 三条都是 11-03/04 的老人工单）。
+    const recentAuto = log.filter((row) => row && row.auto === true && now - Number(row.at || 0) <= 86400000);
     if (!log.length) add('know-human', '懂人类', 'no-data', 'choiceLog 还是空的（没有同类选择题样本）');
-    else if (!withClass.length) add('know-human', '懂人类', 'gap', `${log.length} 条选择记录没有一条带 choiceClass（没按题类计票）`);
+    else if (recentAuto.length && !recentAuto.some((row) => textOf(row.choiceClass))) {
+      add('know-human', '懂人类', 'gap', `24 小时内 ${recentAuto.length} 条自动拍板都没有 choiceClass（没按题类计票）`);
+    } else if (!withClass.length) add('know-human', '懂人类', 'no-data', `${log.length} 条记录都还没有题类（choiceClass 今天才开始记）`);
     else {
       const tally = new Map();
       for (const row of withClass) {
@@ -1753,7 +1758,8 @@ function qualitySnapshot(board, now = Date.now()) {
   // 2 主动：机器轮次在转，且最近 2 小时内有派发
   {
     const rounds = Number((waste && waste.rounds) || 0);
-    const last = Number(sched.lastAutoAt || sched.lastMachineAt || 0);
+    // 真实字段是 sched.autoAt（每次机器派发写），别猜 lastAutoAt（实测根本没这个键）。
+    const last = Number(sched.autoAt || sched.lastPluginSendAt || sched.lastDirectionAt || 0);
     if (!rounds) add('proactive', '主动', 'gap', 'waste.rounds=0（机机轮次一次都没记）');
     else if (last && now - last <= 2 * 3600000) add('proactive', '主动', 'ok', `${rounds} 轮，最近派发 ${Math.round((now - last) / 60000)} 分钟前`);
     else add('proactive', '主动', 'gap', `${rounds} 轮，但最近派发在 ${last ? Math.round((now - last) / 3600000) + ' 小时前' : '从没记过'}`);
@@ -1836,6 +1842,10 @@ function qualitySnapshot(board, now = Date.now()) {
 
   return out;
 }
+
+// f-535：高风险动作的判据要能被 qualitySnapshot 复用 —— 常量放在模块级，别藏在 doctorScan 里。
+const HIGH_RISK_GRANTS = new Set(['deploy', 'db-write-prod', 'db-migrate-prod', 'merge', 'release-tag', 'git-push']);
+const HIGH_RISK_TEXT = /部署|生产库写|生产写|迁移|合并|打\s*tag|发版|上线/;
 
 function doctorScan(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
@@ -2012,8 +2022,6 @@ function doctorScan(board, now = Date.now()) {
   // ⑤ 高风险动作收尾了却没有结构化回滚口径（f-402）：
   //    判据是「出事时能不能一条命令退回」，所以只看 `rollback` 字段，不看 conclusion 散文里有没有
   //    写「可回滚」—— 那正是这条要治的毛病。确实不可回滚的，也要显式写「不可回滚 + 为什么 + 备份在哪」。
-  const HIGH_RISK_GRANTS = new Set(['deploy', 'db-write-prod', 'db-migrate-prod', 'merge', 'release-tag', 'git-push']);
-  const HIGH_RISK_TEXT = /部署|生产库写|生产写|迁移|合并|打\s*tag|发版|上线/;
   const riskCandidates = [];
   for (const item of items) {
     if (item.status !== 'done') continue;

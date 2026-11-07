@@ -216,6 +216,17 @@ function main() {
     lines.push(`经验 ${lessons.length}/${max}${lessons.length >= max ? '（已满：再来一条就按价值淘汰最上面的）' : ''}${head.length ? ` · 下一个被淘汰会是：${head.join('、')}` : ''}`);
     // f-498：第 7 条的判据要的是「每周新增/升级与重复犯错次数同时可查」，容量行回答不了这个。
     lines.push(lessonWeekLine(lessons, Date.now()));
+    // f-535：七品质的探针结果由 doctorTick 落进 sched.quality（单一来源），这里只显示，不另算。
+    const quality = Array.isArray((board.sched || {}).quality) ? board.sched.quality : null;
+    if (quality && quality.length) {
+      const marks = quality
+        .map((row) => `${row.name}${row.state === 'ok' ? '✓' : row.state === 'gap' ? '✗' : '·'}`)
+        .join(' ');
+      const gaps = quality.filter((row) => row.state === 'gap').map((row) => `${row.name}（${row.detail}）`);
+      lines.push(`七品质：${marks}${gaps.length ? ` · 未兑现：${gaps.join('；')}` : ' · 全部兑现'}`);
+    } else {
+      lines.push('七品质：还没跑过 doctor（sched.quality 为空，等一次自检 tick）');
+    }
   }
   lines.push(
     `机机条目 ${machine.length} 条：${Object.entries(machineByStatus).map(([key, value]) => `${key} ${value}`).join(' / ') || '无'}` +
