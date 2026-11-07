@@ -380,12 +380,17 @@ function main() {
     }
     if (whyCount.size) {
       const LABELS = {
-        // f-633：有会话但不是机器建的 = 人的对话被借用，属正常状态，不算缺陷（别跟「没会话」混）。
-        'human-session': '人的会话被借用（正常，不算缺陷）',
-        'no-session': '条目没有会话归属（真缺陷）',
-        'session-busy': '会话还在跑上一轮',
-        'session-silent': '会话说完了没落账',
-        'session-switched': '换了会话（扫描基线已对齐）',
+        // f-688：标签只描述事实，不写「正常/不算缺陷」—— 评价会让人把该查的桶当结论收下。
+        // 前一版把「不在 machineSessions」一律叫「人的会话被借用」，逐条核对发现 12/12 其实是
+        // 方向宿主会话（机机车道自己的会话）。
+        'no-session': '条目没有会话归属',
+        'direction-host': '落在方向宿主会话（机机车道）',
+        'machine-busy': '机机会话还在跑上一轮',
+        'machine-silent': '机机会话说完了但账本没改',
+        'session-busy': '机机会话还在跑上一轮',
+        'session-silent': '会话说完了但账本没改',
+        'human-chat': '落在人的对话里',
+        'session-switched': '本轮换过会话',
       };
       const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => {
         const label = LABELS[key] || key;

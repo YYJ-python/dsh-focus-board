@@ -56,13 +56,20 @@ for (const key of ['no-session', 'session-busy', 'session-silent']) {
 // ④ 归因只用当场可查的事实：不许出现「猜」的字面（timeout/unknown 之类兜底可以，但不能把推测写成原因）
 ok(!/why:\s*'unknown'/.test(raw), '归因里不写 unknown 兜底冒充结论');
 
-// ⑤ f-639：两档边界必须钉住 —— 空 sessionId 才是 no-session；有会话但不是机器建的是 human-session
-//    （f-633 的修复，别再被合并回「无机器会话」，那是 l-713 的坑）。
+// ⑤ f-688：四档口径必须钉住 —— 空 sessionId 才是 no-session；
+//    不在 machineSessions 还要分「方向宿主会话（机机车道）」与「人的对话」，别一律叫 human-session
+//    （前一版就是这么错的：12/12 样本其实是 directions[].hostSessionId，却被打成「人的会话，属正常」）。
 ok(/if \(!sid\) return 'no-session';/.test(raw), '空 sessionId → no-session');
-ok(/if \(!session\) return 'human-session';/.test(raw), '有 sessionId 但不在 machineSessions → human-session');
+ok(/return hosts\.has\(sid\) \? 'direction-host' : 'human-chat';/.test(raw), '不在 machineSessions → 方向宿主 / 人的对话 两档分开');
+ok(/return sessionAt && sentAtMs && sessionAt > sentAtMs \? 'session-silent' : 'machine-busy';/.test(raw), '在 machineSessions → silent / busy');
+// 只看归因函数那一段：别的地方还有 human-session-title-* 这类无关字样（会话标题还原），别误判。
+const whyBlock = raw.slice(raw.indexOf('const whyNoop = '), raw.indexOf('board.sched.waste = pushWasteNoop'));
+ok(!/'human-session'/.test(whyBlock), '归因函数里不再有 human-session 这个旧标签（它把两种会话混成一类）');
 {
   const report = fs.readFileSync(new URL('../scripts/sched-report.mjs', import.meta.url), 'utf8');
-  ok(/'human-session':/.test(report), '报告里 human-session 有自解释标签（不裸露英文键）');
+  ok(/'direction-host':/.test(report), '报告里 direction-host 有自解释标签（不裸露英文键）');
+  ok(/'human-chat':/.test(report), '报告里 human-chat 有自解释标签');
+  ok(!/正常，不算缺陷/.test(report), '报告不再给归因贴「正常，不算缺陷」这种评价（标签只描述事实）');
   ok(/样本是历史记录/.test(report), '报告标明「样本是历史记录，条目之后可能已收尾」');
 }
 

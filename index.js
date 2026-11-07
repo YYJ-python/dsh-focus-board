@@ -14829,6 +14829,9 @@ function schedTick(now = Date.now()) {
           : 0;
         // f-619：空转要归因 —— 只记 no-write 看不出「为什么没产出」，于是每轮只能靠猜挑下一刀。
         // 三档全部来自当场可查的事实（会话是否存在、派发后会话有没有新活动），不写推测。
+        // f-688：归因只描述**事实**，不写「正常/不算缺陷」这类评价（前两版就栽在这上面：
+        // 先叫 no-session、后叫 human-session，逐条核对 directions[].hostSessionId 才发现
+        // 12/12 其实是方向宿主会话 —— 机机车道自己的会话，不是人的对话）。
         const whyNoop = (() => {
           if (sessionSwitched) return 'session-switched';
           const sid = textOf(item.sessionId);
@@ -14838,13 +14841,19 @@ function schedTick(now = Date.now()) {
               ? board.sched.machineSessions
               : {};
           const session = sessionsMap[sid] && typeof sessionsMap[sid] === 'object' ? sessionsMap[sid] : null;
-          // f-633：有会话但不是「插件自己建的」= 人的对话被机机车道借用 —— 这是正常状态，
-          // 以前跟「根本没有会话」混成一类，于是 15/20 样本指向一个不是缺陷的地方。
-          if (!session) return 'human-session';
-          const sessionAt = Number(session.at || 0);
+          const sessionAt = session ? Number(session.at || 0) : 0;
           const sentAtMs = Number(run.autoSentAt || 0);
-          // 会话在本轮派发之后又活跃过 = 它说了话但账本没被改写；否则很可能还在跑上一轮。
-          return sessionAt && sentAtMs && sessionAt > sentAtMs ? 'session-silent' : 'session-busy';
+          if (session) {
+            // 插件自己建的机机会话：派发后它又活跃过 = 说了话但账本没改；否则多半还在跑上一轮。
+            return sessionAt && sentAtMs && sessionAt > sentAtMs ? 'session-silent' : 'machine-busy';
+          }
+          // 不在 machineSessions：先认「方向宿主会话」（机机车道），它不等于人的对话。
+          const hosts = new Set(
+            (Array.isArray(board.directions) ? board.directions : [])
+              .map((dir) => textOf(dir && dir.hostSessionId))
+              .filter(Boolean),
+          );
+          return hosts.has(sid) ? 'direction-host' : 'human-chat';
         })();
         board.sched.waste = pushWasteNoop(board.sched.waste, {
           itemId: item.id,
