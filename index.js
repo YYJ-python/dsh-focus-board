@@ -343,7 +343,13 @@ function openItems(board) {
  * 它是人自己写下的具体需求，必须被看见，而且允许人直接插手（不套机机那条紧箍咒）。
  */
 function humanOpen(board) {
-  return openItems(board).filter((item) => item.lane !== 'auto' || item.origin === 'human');
+  const list = openItems(board).filter((item) => item.lane !== 'auto' || item.origin === 'human');
+  // 超级焦点永远排第一（f-362/f-368）：人、连发循环、面板都按这个顺序取第一条。
+  const superId = textOf(board && board.superFocus && board.superFocus.id);
+  if (!superId) return list;
+  const idx = list.findIndex((item) => item.id === superId);
+  if (idx <= 0) return list;
+  return [list[idx], ...list.slice(0, idx), ...list.slice(idx + 1)];
 }
 
 function machineOpen(board) {
@@ -9580,6 +9586,8 @@ const AUTO_GAP_MIN = 8;
 // f-147：快车道的间隔（人提的 / dependency-boost 的条目）。设计与注释都写「3 分钟一轮」，
 // 代码里曾写成 0.5 分钟 → 同一焦点 1 分钟被派两轮，白烧一个 agent turn。
 const AUTO_FAST_GAP_MIN = 3;
+// f-368：超级焦点「零等待」只在同一 tick 内防重复派，不是冷静期。
+const SUPER_TICK_GAP_MS = 10 * 1000;
 
 /**
  * 官方价目表的高峰时段（北京时间，周一至周五 9–12、14–18；法定节假日除外，这里不含节假日表）。
@@ -12524,11 +12532,23 @@ function schedTick(now = Date.now()) {
       logAction(board, 'scheduler', 'dependency-boost', { itemId: item.id });
     }
   }
+  // 超级焦点（f-368）：调度上的最高优先 —— 望月 2026-11-07 定：
+  // 「拥有最高的调度优先权，以无冷静、零等待的极高效率，一路推进解决」。
+  // 落到代码就是：它不受静默窗 / 白天窗口 / 小时上限 / 每日上限 / 轮次上限 / 冷却时间影响，
+  // 每轮之间不等待（下一轮马上排）。仍然保留三道闸，因为那是安全不是冷静：
+  //   ① 只推 open / doing（已收尾的不许再派）；
+  //   ② 部署类仍走串行与部署时段（并发部署会互相覆盖，这是事故不是效率）；
+  //   ③ 连续 N 轮没推进仍然停（超像素级连发会把 token 烧穿，那不是快是失控）。
+  const superFocusId = textOf(board.superFocus && board.superFocus.id);
+  const superFirst = (a, b) => {
+    const sa = a.id === superFocusId ? 1 : 0;
+    const sb = b.id === superFocusId ? 1 : 0;
+    if (sa !== sb) return sb - sa;
+    return Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0);
+  };
   const machineQueue = open
-    .filter((item) => item.lane === 'auto')    .sort(
-      (a, b) =>
-        Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0),
-    );
+    .filter((item) => item.lane === 'auto')
+    .sort(superFirst);
   // 部署串行的计数起点：队列里已经在途的部署类 job 有几个。
   const openById = new Map(open.map((entry) => [entry.id, entry]));
   let deployQueued = cfg.jobs.filter((job) => {
@@ -12536,9 +12556,11 @@ function schedTick(now = Date.now()) {
     return Boolean(target && looksLikeDeploy(target));
   }).length;
   for (const item of machineQueue) {
+    // 超级焦点不受任何「等一等」的闸限制（f-368）；别的条目照旧。
+    const isSuperItem = Boolean(superFocusId) && item.id === superFocusId;
     // 机器车道静默窗口（f-251）：默认全天；人设了窗口就只在窗口内派机机活。
     // 用 break 而不是 continue：窗口外整轮都不该派，别在循环里反复算。
-    if (!inMachineWindow(now, cfg)) {
+    if (!isSuperItem && !inMachineWindow(now, cfg)) {
       const lastQuietAt = Number((board.sched && board.sched.machineQuietAt) || 0);
       if (now - lastQuietAt >= 30 * 60 * 1000) {
         logAction(board, 'scheduler', 'machine-quiet', { window: machineWindowOf(cfg) });
@@ -12548,7 +12570,7 @@ function schedTick(now = Date.now()) {
       break;
     }
     // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
-    if (!windowOpen) break;
+    if (!isSuperItem && !windowOpen) break;
     if (item.lane !== 'auto') continue;
     // 只推「还在跑」的条目：done / dropped / pending 一律跳过。
     // 以前这里只挡 blocked —— 结果**已 close 的条目会被继续派活**，直到 auto-idle-stop 才停
@@ -12582,14 +12604,15 @@ function schedTick(now = Date.now()) {
       }
     }
     // 从对话截流来的活先压一会儿：让人的那一轮先答完，机器再接手（同题两头发就是重复）。
-    if (Number(item.holdUntil || 0) > now) continue;
-    if (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY) break;
+    // 超级焦点不压：它就是要被立刻推的那一条。
+    if (!isSuperItem && Number(item.holdUntil || 0) > now) continue;
+    if (!isSuperItem && (autoQueued >= 2 || autoDay.count + autoQueued >= AUTO_PER_DAY)) break;
     // 跨条目的小时窗：从板上的 machineSentAt 列表算最近一小时发了多少轮。
     // 放在 break 上而不是 continue：超了就直接停这一轮，别在后面继续算别的条目。
-    if (machineRoundsWithinHour(board, now) + autoQueued >= machineHourCap(now)) break;
+    if (!isSuperItem && machineRoundsWithinHour(board, now) + autoQueued >= machineHourCap(now)) break;
     const run = runs[item.id] || { at: [], lastKind: '', lastGeneration: 0, lastResult: '', nextAt: 0 };
     const rounds = Number(run.autoRounds || 0);
-    if (rounds >= AUTO_MAX_ROUNDS) continue;
+    if (!isSuperItem && rounds >= AUTO_MAX_ROUNDS) continue;
     const mark = seen[item.id];
     const generation = Number((mark && mark.seq) || 0);
     const lastGeneration = Number(run.autoGeneration || 0);
@@ -12601,12 +12624,13 @@ function schedTick(now = Date.now()) {
     if (rounds > 0 && !rewritten && generation <= lastGeneration) {
       // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
-      if (Number(run.autoNextAt || 0) > now) continue;
+      if (!isSuperItem && Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
-      const noAnswerWaitMs = isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
+      const noAnswerWaitMs = isSuperItem ? 0 : isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
-      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + gapOf(item) };
+      // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
+      runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)) };
       machineDirty = true;
       if (idle >= AUTO_IDLE_STOP) {
         item.status = 'blocked';
@@ -12617,7 +12641,7 @@ function schedTick(now = Date.now()) {
       continue;
     }
     if (pending.has(`${item.id}:auto`)) continue;
-    if (Number(run.autoNextAt || 0) > now) continue;
+    if (!isSuperItem && Number(run.autoNextAt || 0) > now) continue;
     // 人提的条目可能还没有会话归属：先落到它那条大方向自己的会话（机器车道，不是人的对话）。
     if (!textOf(item.sessionId) && textOf(item.directionId)) {
       const ownerDir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
@@ -12662,7 +12686,8 @@ function schedTick(now = Date.now()) {
       autoRounds: rounds + 1,
       autoGeneration: generation,
       autoSentAt: now,
-      autoNextAt: now + gapOf(item),
+      // 超级焦点零等待：下一轮就在下一次 tick（10 秒后探），别的条目按自己的节奏。
+      autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)),
       autoUpdatedAt: Number(item.updatedAt || 0),
       autoStuck: '',
       lastKind: 'auto',
@@ -12943,6 +12968,8 @@ function schedReport(jobId, result, note) {
     const runsAuto = { ...cfg.runs };
     const prev = runsAuto[job.itemId] || {};
     const ok = isSentResult(result);
+    // 超级焦点：一轮跑完立刻排下一轮（零等待）；失败了也只等 2 分钟重试，不当成「冷静期」。
+    const isSuperJob = textOf(board.superFocus && board.superFocus.id) === textOf(job.itemId);
     const idle = ok ? Number(prev.autoIdle || 0) : Number(prev.autoIdle || 0) + 1;
     runsAuto[job.itemId] = {
       ...prev,
@@ -12961,7 +12988,11 @@ function schedReport(jobId, result, note) {
       lastGeneration: Number(job.generation || prev.autoGeneration || 0),
       lastResult: textOf(result) + (textOf(note) ? `:${textOf(note).slice(0, 80)}` : ''),
       autoIdle: idle,
-      autoNextAt: ok ? Number(prev.autoNextAt || 0) : now + 30 * 60 * 1000,
+      autoNextAt: ok
+        ? isSuperJob
+          ? now
+          : Number(prev.autoNextAt || 0)
+        : now + (isSuperJob ? 2 * 60 * 1000 : 30 * 60 * 1000),
     };
     if (!ok && idle >= AUTO_IDLE_STOP) {
       const item = findItem(board, job.itemId);

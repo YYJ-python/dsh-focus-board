@@ -8835,6 +8835,23 @@ function TraceBlock(props) {
             h(
               'span',
               {
+                title:
+                  '最高调度优先：不受静默窗 / 白天窗口 / 小时上限 / 每日上限 / 轮次上限 / 冷却时间影响，上一轮结束立即排下一轮（f-368）',
+                style: {
+                  fontSize: 10,
+                  fontWeight: 700,
+                  color: gold,
+                  padding: '1px 6px',
+                  borderRadius: 999,
+                  border: `1px solid ${gold}`,
+                  whiteSpace: 'nowrap',
+                },
+              },
+              '⚡ 零等待 · 最高优先',
+            ),
+            h(
+              'span',
+              {
                 style: {
                   fontSize: 13,
                   fontWeight: 700,
