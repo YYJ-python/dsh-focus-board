@@ -17,6 +17,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { codeFreshness, freshnessLine } from './freshness.mjs';
+// f-640：blocked 条目的恢复判据分类只有一份实现（blocked-audit.mjs），报告直接复用它，
+// 不再复制一套正则 —— 复制一次就会漂移（l-702 的教训）。
+import { classifyRecovery } from './blocked-audit.mjs';
 
 const args = process.argv.slice(2);
 const wantJson = args.includes('--json');
@@ -438,6 +441,25 @@ function main() {
     lines.push(
       `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条 · 近 1 小时派发 ${dispatchedLastHour} 轮 · ${verdict}`,
     );
+  }
+  // f-640：blocked 条目的恢复判据没人复查 —— 车道会静默停摆（实测 open 1 / blocked 10）。
+  // 这里点出「现在就能机器复查」的条数，并指向可读清单；判据实现复用 blocked-audit.mjs。
+  {
+    const blockedItems = items.filter((it) => it && it.status === 'blocked');
+    const recheckable = [];
+    for (const it of blockedItems) {
+      const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
+      const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
+      const rc = classifyRecovery(text, stall, new Date(now));
+      if (rc.kinds.includes('machine-check') || rc.duePassed === true) recheckable.push(it.id);
+    }
+    if (blockedItems.length) {
+      const head = recheckable.slice(0, 6).join('、') + (recheckable.length > 6 ? ' …' : '');
+      lines.push(
+        `blocked 可复查 ${recheckable.length}/${blockedItems.length} 条（恢复判据满足或已到点）：${head || '无'}` +
+          ' —— 清单跑 `node scripts/blocked-audit.mjs`；车道停摆时先解这些，别再加派发',
+      );
+    }
   }
   lines.push(
     jobs.length

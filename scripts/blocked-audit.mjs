@@ -19,6 +19,7 @@
  *   node scripts/blocked-audit.mjs --home D:\tmp\dsh-home
  */
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -120,4 +121,8 @@ function main() {
   console.log(`\n可立即机器复查：${actionable} 条；等时间点：${rows.filter((r) => r.duePassed === false).length} 条；等人：${rows.filter((r) => r.kinds.includes('human')).length} 条`);
 }
 
-if (!process.env.BLOCKED_AUDIT_LIB) main();
+// 只在「被直接执行」时跑主流程：sched-report 会 import 本文件的 classifyRecovery，
+// 若按环境变量判，报告一 import 就会顺带打印一份清单（f-640 实测踩到）。
+const invokedDirectly =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly && !process.env.BLOCKED_AUDIT_LIB) main();
