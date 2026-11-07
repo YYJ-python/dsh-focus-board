@@ -5892,7 +5892,6 @@ function TraceBlock(props) {
                   '复制命令',
                 )
               : null,
-            h('button', { type: 'button', onClick: () => startEdit(entry), style: BUTTON_STYLE }, '编辑'),
             entry.kind === 'cli'
               ? h(
                   'button',
@@ -5945,14 +5944,11 @@ function TraceBlock(props) {
             { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
             `工具台账 · ${rows.filter((entry) => entry.status === 'active').length} 个在用`,
           ),
-          'CLI / MCP / 可执行脚本 / 焦点台自带的工具都登记在这：名字、用途、完整命令、在哪个目录、能直接跑的例子。它不替你执行，只是让下一个会话（或明天的你）不用再猜参数。',
+          'CLI / MCP / 可执行脚本 / 焦点台自带的工具都登记在这：名字、用途、完整命令、在哪个目录、能直接跑的例子。**这页只读**：宿主每天自己探 PATH、自动收新装的插件、连续 3 次不在就退役 —— 要补要改直接跟我说一句（「把 xxx 记进工具台账」「xxx 参数变了」），不用你填表。',
         ),
         h(
           'div',
           { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-          mode === ''
-            ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, fontWeight: 600 } }, '＋ 留档一个工具')
-            : null,
           h('input', {
             value: query,
             onChange: (event) => setQuery(event.target.value),
@@ -5992,7 +5988,7 @@ function TraceBlock(props) {
             '重新扫描本机',
           ),
         ),
-        mode !== '' ? form : null,
+        // 工具表单同样不再渲染：台账机器维护，人不填表。
         cards.length
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
           : h(
@@ -6218,7 +6214,6 @@ function TraceBlock(props) {
           h(
             'div',
             { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-            h('button', { type: 'button', onClick: () => startEdit(lesson), style: BUTTON_STYLE }, '编辑'),
             h(
               'span',
               {
@@ -6288,14 +6283,11 @@ function TraceBlock(props) {
             { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
             `经验库 · ${rows.filter((lesson) => lesson.status === 'active').length} 条在用`,
           ),
-          '这页是给机器用的，没有任何需要你拍板的按钮：收尾结论由宿主自动收成经验（够扎实的直接进注入，不够的标「低置信」不进）、被查过 3 次的自动升级成真正的 SKILL.md、依据丢失或被取代的自动退役。你翻一眼看结果就行；真要改正文可以用「编辑」。',
+          '这页只读：经验由机器沉淀 —— 焦点收尾的结论自动变成经验（够扎实的直接进注入，不够的标「低置信」不进）、被查过 3 次的自动升级成 SKILL.md、依据丢失或被取代的自动退役/恢复。**没有任何需要你填的表**：要加一条或改一条，直接跟我说一句（「把这条记成经验」「改掉 l-414 的正文」），我调工具写，机器不把维护活推给你。',
         ),
         h(
           'div',
           { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-          mode === ''
-            ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, fontWeight: 600 } }, '＋ 沉淀一条经验')
-            : null,
           h('input', {
             value: query,
             onChange: (event) => setQuery(event.target.value),
@@ -6308,13 +6300,13 @@ function TraceBlock(props) {
             showRetired ? '只看在用' : '连退役一起看',
           ),
         ),
-        mode !== '' ? form : null,
+        // 表单整块不再渲染：经验是机器沉淀的，人不填表（2026-11-07 望月：编辑/新增是倒反天罡）。
         cards.length
           ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
           : h(
               'div',
               { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-              query ? '没有匹配的经验。' : '还没有经验。等下一次踩坑，或者现在就把已经踩过的写一条。',
+              query ? '没有匹配的经验。' : '还没有经验。等机器下一次踩坑就自动有了，不用你写。',
             ),
       );
     }
