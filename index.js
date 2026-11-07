@@ -13131,6 +13131,9 @@ function schedCfg(board) {
     // 也挡不住，因为 save 走的是 schedCfg → saveSched({...cfg})）。同一族坑第 N 次。
     blockedAuditAt: Number(raw.blockedAuditAt || 0),
     blockedAudit: raw.blockedAudit && typeof raw.blockedAudit === 'object' ? raw.blockedAudit : null,
+    // f-664：补给通道节流键（同族白名单坑）—— 不在这份 cfg 里，saveSched 一写就被抹掉。
+    laneFillAt: Number(raw.laneFillAt || 0),
+    laneStalledAt: Number(raw.laneStalledAt || 0),
     machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
     humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,
@@ -13173,6 +13176,11 @@ function mergeSchedFromDisk(local) {
     // tick 收尾整份覆盖（l-717 同坑第 N 次）。默认空，下面按「盘上更晚就用盘上的」合并。
     blockedAuditAt: Number(local.blockedAuditAt || 0),
     blockedAudit: local.blockedAudit && typeof local.blockedAudit === 'object' ? local.blockedAudit : null,
+    // f-664：补给通道的两个节流键也在同一族坑里 —— 它们不在白名单就每 tick 被 tick 的
+    // schedSnapshot 抹掉，于是「6 小时只补一条」从不生效：实测 8 分钟内为同一条 f-627
+    // 连开 5 条「解封」条目（f-656/657/661/662/664）。这是同坑第 5 次。
+    laneFillAt: Number(local.laneFillAt || 0),
+    laneStalledAt: Number(local.laneStalledAt || 0),
   };
   let disk = null;
   try {
@@ -13216,6 +13224,10 @@ function mergeSchedFromDisk(local) {
   const mineAuditAt = Number((out.blockedAudit && out.blockedAudit.checkedAt) || 0);
   if (diskAudit && Number(diskAudit.checkedAt || 0) >= mineAuditAt) out.blockedAudit = diskAudit;
   out.blockedAuditAt = Math.max(Number(sched.blockedAuditAt || 0), Number(out.blockedAuditAt || 0));
+
+  // f-664：补给通道节流键同理 —— 取「更晚的那次」，别让 tick 的旧快照把它们写回 0。
+  out.laneFillAt = Math.max(Number(sched.laneFillAt || 0), Number(out.laneFillAt || 0));
+  out.laneStalledAt = Math.max(Number(sched.laneStalledAt || 0), Number(out.laneStalledAt || 0));
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
@@ -14098,6 +14110,19 @@ function refillLaneIfStalled(board, now = Date.now()) {
   }
 
   const targetId = textOf(target.id);
+  // f-664：就算节流键又被抹掉（历史上被抹过 5 次），也不许为同一条目重复开「解封」票 ——
+  // 判据没变，只是换号，等于拿新条目冒充进展。
+  const already = items.find((it) => {
+    if (!it || it.origin !== 'machine') return false;
+    if (['done', 'dropped'].includes(textOf(it.status))) return false;
+    return textOf(it.title).startsWith(`解封 ${targetId}`);
+  });
+  if (already) {
+    board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), laneFillAt: now };
+    logAction(board, 'scheduler', 'lane-fill-deduped', { for: targetId, existing: textOf(already.id) });
+    saveBoard(board);
+    return;
+  }
   board.seq = Number(board.seq || 0) + 1;
   const id = `f-${board.seq}`;
   const created = {

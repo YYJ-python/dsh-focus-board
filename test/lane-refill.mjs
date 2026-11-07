@@ -28,8 +28,12 @@ const src = fs.readFileSync(path.join(repo, 'index.js'), 'utf8');
 const tmpDir = path.join(repo, 'test', '.tmp');
 fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = path.join(tmpDir, 'index-lane.mjs');
-fs.writeFileSync(copyPath, `${src}\nexport { refillLaneIfStalled as __refill };\n`, 'utf8');
-const { __refill } = await import(pathToFileURL(copyPath).href);
+fs.writeFileSync(
+  copyPath,
+  `${src}\nexport { refillLaneIfStalled as __refill, mergeSchedFromDisk as __mergeSched, schedCfg as __schedCfg };\n`,
+  'utf8',
+);
+const { __refill, __mergeSched, __schedCfg } = await import(pathToFileURL(copyPath).href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -106,6 +110,46 @@ const byType = (b, t) => (b.actions || []).filter((a) => a.type === t);
   const b = read();
   ok(byType(b, 'lane-fill-barren').length === 1, '无可自检 blocked → 记 lane-fill-barren');
   ok(byType(b, 'lane-fill').length === 0, '这种情况下不补活（避免刷条目）');
+}
+
+/* ⑥ f-664：节流键被抹掉（模拟 tick 快照）也不许为同一条目重复开「解封」票 */
+{
+  const existing = {
+    id: 'f-900',
+    title: '解封 f-3：按它的恢复判据跑一次只读判定',
+    // 真实现场：解封票自己也会 blocked（判据是「08:05 后再跑」这类时间门）——
+    // 它一 blocked，车道可推进就回到 1，补给通道就会再开一张同票。这里复现这一点。
+    status: 'blocked',
+    lane: 'auto',
+    origin: 'machine',
+    updatedAt: now,
+    notes: [],
+    plan: [],
+  };
+  write([
+    openItem('f-1'),
+    existing,
+    blockedItem('f-3', 'python superassets/tools/prod_ops.py run x'),
+    blockedItem('f-4', '等一次真实上传', 'human'),
+    blockedItem('f-5', 'GET /api/v1/ops/deploy 看 dirty'),
+  ]);
+  const before = (read().items || []).length;
+  __refill(read(), now + 3 * 60 * 60 * 1000); // 已过 6h 窗口，且 laneFillAt 为 0（模拟被 tick 抹掉）
+  const b = read();
+  ok((b.items || []).length === before, '同一条目已有未收尾的「解封」条目 → 不再开新票', `${before} → ${(b.items || []).length}`);
+  ok(byType(b, 'lane-fill').length === 0, '这种情况不记 lane-fill（没造新条目）');
+  ok(byType(b, 'lane-fill-deduped').length === 1, '记 lane-fill-deduped 留痕', String(byType(b, 'lane-fill-deduped').length));
+}
+
+/* ⑦ f-664：节流键必须进两处白名单 —— 否则每 tick 被抹掉，6 小时锁形同虚设（同坑第 5 次） */
+{
+  write([openItem('f-1')]); // 盘上先放一份「没有节流键」的账本，避免上一组测试留下的更大的值把 max 顶掉
+  const merged = __mergeSched({ seen: {}, autoDay: null, lastDirectionAt: 0, laneFillAt: 1234, laneStalledAt: 567 });
+  ok(Number(merged.laneFillAt) === 1234, 'mergeSchedFromDisk 带 laneFillAt', String(merged.laneFillAt));
+  ok(Number(merged.laneStalledAt) === 567, 'mergeSchedFromDisk 带 laneStalledAt', String(merged.laneStalledAt));
+  const cfg = __schedCfg({ sched: { laneFillAt: 999, laneStalledAt: 111 } });
+  ok(Number(cfg.laneFillAt) === 999, 'schedCfg 带 laneFillAt', String(cfg.laneFillAt));
+  ok(Number(cfg.laneStalledAt) === 111, 'schedCfg 带 laneStalledAt', String(cfg.laneStalledAt));
 }
 
 fs.rmSync(copyPath, { force: true });
