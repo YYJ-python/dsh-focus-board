@@ -111,6 +111,48 @@ export function wasteSummary(wasteRecent) {
 }
 
 /**
+ * f-693：判据①的「有效轮次 17%」是**存量**指标 —— `waste.rounds` 是环形窗口里所有历史轮次，
+ * 分母里混着已经收尾/已停的条目（04:39 实测：最近 8 条空转样本里 7 条目标现已 done，
+ * 而车道此刻可推进 0 条）。17% 被当成「机器在瞎派」的证据已经误读两次（l-722、l-749）。
+ *
+ * 这个函数**不给「当前有效率」编一个数**：账本只存了 per-item 的 null 样本，没存 per-item 轮次，
+ * 硬算出来的「当前效率」是假的（那正好是 l-722 那类错误的第二次）。它只做一件可核的事 ——
+ * 把近窗口空转样本按**条目当前状态**分桶，让报告能并排打印两个口径：
+ *   included（open|doing，仍在办）· excludedDone · excludedBlocked · excludedDropped · missing
+ * rate = included / total（近窗口样本里仍在办条目的占比）；没有样本、或**机机车道**可推进 0 条 → null。
+ * advanceable 只数 lane=auto：waste 样本本来就只由机机 tick 记（schedTick 的 open|doing 白名单），
+ * 拿人车厢的 open 去撑这个分母会让「可推进 0 条」那句和「车道健康度」那一行对不上。
+ */
+export function effectiveRate(board, waste) {
+  const items = Array.isArray(board && board.items) ? board.items : [];
+  const status = new Map(
+    items.filter((it) => it && it.id).map((it) => [String(it.id), String(it.status || '')]),
+  );
+  const summary = wasteSummary(waste && waste.recent);
+  const buckets = { included: 0, excludedDone: 0, excludedBlocked: 0, excludedDropped: 0, missing: 0 };
+  for (const row of summary.values()) {
+    const st = status.get(row.id);
+    if (st === 'open' || st === 'doing') buckets.included += row.total;
+    else if (st === 'done') buckets.excludedDone += row.total;
+    else if (st === 'blocked') buckets.excludedBlocked += row.total;
+    else if (st === 'dropped') buckets.excludedDropped += row.total;
+    else buckets.missing += row.total;
+  }
+  const advanceable = items.filter(
+    (it) => it && it.lane === 'auto' && (it.status === 'open' || it.status === 'doing'),
+  ).length;
+  const total =
+    buckets.included + buckets.excludedDone + buckets.excludedBlocked + buckets.excludedDropped + buckets.missing;
+  return {
+    ...buckets,
+    total,
+    excludedClosed: buckets.excludedDone + buckets.excludedBlocked + buckets.excludedDropped,
+    advanceable,
+    rate: advanceable > 0 && total > 0 ? buckets.included / total : null,
+  };
+}
+
+/**
  * f-621：死会话嫌疑 = 两类并集。
  *   stale   —— seen.at 超 6 小时没动（老判据，f-148）
  *   no-scan —— 窗口内 no-scan ≥ 3 次，且 seen.at 已超 1 小时（会话压根没回话，不是「刚派下去」）
@@ -253,6 +295,9 @@ function main() {
     // f-407：报告自己的 stats 也是一张白名单 —— 漏了这两个键，下面「有效轮次 / 串行跳过」
     // 永远走空分支（waste 明明在账本里，报告却打不出来）。与 f-60 的 sched 白名单同形。
     waste: sched.waste && typeof sched.waste === 'object' ? sched.waste : null,
+    // f-693：判据①的两个口径都要能从 --json 读到（报告里并排打印的那两个数）。
+    effective:
+      sched.waste && typeof sched.waste === 'object' ? effectiveRate(board, sched.waste) : null,
     serializedSkipped: Number(sched.serializedSkipped || 0),
     serializedAt: Number(sched.serializedAt || 0),
     mode: sched.mode || '',
@@ -463,7 +508,18 @@ function main() {
         const noop = Number(waste.noop || 0);
         if (!rounds) return '  · 产出率 —（还没有派出的轮次）';
         const rate = Math.round(((rounds - noop) / rounds) * 100);
-        return `  · 有效轮次 ${rounds - noop}/${rounds}（${rate}%），空转 ${noop}`;
+        // f-693：并排给两个口径。左边是存量（历史窗口全算），右边只描述近窗口样本的归属 ——
+        // 可推进 0 条时右边必须是 N/A，否则 17% 又会被当成「机器此刻在瞎派」。
+        const eff = stats.effective || effectiveRate(board, waste);
+        let current;
+        if (!eff.total) {
+          current = 'N/A（近窗口没有空转样本可拆）';
+        } else if (eff.rate === null) {
+          current = `N/A（可推进 ${eff.advanceable} 条；近 ${eff.total} 条空转样本 ${eff.excludedClosed} 条属已收尾/已停条目 —— 左边 ${rate}% 是存量，不能读作当前效率）`;
+        } else {
+          current = `近 ${eff.total} 条空转样本里仍在办 ${eff.included} 条（${Math.round(eff.rate * 100)}%），已收尾/已停 ${eff.excludedClosed} 条不计`;
+        }
+        return `  · 有效轮次 ${rounds - noop}/${rounds}（${rate}% · 全量含历史 · 空转 ${noop}）  · 当前口径 ${current}`;
       })(),
   );
   // f-641：「有效轮次低」有时不是机器瞎派，而是**车道里根本没活可派**。
