@@ -68,22 +68,22 @@ const done = (n, daysAgo) => Array.from({ length: n }, (_, i) => item(`f-${i + 1
 const s1 = __signal(dir(), done(4, 10), now);
 ok(s1.candidate === true, '典型候选成立');
 ok(s1.closed === 4 && s1.open === 0, '已收尾 4 / 未收尾 0');
-ok(s1.reasons.some((line) => /闲置 10/.test(line)), 'reasons 写明闲置天数');
+ok(s1.reasons.some((line) => /已完成且 240 小时无新产出/.test(line)), 'reasons 写明「已完成且 N 小时无新产出」');
 
 // 2) 有未收尾 → 非候选（其他条件都满足）
 const s2 = __signal(dir(), [...done(4, 10), item('f-9', 'doing', 10)], now);
 ok(s2.candidate === false, '有未收尾时非候选');
 ok(s2.unmet.some((line) => /1 条未收尾/.test(line)), 'unmet 写明未收尾数');
 
-// 3) 闲置不够 → 非候选
+// 3) 闲置 3 天（≥12h）→ 走「已完成」通路，仍候选（f-557 改口径前这里是非候选）
 const s3 = __signal(dir(), done(4, 3), now);
-ok(s3.candidate === false && s3.idleDays === 3, '闲置 3 天时非候选');
-ok(s3.unmet.some((line) => /闲置 3 天/.test(line)), 'unmet 写明闲置不足');
+ok(s3.candidate === true && s3.idleDays === 3, '闲置 3 天但已完成 → 候选');
+ok(s3.completedIdle === true && s3.reasons.some((line) => /已完成且 72 小时/.test(line)), 'reasons 写明已完成通路');
 
-// 4) 龄期不够 → 非候选
+// 4) 新建 2 天但已收尾完 → 候选（龄期不再是门槛）
 const s4 = __signal(dir({ createdAt: now - 2 * DAY }), done(4, 2), now);
-ok(s4.candidate === false && s4.ageDays === 2, '新建 2 天时非候选');
-ok(s4.unmet.some((line) => /龄期 2 天/.test(line)), 'unmet 写明龄期不足');
+ok(s4.candidate === true && s4.ageDays === 2, '新建 2 天但已完成 → 候选');
+ok(!s4.unmet.some((line) => /龄期/.test(line)), '已完成通路上不再报龄期不足');
 
 // 5) 已收尾不足 → 非候选
 const s5 = __signal(dir(), done(2, 10), now);

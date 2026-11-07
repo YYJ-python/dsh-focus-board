@@ -11477,6 +11477,9 @@ function blockerSignature(text) {
 const RETIRE_MIN_CLOSED = 3;
 const RETIRE_MIN_AGE_DAYS = 7;
 const RETIRE_MIN_IDLE_DAYS = 7;
+// f-557：「已完成」通路 —— 机制交付完就是「优化到一定程度」，不该再等 7 天龄期。
+// 判据只留「没有未收尾 + 已收尾够数 + 最近 N 小时没有新产出」，与 7 天龄期路取 OR。
+const RETIRE_COMPLETE_IDLE_HOURS = 12;
 
 function daysBetween(at, now) {
   const ms = Number(now) - Number(at);
@@ -11512,24 +11515,38 @@ function directionRetireSignal(dir, items, now = Date.now(), opts = {}) {
   const bornAt = Number((dir && (dir.acceptedAt || dir.createdAt)) || 0);
   const ageDays = bornAt ? daysBetween(bornAt, now) : 0;
   const idleDays = lastActivityAt ? daysBetween(lastActivityAt, now) : ageDays;
+  // 小时数直接用毫秒算：idleDays 只保留 1 位小数，13 小时会被量化成 0.5 天 = 12 小时，
+  // 「已完成通路」的 12h 门槛就分不清 12h 与 13h 了（f-557 单测抓到）。
+  const idleHours = lastActivityAt
+    ? Math.round(((Number(now) - lastActivityAt) / 3600000) * 10) / 10
+    : Math.round(ageDays * 24 * 10) / 10;
   const alreadyRetired = textOf(dir && dir.status) === 'retired';
+  const completeIdleHours = Number(opts.completeIdleHours ?? RETIRE_COMPLETE_IDLE_HOURS);
+  // 已完成通路（f-557）：条目全收尾 + 收尾数够 + 最近 N 小时没有新产出。
+  const completedIdle = open === 0 && status.done >= minClosed && idleHours >= completeIdleHours;
+  const agePath = open === 0 && status.done >= minClosed && ageDays >= minAgeDays && idleDays >= minIdleDays;
   const reasons = [];
   const unmet = [];
   if (open > 0) unmet.push(`${open} 条未收尾`);
   else reasons.push('0 条未收尾');
   if (status.done >= minClosed) reasons.push(`已收尾 ${status.done} 条`);
   else unmet.push(`已收尾 ${status.done} 条（< ${minClosed}）`);
-  if (ageDays >= minAgeDays) reasons.push(`龄期 ${ageDays} 天`);
-  else unmet.push(`龄期 ${ageDays} 天（< ${minAgeDays}）`);
-  if (idleDays >= minIdleDays) reasons.push(`闲置 ${idleDays} 天`);
-  else unmet.push(`闲置 ${idleDays} 天（< ${minIdleDays}）`);
-  const candidate =
-    !alreadyRetired && open === 0 && status.done >= minClosed && ageDays >= minAgeDays && idleDays >= minIdleDays;
+  if (completedIdle) {
+    // 走「已完成」通路时，龄期不再是门槛：别把「龄期 0.7 天（< 7）」当成未满足条件报出来。
+    reasons.push(`已完成且 ${idleHours} 小时无新产出`);
+  } else {
+    if (ageDays >= minAgeDays) reasons.push(`龄期 ${ageDays} 天`);
+    else unmet.push(`龄期 ${ageDays} 天（< ${minAgeDays}）`);
+    if (idleDays >= minIdleDays) reasons.push(`闲置 ${idleDays} 天`);
+    else unmet.push(`闲置 ${idleDays} 天（< ${minIdleDays}）`);
+  }
+  const candidate = !alreadyRetired && (completedIdle || agePath);
   if (alreadyRetired) reasons.unshift('已退役');
   return {
     candidate,
     ageDays,
     idleDays,
+    idleHours,
     closed: status.done,
     dropped: status.dropped,
     pending: status.pending,
@@ -11538,7 +11555,8 @@ function directionRetireSignal(dir, items, now = Date.now(), opts = {}) {
     lastActivityAt,
     reasons,
     unmet,
-    thresholds: { minClosed, minAgeDays, minIdleDays },
+    completedIdle,
+    thresholds: { minClosed, minAgeDays, minIdleDays, completeIdleHours },
   };
 }
 
