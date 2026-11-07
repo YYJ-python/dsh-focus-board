@@ -12142,7 +12142,17 @@ const TUNE_MIN_GAP_MS = 30 * 60 * 1000;
 
 function directionAutoTune(board, now = Date.now()) {
   const cfg = board.sched && typeof board.sched === 'object' ? board.sched : {};
-  const queued = Array.isArray(cfg.jobs) ? cfg.jobs.length : 0;
+  // f-485：队列积压也按「这条方向自己的 job」算。原来用全局 job 数，
+  // 别的方向一排队，所有方向都被收紧到 base/2 —— d-16 自身 0 条活仍每 30 分钟被翻一次
+  // （14:13/14:43/15:17/15:47 四条 autotune，openAuto 全是 0，全是 queued 触发的）。
+  const jobs = Array.isArray(cfg.jobs) ? cfg.jobs : [];
+  const itemById = new Map((board.items || []).map((item) => [textOf(item.id), item]));
+  const queuedOf = (dirId) => jobs.filter((job) => {
+    if (!job) return false;
+    if (textOf(job.kind) === 'direction') return textOf(job.directionId) === dirId;
+    const owner = itemById.get(textOf(job.itemId));
+    return Boolean(owner) && textOf(owner.directionId) === dirId;
+  }).length;
   // f-337：只数「还能被派活」的条目。blocked / pending 是不会自己往前走的
   // （等条件 / 等授权 / 主动搁置），把它们算进积压会让方向永久停在收紧档 ——
   // 实测 13 条 openAuto 里 10 条 blocked，autotune 因此从没放松过。
@@ -12173,6 +12183,7 @@ function directionAutoTune(board, now = Date.now()) {
     }
     const idleHours = lastProduced ? (now - lastProduced) / 3600000 : 0;
     const openAuto = openAutoOf(dir.id);
+    const queued = queuedOf(dir.id);
     let target = base;
     if (openAuto >= 3 || queued >= 2) target = Math.max(30, Math.round(base / 2));
     else if (openAuto === 0 && queued === 0 && idleHours >= 3) target = Math.min(240, base * 2);

@@ -207,6 +207,44 @@ ok(
   `first=${afterFirst} total=${tunes().length}`,
 );
 
+// 14) f-485：全局队列里全是别的方向的 job → 本方向不收紧（回基准）
+const foreignItems = Array.from({ length: 5 }, (_, i) => ({
+  id: `f-o${i}`,
+  directionId: 'd-2',
+  lane: 'auto',
+  status: 'done',
+  createdAt: T0,
+  updatedAt: T0,
+}));
+const foreignJobs = foreignItems.map((it, i) => ({ id: `j-o${i}`, kind: 'auto', itemId: it.id }));
+seed(foreignJobs, { lastRunAt: T0, baseIntervalMin: 60, schedule: { type: 'interval', intervalMin: 30 } }, foreignItems);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(
+  rows.some((row) => row.to === 60) && !rows.some((row) => row.to === 30),
+  '别的方向的 5 条 job 排队 → 本方向回基准 60（不被收紧）',
+  JSON.stringify(rows),
+);
+
+// 15) f-485：本方向自己有 2 条 job → 收紧
+const ownItems = Array.from({ length: 2 }, (_, i) => ({
+  id: `f-m${i}`,
+  directionId: 'd-1',
+  lane: 'auto',
+  status: 'done',
+  createdAt: T0,
+  updatedAt: T0,
+}));
+const ownJobs = ownItems.map((it, i) => ({ id: `j-m${i}`, kind: 'auto', itemId: it.id }));
+seed(ownJobs, { lastRunAt: T0, schedule: { type: 'interval', intervalMin: 60 } }, ownItems);
+board = __load();
+__tune(board, T0);
+__save(board);
+rows = tunes();
+ok(rows.some((row) => row.to === 30), '本方向自己 2 条 job → 收紧到 30', JSON.stringify(rows));
+
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 } catch {
