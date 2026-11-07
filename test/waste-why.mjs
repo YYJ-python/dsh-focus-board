@@ -56,6 +56,16 @@ for (const key of ['no-session', 'session-busy', 'session-silent']) {
 // ④ 归因只用当场可查的事实：不许出现「猜」的字面（timeout/unknown 之类兜底可以，但不能把推测写成原因）
 ok(!/why:\s*'unknown'/.test(raw), '归因里不写 unknown 兜底冒充结论');
 
+// ⑤ f-639：两档边界必须钉住 —— 空 sessionId 才是 no-session；有会话但不是机器建的是 human-session
+//    （f-633 的修复，别再被合并回「无机器会话」，那是 l-713 的坑）。
+ok(/if \(!sid\) return 'no-session';/.test(raw), '空 sessionId → no-session');
+ok(/if \(!session\) return 'human-session';/.test(raw), '有 sessionId 但不在 machineSessions → human-session');
+{
+  const report = fs.readFileSync(new URL('../scripts/sched-report.mjs', import.meta.url), 'utf8');
+  ok(/'human-session':/.test(report), '报告里 human-session 有自解释标签（不裸露英文键）');
+  ok(/样本是历史记录/.test(report), '报告标明「样本是历史记录，条目之后可能已收尾」');
+}
+
 console.log(`\n${pass} passed`);
 try {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

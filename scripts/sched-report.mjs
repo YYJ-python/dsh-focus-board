@@ -382,6 +382,23 @@ function main() {
       });
       const total = [...whyCount.values()].reduce((a, b) => a + b, 0);
       lines.push(`空转归因（窗口内 ${total} 条）：${parts.join(' / ')}`);
+      // f-639：样本里没有记录「条目当时的状态」，所以别拿样本里的 itemId 去对**现在的** status
+      // 下结论 —— 实测 20 条里有 16 条的条目后来已 done/blocked，那是「记录后才收尾」，
+      // 不是「已收尾还在记空转」（候选本来就被 openItems/isOpen 过滤掉了）。
+      const closedNow = (() => {
+        const byId = new Map(items.map((it) => [it.id, it]));
+        const seenIds = new Set(wasteRecent.map((row) => String((row && row.itemId) || '')));
+        let closed = 0;
+        for (const id of seenIds) {
+          const it = byId.get(id);
+          if (it && !['open', 'doing'].includes(String(it.status || ''))) closed += 1;
+        }
+        return { closed, total: seenIds.size };
+      })();
+      lines.push(
+        `  （口径：样本是历史记录，条目这之后可能已收尾 —— 现在 ${closedNow.closed}/${closedNow.total} 个样本条目已不在 open/doing；` +
+          `已收尾条目不会再被派发，判定入口是 openItems/isOpen）`,
+      );
     }
       lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
     }
