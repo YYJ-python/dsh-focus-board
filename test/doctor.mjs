@@ -37,6 +37,10 @@ const board = {
     { id: 'f-11', title: '机器卡了 50 小时', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - 3 * DAY, updatedAt: NOW - 50 * 3600 * 1000, stall: { owner: 'machine', note: '等下一次轮次跑到 done', at: NOW - 50 * 3600 * 1000 }, next: '等下一次轮次', links: [], plan: [] },
     { id: 'f-12', title: '等人回填的条目卡了 50 小时', status: 'blocked', lane: 'human', directionId: 'd-1', createdAt: NOW - 3 * DAY, updatedAt: NOW - 50 * 3600 * 1000, stall: { owner: 'human', note: '等望月回填', at: NOW - 50 * 3600 * 1000 }, next: '等回填', links: [], plan: [] },
     { id: 'f-13', title: '刚停一小时的机机条目', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, stall: { owner: 'machine', note: '等数据', at: NOW - 3600 * 1000 }, next: '等数据', links: [], plan: [] },
+    // f-414：同方向有 done + 「等宿主重载」的 blocked —— 这是合法等待态，不是「完成判断不一致」
+    { id: 'f-14', title: '已收尾的一条', status: 'done', lane: 'auto', directionId: 'd-7', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '做完了，见 docs/a.md', artifacts: ['docs/a.md'], links: [], plan: [] },
+    { id: 'f-15', title: '代码已落地等重载', status: 'blocked', lane: 'auto', directionId: 'd-7', createdAt: NOW - DAY, updatedAt: NOW - 600 * 1000, stall: { owner: 'machine', note: '代码与单测已落地；真机回读要等宿主重载' }, next: '重载后回读三条判据再收尾', links: [], plan: [] },
+    { id: 'f-16', title: '等人回填的已收尾方向里的活', status: 'blocked', lane: 'auto', directionId: 'd-7', createdAt: NOW - DAY, updatedAt: NOW - 600 * 1000, stall: { owner: 'human', note: '等望月回填截图' }, next: '等人回填', links: [], plan: [] },
   ],
   directions: [
     { id: 'd-1', title: '方向一', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
@@ -46,6 +50,8 @@ const board = {
     { id: 'd-4', title: '昨天建、今天零活动的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], createdAt: NOW - 2 * DAY },
     { id: 'd-5', title: '今天原生投递过的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], nativeDeliveredAt: NOW - 3600 * 1000, createdAt: NOW - 2 * DAY },
     { id: 'd-6', title: '建了 3 小时还没跑的间隔方向', enabled: true, cwd: process.cwd(), schedule: { type: 'interval', intervalMin: 30 }, runs: [], createdAt: NOW - 3 * 3600 * 1000 },
+    // f-414：done + 「等重载 / 等人」的 blocked 不算矛盾
+    { id: 'd-7', title: '方向七（有 done 也有等待态）', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
   ],
   sched: { jobs: [], runs: {} },
   actions: [],
@@ -89,6 +95,13 @@ ok(kinds.has('orphan-direction'), '抓到悬空方向');
 ok(kinds.has('orphan-link'), '抓到悬空关联');
 ok(kinds.has('blocked-satisfied'), '抓到「等授权但其实已授权」的 blocked');
 ok(kinds.has('direction-mixed'), '抓到同方向 done+blocked 的矛盾');
+{
+  // f-414：d-7 的 blocked 全是「等重载 / 等人」的合法等待态 → 不报；d-1 有 f-6「等数据」
+  // 这种没写清在等什么的机器停滞 → 仍要报。
+  const mixed = findings.filter((row) => row.kind === 'direction-mixed').map((row) => row.directionId);
+  ok(!mixed.includes('d-7'), 'done + 等宿主重载/等人的 blocked → 不算「完成判断不一致」');
+  ok(mixed.includes('d-1'), '没写清等什么的机器停滞仍算矛盾（别把真问题一起放行）');
+}
 ok(kinds.has('direction-silent'), '抓到「说好要跑今天没跑」');
 ok(kinds.has('done-no-artifact'), '抓到收尾无产物');
 
