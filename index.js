@@ -14460,12 +14460,16 @@ function refillLaneIfStalled(board, now = Date.now()) {
   };
   const gated = checkable.map((it) => ({ it, gate: gateOf(it) }));
   const ready = gated.filter((row) => !row.gate.dueAt || row.gate.passed === true);
-  const wakeTimes = gated.map((row) => row.gate.dueAt).filter((t) => t);
-  const wakeAt = wakeTimes.length ? Math.min(...wakeTimes) : 0;
-
-  // 上一个「到点时刻」还没到 → 整段跳过（连 lane-stalled 都不重复记，别刷日志/刷轮次）。
-  const wake = Number(sched.laneWakeAt || 0);
-  if (wake && now < wake) return;
+  // f-704：laneWakeAt 只当「展示 + 重算」用，不再一票否决整段逻辑。
+  // 它写的是「上一批判定里最早的那个到点时刻」，可候选集合会变（新的 blocked 进来、老的到点）。
+  // 实测 07:39：f-6 的门是 07:00（已过 39 分钟，判据是机器可核的 `tmall_data.brand_ad_raw > 0`），
+  // 而 laneWakeAt 被另一条 08:05 的门抬到 08:05 → 原来那句 `if (wake && now < wake) return;`
+  // 让整个函数在 08:05 之前不再判定，把更早的门永久挡掉。
+  // 现在只重算「未来最近的到点时刻」；要不要停手，由下面「有没有 ready 候选」决定。
+  const futureDue = gated
+    .filter((row) => row.gate.dueAt && row.gate.passed !== true && row.gate.dueAt > now)
+    .map((row) => row.gate.dueAt);
+  const wakeAt = futureDue.length ? Math.min(...futureDue) : 0;
 
   if (now - Number(sched.laneStalledAt || 0) >= LANE_STALL_LOG_MS) {
     board.sched = { ...sched, laneStalledAt: now };
@@ -14477,17 +14481,25 @@ function refillLaneIfStalled(board, now = Date.now()) {
     });
   }
   if (checkable.length && !ready.length) {
-    // 有可自检条目，但都在时间门后面 —— 记下最早那个时刻，到点再来（不推进 laneFillAt）。
+    // 有可自检条目，但都在时间门后面 —— 记下**未来最近**那个时刻，到点再来（不推进 laneFillAt）。
     const first = gated.filter((row) => row.gate.dueAt).sort((a, b) => a.gate.dueAt - b.gate.dueAt)[0];
+    const prevWake = Number(sched.laneWakeAt || 0);
     board.sched = {
       ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
       laneWakeAt: wakeAt,
+      laneWakeAtAt: now,
     };
-    logAction(board, 'scheduler', 'lane-fill-deferred', {
-      for: first ? textOf(first.it.id) : '',
-      dueLocal: first ? first.gate.dueLocal : '',
-      checkable: gated.length,
-    });
+    // f-704：wake 重算后可能每次 tick 都变（候选集合在动），但日志不能每 10 秒刷一条 ——
+    // 只在「时刻变了」或「距上次记录满 1 小时」时写，既留痕又不吃动作环。
+    if (wakeAt !== prevWake || now - Number(sched.laneDeferredAt || 0) >= LANE_STALL_LOG_MS) {
+      board.sched.laneDeferredAt = now;
+      logAction(board, 'scheduler', 'lane-fill-deferred', {
+        for: first ? textOf(first.it.id) : '',
+        dueLocal: first ? first.gate.dueLocal : '',
+        checkable: gated.length,
+        wakeAtNext: wakeAt ? new Date(wakeAt).toLocaleTimeString('zh-CN', { hour12: false }) : '',
+      });
+    }
     saveBoard(board);
     return;
   }
