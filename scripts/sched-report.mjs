@@ -56,6 +56,20 @@ const STALE_SEEN_MS = 6 * HOUR; // 老判据，沿用 f-148 的口径
 const NO_SCAN_MIN = 3; // 连续 3 轮没回话才算「不是偶然」
 const NO_SCAN_SEEN_MS = 1 * HOUR; // 刚派下去 / 刚换会话的不算死
 
+/**
+ * f-688 / f-699：空转归因的标签索引 —— 只描述事实，不写「正常/不算缺陷」这类评价。
+ * 键是**当前** why 取值（见 index.js 的 whyNoop）；旧键先经 WHY_ALIAS 归一，认不出的按历史样本单列。
+ * 前一版把「不在 machineSessions」一律叫「人的会话被借用」，逐条核对发现 12/12 其实是方向宿主会话。
+ */
+const WHY_LABELS = {
+  'no-session': '条目没有会话归属',
+  'direction-host': '落在方向宿主会话（机机车道）',
+  'machine-busy': '机机会话还在跑上一轮',
+  'machine-silent': '机机会话说完了但账本没改',
+  'human-chat': '落在人的对话里',
+  'session-switched': '本轮换过会话',
+};
+
 function readBoard() {
   const raw = fs.readFileSync(boardFile, 'utf8');
   return { board: JSON.parse(raw), bytes: Buffer.byteLength(raw) };
@@ -422,31 +436,36 @@ function main() {
       const runningTop = ranked.filter(isRunning).slice(0, 5);
       const historyRanked = ranked.filter((row) => !isRunning(row));
     // f-619：光有「谁在烧」不够，还要「为什么没产出」——三档全部来自账本里当场可核的事实。
+    // f-699：先归一标签再计数 —— `session-busy` 是 `machine-busy` 的旧名，两个字面量各打一行
+    // 会让读者以为是两种原因（实测 06:03：「机机会话还在跑上一轮 3 / 机机会话还在跑上一轮 3」）。
+    const WHY_ALIAS = new Map([
+      ['session-busy', 'machine-busy'],
+      ['session-silent', 'machine-silent'],
+    ]);
     const whyCount = new Map();
+    const legacyWhy = new Map();
     for (const row of wasteRecent) {
-      const key = String((row && row.why) || 'unknown');
+      const raw = String((row && row.why) || 'unknown');
+      const key = WHY_ALIAS.get(raw) || raw;
+      if (!WHY_LABELS[key]) {
+        // 认不出的键就是旧标签（f-688 之前叫 human-session / no-session）—— 语义已被推翻，
+        // 不混进当前分布，单独一行标「历史样本」，否则「人在借会话」这个假因会被第三次当真。
+        legacyWhy.set(key, (legacyWhy.get(key) || 0) + 1);
+        continue;
+      }
       whyCount.set(key, (whyCount.get(key) || 0) + 1);
     }
-    if (whyCount.size) {
-      const LABELS = {
-        // f-688：标签只描述事实，不写「正常/不算缺陷」—— 评价会让人把该查的桶当结论收下。
-        // 前一版把「不在 machineSessions」一律叫「人的会话被借用」，逐条核对发现 12/12 其实是
-        // 方向宿主会话（机机车道自己的会话）。
-        'no-session': '条目没有会话归属',
-        'direction-host': '落在方向宿主会话（机机车道）',
-        'machine-busy': '机机会话还在跑上一轮',
-        'machine-silent': '机机会话说完了但账本没改',
-        'session-busy': '机机会话还在跑上一轮',
-        'session-silent': '会话说完了但账本没改',
-        'human-chat': '落在人的对话里',
-        'session-switched': '本轮换过会话',
-      };
-      const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => {
-        const label = LABELS[key] || key;
-        return `${label} ${n}`;
-      });
+    if (whyCount.size || legacyWhy.size) {
+      const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => `${WHY_LABELS[key]} ${n}`);
       const total = [...whyCount.values()].reduce((a, b) => a + b, 0);
-      lines.push(`空转归因（窗口内 ${total} 条）：${parts.join(' / ')}`);
+      const legacyParts = [...legacyWhy.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => `${key} ${n}`);
+      const legacyTotal = [...legacyWhy.values()].reduce((a, b) => a + b, 0);
+      lines.push(
+        `空转归因（窗口内 ${total + legacyTotal} 条）：${parts.length ? parts.join(' / ') : '（当前标签下没有样本）'}` +
+          (legacyTotal
+            ? `；另有历史样本（旧标签）${legacyTotal} 条：${legacyParts.join(' / ')} —— 这些标签已被 f-688 推翻，不计入上面的分布`
+            : ''),
+      );
       // f-639：样本里没有记录「条目当时的状态」，所以别拿样本里的 itemId 去对**现在的** status
       // 下结论 —— 实测 20 条里有 16 条的条目后来已 done/blocked，那是「记录后才收尾」，
       // 不是「已收尾还在记空转」（候选本来就被 openItems/isOpen 过滤掉了）。
@@ -519,7 +538,27 @@ function main() {
         if (!eff.total) {
           current = 'N/A（近窗口没有空转样本可拆）';
         } else if (eff.rate === null) {
-          current = `N/A（可推进 ${eff.advanceable} 条；近 ${eff.total} 条空转样本 ${eff.excludedClosed} 条属已收尾/已停条目 —— 左边 ${rate}% 是存量，不能读作当前效率）`;
+          // f-699：可推进 0 条时不能只说 N/A —— 读者最想知道的是「那在等什么」。
+          // 时刻全部取自 blocked-audit 的 classifyRecovery（与下面「blocked 复查」行同一实现，
+          // 不另写一套解析），所以两行对得上。
+          const waiting = machine
+            .filter((it) => it && it.status === 'blocked')
+            .map((it) => {
+              const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
+              const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
+              const rc = classifyRecovery(text, stall, new Date(now));
+              return { id: String(it.id), due: String(rc.dueLocal || ''), kinds: rc.kinds || [] };
+            });
+          const timed = waiting.filter((w) => w.due).sort((a, b) => a.due.localeCompare(b.due));
+          const eventWait = waiting.length - timed.length;
+          const head = timed.slice(0, 4).map((w) => `${w.id} 等 ${w.due}`).join('、');
+          const waitText = waiting.length
+            ? `车道在等 ${waiting.length} 条 blocked：${head || '没有能解析出时刻的'}${timed.length > 4 ? ' …' : ''}` +
+              (eventWait ? `；另有 ${eventWait} 条没有时刻（事件门 / 等人）` : '')
+            : '车道里没有 blocked 条目';
+          current =
+            `N/A（可推进 ${eff.advanceable} 条；近 ${eff.total} 条空转样本 ${eff.excludedClosed} 条属已收尾/已停条目 —— 左边 ${rate}% 是存量，不能读作当前效率）` +
+            ` —— ${waitText}（明细见下面「blocked 复查」行）`;
         } else {
           current = `近 ${eff.total} 条空转样本里仍在办 ${eff.included} 条（${Math.round(eff.rate * 100)}%），已收尾/已停 ${eff.excludedClosed} 条不计`;
         }
