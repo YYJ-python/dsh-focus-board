@@ -1937,50 +1937,8 @@ function useBoard() {
         ...(folded
           ? []
           : [
-              (() => {
-                // 超级焦点（f-362）：条带里也用金色标出来，和面板同一条，不各说各话。
-                const sf = board && board.superFocus;
-                if (!sf || !sf.id) return null;
-                const item = (items || []).find((entry) => entry.id === sf.id);
-                if (!item) return null;
-                return h(
-                  'div',
-                  {
-                    'data-fb-super-strip': item.id,
-                    style: {
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      padding: '5px 10px',
-                      borderRadius: 8,
-                      border: '2px solid #f59e0b',
-                      background: 'linear-gradient(90deg, rgba(245,158,11,.18), rgba(245,158,11,.04))',
-                    },
-                  },
-                  h('span', { style: { fontSize: 14, lineHeight: 1 } }, '★'),
-                  h(
-                    'span',
-                    { style: { fontSize: 11, fontWeight: 800, color: '#b45309', letterSpacing: 1, whiteSpace: 'nowrap' } },
-                    sf.by === 'human' ? '超级焦点' : '超级焦点·自选',
-                  ),
-                  h(
-                    'span',
-                    {
-                      style: {
-                        fontSize: 12,
-                        fontWeight: 700,
-                        flex: 1,
-                        minWidth: 0,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      },
-                    },
-                    `${item.id} ${item.title}`,
-                  ),
-                );
-              })(),
               ...shown.map((item) => {
+          const isSuperRow = Boolean(board && board.superFocus && board.superFocus.id === item.id);
           const step = currentStep(item);
           const progress =
             item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total}` : '';
@@ -2009,11 +1967,18 @@ function useBoard() {
                 flexDirection: 'column',
                 gap: 4,
                 padding: expanded ? '8px 10px' : '3px 10px',
-                border: `1px ${locked ? 'dashed' : 'solid'} ${
-                  expanded ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-border-l1)'
-                }`,
+                // 超级焦点（f-370）：就在它自己的位置上做特别显示，不另开一行。
+                border: isSuperRow
+                  ? '2px solid #f59e0b'
+                  : `1px ${locked ? 'dashed' : 'solid'} ${
+                      expanded ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-border-l1)'
+                    }`,
                 borderRadius: 8,
-                background: expanded ? 'var(--dsw-alias-bg-base)' : 'transparent',
+                background: isSuperRow
+                  ? 'linear-gradient(90deg, rgba(245,158,11,.14), rgba(245,158,11,.03))'
+                  : expanded
+                    ? 'var(--dsw-alias-bg-base)'
+                    : 'transparent',
                 cursor: locked ? 'not-allowed' : 'pointer',
                 opacity: locked ? 0.6 : 1,
                 filter: locked ? 'saturate(0.45)' : 'none',
@@ -2024,7 +1989,16 @@ function useBoard() {
               { style: { display: 'flex', alignItems: 'center', gap: 8 } },
               dot(item.status),
               h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, item.id),
-              h('span', { style: { fontWeight: 600, fontSize: 13 } }, item.title),
+              isSuperRow ? h('span', { title: '超级焦点', style: { color: '#b45309', lineHeight: 1 } }, '★') : null,
+              h(
+                'span',
+                {
+                  style: isSuperRow
+                    ? { fontWeight: 800, fontSize: 13, color: '#b45309' }
+                    : { fontWeight: 600, fontSize: 13 },
+                },
+                item.title,
+              ),
               h(
                 'span',
                 {
@@ -5332,6 +5306,8 @@ function TraceBlock(props) {
               ...humanItems.map((item) => {
                 const progress = item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total} 步` : '还没拆步';
                 const blocker = item.status === 'blocked' ? item.stallNote || (item.loop && item.loop.why) || '受阻' : '';
+                // 超级焦点（f-370）：不另开区，就在它自己这张卡上做特别显示。
+                const isSuper = Boolean(board && board.superFocus && board.superFocus.id === item.id);
                 return h(
                   'div',
                   {
@@ -5342,14 +5318,20 @@ function TraceBlock(props) {
                       gap: 6,
                       padding: '10px 12px',
                       borderRadius: 10,
-                      border: `1px solid ${item.status === 'blocked' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
-                      background: 'var(--dsw-alias-bg-layer-1)',
+                      border: isSuper
+                        ? '2px solid #f59e0b'
+                        : `1px solid ${item.status === 'blocked' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
+                      background: isSuper
+                        ? 'linear-gradient(90deg, rgba(245,158,11,.14), rgba(245,158,11,.03))'
+                        : 'var(--dsw-alias-bg-layer-1)',
+                      boxShadow: isSuper ? '0 0 0 1px rgba(245,158,11,.22), 0 6px 18px rgba(245,158,11,.14)' : 'none',
                     },
                   },
                   h(
                     'div',
                     { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                     h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
+                    isSuper ? h('span', { title: '超级焦点', style: { color: '#b45309', fontSize: 12 } }, '★ 超级焦点') : null,
                     h('span', { style: { fontSize: 12, fontWeight: 600 } }, labelOf(item.directionId)),
                     h(
                       'span',
@@ -5463,14 +5445,24 @@ function TraceBlock(props) {
                           gap: 6,
                           padding: '10px 12px',
                           borderRadius: 10,
-                          border: '1px solid var(--dsw-alias-border-l1)',
-                          background: 'var(--dsw-alias-bg-layer-1)',
+                          // 超级焦点（f-370）：原地高亮，不另开区。
+                          border:
+                            board && board.superFocus && board.superFocus.id === item.id
+                              ? '2px solid #f59e0b'
+                              : '1px solid var(--dsw-alias-border-l1)',
+                          background:
+                            board && board.superFocus && board.superFocus.id === item.id
+                              ? 'linear-gradient(90deg, rgba(245,158,11,.14), rgba(245,158,11,.03))'
+                              : 'var(--dsw-alias-bg-layer-1)',
                         },
                       },
                       h(
                         'div',
                         { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                         h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
+                        board && board.superFocus && board.superFocus.id === item.id
+                          ? h('span', { title: '超级焦点', style: { color: '#b45309', fontSize: 11 } }, '★')
+                          : null,
                         h('span', { style: { fontSize: 13, fontWeight: 600 } }, item.title),
                         item.origin === 'human'
                           ? h(
@@ -8807,84 +8799,6 @@ function TraceBlock(props) {
             background: 'var(--dsw-alias-bg-base)',
           },
         },
-        (() => {
-          // 超级焦点（f-362）：面板最顶一条金色横幅 —— 唯一、最刺眼，扫一眼就知道现在该看哪条。
-          const sf = board && board.superFocus;
-          if (!sf || !sf.id) return null;
-          // 超级焦点可能是机机条目（不在 open 列表里），所以优先用 payload 直接给的那份摘要。
-          const item = sf.item || (items || []).find((entry) => entry.id === sf.id);
-          if (!item) return null;
-          const gold = '#b45309';
-          return h(
-            'div',
-            {
-              'data-fb-super': item.id,
-              style: {
-                display: 'flex',
-                alignItems: 'center',
-                gap: 10,
-                padding: '10px 12px',
-                borderRadius: 12,
-                border: '2px solid #f59e0b',
-                background: 'linear-gradient(90deg, rgba(245,158,11,.18), rgba(245,158,11,.04))',
-                boxShadow: '0 0 0 1px rgba(245,158,11,.25), 0 6px 18px rgba(245,158,11,.16)',
-              },
-            },
-            h('span', { style: { fontSize: 18, lineHeight: 1 } }, '★'),
-            h(
-              'span',
-              { style: { fontSize: 11, fontWeight: 800, color: gold, letterSpacing: 1.5, whiteSpace: 'nowrap' } },
-              sf.by === 'human' ? '超级焦点 · 人工指定' : '超级焦点 · 机器自选',
-            ),
-            h(
-              'span',
-              {
-                title:
-                  '最高调度优先：不受静默窗 / 白天窗口 / 小时上限 / 每日上限 / 轮次上限 / 冷却时间影响，上一轮结束立即排下一轮（f-368）',
-                style: {
-                  fontSize: 10,
-                  fontWeight: 700,
-                  color: gold,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  border: `1px solid ${gold}`,
-                  whiteSpace: 'nowrap',
-                },
-              },
-              '⚡ 零等待 · 最高优先',
-            ),
-            h(
-              'span',
-              {
-                style: {
-                  fontSize: 13,
-                  fontWeight: 700,
-                  color: 'var(--dsw-alias-label-primary)',
-                  flex: 1,
-                  minWidth: 0,
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                },
-              },
-              `${item.id} ${item.title}`,
-            ),
-            h(
-              'span',
-              {
-                style: {
-                  fontSize: 12,
-                  color: gold,
-                  maxWidth: '42%',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                },
-              },
-              item.next || item.stallNote || '',
-            ),
-          );
-        })(),
         h(
           'div',
           { style: { display: 'flex', alignItems: 'baseline', gap: 10 } },
