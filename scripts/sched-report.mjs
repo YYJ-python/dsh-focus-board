@@ -355,15 +355,23 @@ function main() {
         byItem.set(id, prev);
       }
       const nowMs = Date.now();
+      const fmtTop = (rowsList) =>
+        rowsList
+          .map((row) => {
+            const agoMin = row.lastAt ? Math.max(0, Math.round((nowMs - row.lastAt) / 60000)) : -1;
+            const tag = row.super ? ' ⚡超焦' : '';
+            return `${row.id}×${row.count}${tag}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
+          })
+          .join('、');
+      // f-668：以前 Top5 不分「在办 / 历史」—— 03:10 实测 5/5 全是已收尾/已丢弃条目，
+      // 行文却是「谁在烧轮次」，读起来像「现在这 5 条在烧」，而真正在办的条目其实是 0。
+      // 现在按 item.status 分两组：open|doing = 在办；其余（done/dropped/blocked）= 历史/已停。
+      const statusOf = new Map(items.map((it) => [String(it.id), String(it.status || '')]));
+      const isRunning = (row) => ['open', 'doing'].includes(statusOf.get(row.id) || '');
       // f-607：先按真实条数（谁烧得最多），再按 idle —— 以前只按 idle，分桶后条数才有区分度。
-      const top = [...byItem.values()].sort((a, b) => b.count - a.count || b.idle - a.idle).slice(0, 5);
-      const text = top
-        .map((row) => {
-          const agoMin = row.lastAt ? Math.max(0, Math.round((nowMs - row.lastAt) / 60000)) : -1;
-          const tag = row.super ? ' ⚡超焦' : '';
-          return `${row.id}×${row.count}${tag}${row.idle >= 3 ? `(idle=${row.idle} ⚠ 该换路子)` : `(idle=${row.idle})`}${agoMin >= 0 ? ` ${agoMin} 分钟前` : ''}`;
-        })
-        .join('、');
+      const ranked = [...byItem.values()].sort((a, b) => b.count - a.count || b.idle - a.idle);
+      const runningTop = ranked.filter(isRunning).slice(0, 5);
+      const historyRanked = ranked.filter((row) => !isRunning(row));
     // f-619：光有「谁在烧」不够，还要「为什么没产出」——三档全部来自账本里当场可核的事实。
     const whyCount = new Map();
     for (const row of wasteRecent) {
@@ -421,7 +429,22 @@ function main() {
           `判定入口是 schedTick 的 open|doing 白名单）`,
       );
     }
-      lines.push(`空转 Top${top.length}（谁在烧轮次）：${text} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`);
+      if (runningTop.length) {
+        lines.push(
+          `空转 Top${runningTop.length}（在办条目 · 谁在烧轮次）：${fmtTop(runningTop)} —— 同一批条目反复派、每轮只写 note 就是空转；idle≥3 该换路子，别等到 5 轮被强制打停`,
+        );
+      } else {
+        lines.push('空转 Top（在办条目）：当前没有在办条目在烧轮次（车道可推进 0 条 → 看上面 blocked 复查行）');
+      }
+      if (historyRanked.length) {
+        const lastHistoryAt = historyRanked.reduce((max, row) => Math.max(max, Number(row.lastAt || 0)), 0);
+        const historyAgoMin = lastHistoryAt ? Math.max(0, Math.round((nowMs - lastHistoryAt) / 60000)) : -1;
+        const historySamples = historyRanked.reduce((sum, row) => sum + Number(row.count || 0), 0);
+        lines.push(
+          `空转历史样本 ${historySamples} 条（${historyRanked.length} 个条目已收尾/已停${historyAgoMin >= 0 ? `，最近一次 ${historyAgoMin} 分钟前` : ''}）` +
+            ' —— 这些不会再被派发，别拿来判断当前节奏',
+        );
+      }
     }
   }
   lines.push(
