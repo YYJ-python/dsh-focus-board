@@ -256,6 +256,23 @@ function main() {
       lines.push(`串行跳过 累计 ${skipped} 条（同目标正在被改${at ? `，最近 ${fmtAgo(at)}` : ''}）`);
     }
   }
+  // f-489：空转明细 —— 谁在空转、属于哪一类（判据①要降到 80% 以上，先得说清这 8 次是谁）。
+  {
+    const recent = Array.isArray(stats.waste && stats.waste.recent) ? stats.waste.recent : [];
+    if (recent.length) {
+      const byItem = new Map();
+      for (const row of recent) {
+        const key = `${row.itemId}|${row.kind}`;
+        byItem.set(key, (byItem.get(key) || 0) + 1);
+      }
+      const top = [...byItem.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 3)
+        .map(([key, count]) => `${key.split('|')[0]}(${key.split('|')[1]})×${count}`);
+      const lastAt = recent[recent.length - 1] && Number(recent[recent.length - 1].at || 0);
+      lines.push(`空转明细 最近 ${recent.length} 条里前 3：${top.join('、')}${lastAt ? `（最近 ${fmtAgo(lastAt)}）` : ''}`);
+    }
+  }
   const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
   if (staleSeen.length) {
     lines.push(

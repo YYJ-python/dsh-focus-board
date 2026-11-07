@@ -318,6 +318,11 @@ function mergeBoardSidecar(board, file) {
       rounds: maxNum(diskWaste && diskWaste.rounds, memoWaste && memoWaste.rounds),
       noop: maxNum(diskWaste && diskWaste.noop, memoWaste && memoWaste.noop),
       lastNoopAt: maxNum(diskWaste && diskWaste.lastNoopAt, memoWaste && memoWaste.lastNoopAt),
+      // f-489：空转明细环也按「并集」并回（max 语义对它无效 —— 两份各有各的样本）。
+      recent: mergeWasteRecent(
+        diskWaste && diskWaste.recent,
+        memoWaste && memoWaste.recent,
+      ),
     };
   }
   for (const key of ['doctorAt', 'machineQuietAt']) {
@@ -325,6 +330,51 @@ function mergeBoardSidecar(board, file) {
     if (merged) memo[key] = merged;
   }
   board.sched = memo;
+}
+
+/**
+ * f-489：空转明细环 —— 只记「哪一条、哪一类空转」，不做任何限制。
+ *
+ * 为什么要它：判据①（有效轮次率 ≥80%）实测只有 62%，而 waste 只有 rounds/noop 两个数，
+ * 想说清「这 8 次空转是谁」只能猜。样本上限 20 条（足够看清模式，又不撑大账本）。
+ *
+ * kind 只按能观测到的事实分，不猜：
+ *   no-scan  扫描序号没前进（收料/扫描侧的问题）
+ *   no-write 序号跟上了但账本没被改写（会话回了但没有落账）
+ */
+const WASTE_RECENT_MAX = 20;
+
+function mergeWasteRecent(a, b) {
+  const rows = [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]
+    .filter((row) => row && row.itemId)
+    .map((row) => ({
+      itemId: textOf(row.itemId),
+      at: Number(row.at || 0),
+      kind: textOf(row.kind) || 'unknown',
+      idle: Number(row.idle || 0),
+      sentAgoMin: Number(row.sentAgoMin || 0),
+      noteAgoMin: Number(row.noteAgoMin === undefined ? -1 : row.noteAgoMin),
+    }));
+  const seen = new Set();
+  const out = [];
+  for (const row of rows.sort((x, y) => x.at - y.at)) {
+    const key = `${row.itemId}@${row.at}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out.slice(-WASTE_RECENT_MAX);
+}
+
+/** 往 waste 里记一条空转明细（返回新的 waste 对象，不改入参）。 */
+function pushWasteNoop(waste, entry) {
+  const base = waste && typeof waste === 'object' ? waste : {};
+  return {
+    ...base,
+    noop: Number(base.noop || 0) + 1,
+    lastNoopAt: Number(entry && entry.at) || Date.now(),
+    recent: mergeWasteRecent(base.recent, [entry || {}]),
+  };
 }
 
 function saveBoard(board) {
@@ -13275,12 +13325,20 @@ function schedTick(now = Date.now()) {
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       // 浪费台账（f-375）：这一轮没推进 → 记一笔「花了但没用」，供 sched-report 算产出率。
+      // f-489：连「是谁、哪一类」一起记（只记样本，不做任何限制），否则 62% 的有效率无从下手。
       if (board.sched && typeof board.sched === 'object') {
-        board.sched.waste = {
-          ...(board.sched.waste && typeof board.sched.waste === 'object' ? board.sched.waste : {}),
-          noop: Number((board.sched.waste && board.sched.waste.noop) || 0) + 1,
-          lastNoopAt: now,
-        };
+        const lastNoteAt = Array.isArray(item.notes) && item.notes.length
+          ? Number(item.notes[item.notes.length - 1].at || 0)
+          : 0;
+        board.sched.waste = pushWasteNoop(board.sched.waste, {
+          itemId: item.id,
+          at: now,
+          // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；跟上了但账本没被改写 = no-write。
+          kind: generation < lastGeneration ? 'no-scan' : 'no-write',
+          idle,
+          sentAgoMin: sentAt ? Math.round((now - sentAt) / 60000) : 0,
+          noteAgoMin: lastNoteAt ? Math.round((now - lastNoteAt) / 60000) : -1,
+        });
       }
       // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)) };
