@@ -325,7 +325,10 @@ function mergeBoardSidecar(board, file) {
       ),
     };
   }
-  for (const key of ['doctorAt', 'machineQuietAt']) {
+  // f-601：autoAt / scanAt 也是「单调增」的节流标记 —— 不在保护名单里时，任何一次
+  // 旧快照回写都会把它们抹成 null，于是 autoMaintain（1 小时）与 scanAnswers 的节流失效、
+  // 七品质「主动」探针也会读成「从没派发」。与 doctorAt / machineQuietAt 同一口径。
+  for (const key of ['doctorAt', 'machineQuietAt', 'autoAt', 'scanAt']) {
     const merged = maxNum(diskSched[key], memo[key]);
     if (merged) memo[key] = merged;
   }
@@ -1902,8 +1905,13 @@ function qualitySnapshot(board, now = Date.now()) {
   // 2 主动：机器轮次在转，且最近 2 小时内有派发
   {
     const rounds = Number((waste && waste.rounds) || 0);
-    // 真实字段是 sched.autoAt（每次机器派发写），别猜 lastAutoAt（实测根本没这个键）。
-    const last = Number(sched.autoAt || sched.lastPluginSendAt || sched.lastDirectionAt || 0);
+    // f-601：判断「主动源还活着」要看**每 tick 都写**的信号（lastTick / 最近一次空转记账），
+    // 不要读 autoAt —— 那是 1 小时一次的节流标记，被旧快照抹掉时会把「刚跑过」误报成「几小时没跑」。
+    const last = Math.max(
+      Number(sched.lastTick || 0),
+      Number((waste && waste.lastNoopAt) || 0),
+      Number(sched.autoAt || 0),
+    );
     if (!rounds) add('proactive', '主动', 'gap', 'waste.rounds=0（机机轮次一次都没记）');
     else if (last && now - last <= 2 * 3600000) add('proactive', '主动', 'ok', `${rounds} 轮，最近派发 ${Math.round((now - last) / 60000)} 分钟前`);
     else add('proactive', '主动', 'gap', `${rounds} 轮，但最近派发在 ${last ? Math.round((now - last) / 3600000) + ' 小时前' : '从没记过'}`);
