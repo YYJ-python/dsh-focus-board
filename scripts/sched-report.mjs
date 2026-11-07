@@ -315,6 +315,13 @@ function main() {
     effective:
       sched.waste && typeof sched.waste === 'object' ? effectiveRate(board, sched.waste) : null,
     // f-698：派发归属也要进 stats 白名单（f-407 的坑：漏键 = 下游永远走空分支）。
+    // f-702：退役方向的原生定时任务必须为 0（有就是白烧小时级唤醒）。
+    retiredDirs: (() => {
+      const dirs = Array.isArray(board.directions) ? board.directions : [];
+      const retired = dirs.filter((dir) => dir && String(dir.status || '') === 'retired');
+      const alive = retired.filter((dir) => String(dir.nativeScheduleId || '').trim());
+      return { total: retired.length, withNative: alive.map((dir) => dir.id), ids: retired.map((dir) => dir.id) };
+    })(),
     dispatch: dispatchAttributionWithinHour(board, now),
     serializedSkipped: Number(sched.serializedSkipped || 0),
     serializedAt: Number(sched.serializedAt || 0),
@@ -876,6 +883,22 @@ function main() {
   // f-180：靠原生「自动化任务」驱动的方向，投递记录只在宿主那边的 schedule 存储里；
   // 插件这边现在把投递时刻回写到方向（nativeDeliveredAt/nativeNextAt），报告把这一行露出来，
   // 让「从没投递」和「投递了但没干活」一眼可分。
+  // f-702（d-19 口径）：退役的方向不该再有任何「按点醒来」—— 一次空醒就是一次纯烧钱。
+  // 实测 2026-11-08 06:45 d-20 退役、宿主任务被删；但这条不变量原来没人查，谁的手一抖
+  // 留下 nativeScheduleId，就会继续每小时醒一次、每次只证明「同一件事已经做完了」。
+  {
+    const dirs = Array.isArray(board.directions) ? board.directions : [];
+    const retired = dirs.filter((dir) => dir && String(dir.status || '') === 'retired');
+    const alive = retired.filter((dir) => String(dir.nativeScheduleId || '').trim());
+    if (alive.length) {
+      lines.push(
+        `⚠ 退役方向仍挂着原生定时任务 ${alive.length} 条：${alive
+          .slice(0, 6)
+          .map((dir) => `${dir.id}（${String(dir.nativeScheduleId).slice(0, 20)}）`)
+          .join('、')} —— 会继续按节奏空醒；去「自动化任务」删掉，或 focus direction 里清掉 nativeScheduleId`,
+      );
+    }
+  }
   const nativeDirs = (Array.isArray(board.directions) ? board.directions : []).filter(
     (dir) => dir && dir.nativeScheduleId && Number(dir.nativeDeliveredAt || 0) > 0,
   );
