@@ -45,7 +45,9 @@ const r1 = __dirty('superassets', 10, 'main');
 const b1 = __load();
 const it1 = b1.items.find((x) => x.id === r1.id);
 ok(r1.ok && !r1.reused && it1, '造出条目');
-ok(it1.lane === 'auto' && it1.directionId === 'd-8', 'lane=auto + direction=d-8（机机页）');
+// f-341 起 `directionId` 留空（以前固定写 d-8 —— 那是个已退役方向，条目会被挂在死方向上）。
+// 补挂交给 doctor 的 auto-item-orphan，且只补到 active 方向。
+ok(it1.lane === 'auto' && it1.directionId === '', 'lane=auto + 方向留空（不落进已退役方向）');
 ok(it1.stall && it1.stall.owner === 'machine', 'stall 归机器，不再「等人点头」');
 ok(it1.verify && it1.verify.mode === 'machine', '结果由机器自己核');
 ok(/映射/.test(it1.next) && /commit/.test(it1.next), 'next 写明：先判归属，独立才 commit');
