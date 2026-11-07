@@ -166,6 +166,28 @@ if (!APPLY) {
   if (!VERIFY && !WAIT_MIN) console.log('\n预演：没有改任何文件。真要生效跑 `--check --apply`（会 recompose，插件停启几秒）。');
   process.exitCode = verdict !== null ? verdict : failures.length ? 1 : 0;
 } else {
+  // 3.5) f-503 现场发现：profile 里的是**拷贝**（不是 link），仓库改完必须先同步过去，
+  // 否则 recompose 成功也只是把**旧的**安装副本重新载入一遍 —— 今天一整天「提交了但不生效」
+  // 的真正原因就是这个（载入 17:09:30 的副本里没有 ensureSuperSession，仓库 17:23:01 已有）。
+  {
+    const installed = path.join(profile, 'node_modules', 'dsh-focus-board');
+    if (fs.existsSync(installed)) {
+      for (const name of ['index.js', 'client.js', 'package.json']) {
+        const from = path.join(here, '..', name);
+        const to = path.join(installed, name);
+        if (!fs.existsSync(from)) continue;
+        const same = fs.existsSync(to) && fs.readFileSync(from, 'utf8') === fs.readFileSync(to, 'utf8');
+        if (same) continue;
+        if (fs.existsSync(to)) {
+          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+          fs.copyFileSync(to, `${to}.bak-sync-${stamp}`);
+        }
+        fs.copyFileSync(from, to);
+        console.log(`     已同步 ${name} → profile（旧的一份留 .bak-sync-*）`);
+      }
+    }
+  }
+
   // 4) 触发：**必须让 patch 内容变**。2026-11-06 实测：只改 mtime（utimes）不触发 recompose
   //（app-boot 对 patch 内容做 diff，没变化就跳过）；追加一行注释即可，无副作用、可回滚。
   const requestAt = Date.now();
