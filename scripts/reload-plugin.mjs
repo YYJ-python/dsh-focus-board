@@ -154,7 +154,8 @@ if (WAIT_MIN > 0 && verdict !== 2 && !APPLY) {
 if (CHECK) {
   const syntax = spawnSync(process.execPath, ['--check', indexFile], { encoding: 'utf8', timeout: 60000 });
   step(syntax.status === 0, 'index.js 语法检查', (syntax.stderr || '').slice(0, 200));
-  for (const t of ['native-prompt', 'injection-size', 'machine-prompt']) {
+  // machine-readonly（f-617）：机机页只读 —— 每次重载都顺手确认没长回「给人类派活」的按钮。
+  for (const t of ['native-prompt', 'injection-size', 'machine-prompt', 'machine-readonly']) {
     const testFile = path.join(here, '..', 'test', `${t}.mjs`);
     if (!fs.existsSync(testFile)) continue;
     const run = spawnSync(process.execPath, [testFile], { encoding: 'utf8', timeout: 180000 });

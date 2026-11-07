@@ -5224,7 +5224,8 @@ function TraceBlock(props) {
 
     /**
      * 机机：大方向派出来的活，机器自己一轮轮推进。
-     * 这里只「看」，不需要人点任何东西；留两个刹车：叫停、收回人工。
+     * 只读：卡片上只留查阅（看全貌 / 运行记录）。「收回人工」已删 —— 机器把自己的活转给人类＝倒反天罡
+     * （望月 2026-11-07 第三次提同一类问题，口径同 l-421 / f-528）；唯一的刹车「叫停」收进默认收起的 ⚙。
      */
     function MachinePanel(props) {
       const board = props.board;
@@ -5234,6 +5235,8 @@ function TraceBlock(props) {
       const refresh = props.refresh || (() => {});
       const [busy, setBusy] = React.useState('');
       const [traceOf, setTraceOf] = React.useState('');
+      // 否决权：默认收起，不进日常路径（同大方向的 ⚙，f-528）。
+      const [vetoOf, setVetoOf] = React.useState('');
       const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
 
       const labelOf = (id) => {
@@ -5306,6 +5309,13 @@ function TraceBlock(props) {
             'div',
             { style: { marginTop: 6 } },
             '标着「🙋 你提的」是**你自己**写下的具体问题（在大方向卡片里填的，或你在对话里提到、被关键词识别后收进来的）。它们放在「焦点」页、带徽章，机器同样优先推；不过它们不套机机这条「不许向人要东西」的规矩 —— 你随时可以直接改、叫停或自己接手。',
+          ),
+          // 望月 2026-11-07 第三次提同一类问题（前两次：经验/工具 l-421、大方向 f-528）：
+          // 这一页只读，机器不向人要东西，也不把活转给人。否决权收进 ⚙，接手只走对话。
+          h(
+            'div',
+            { style: { marginTop: 6 } },
+            '这一页只读：机器不向你要东西，也不会把它的活退回给你（「收回人工」已去掉）。要否决某一条，点卡片上的 ⚙（默认收起，平时不用点）；真要自己接手，就在对话里说一句，机器会把条目移到人工车道。',
           ),
         ),
         humanItems.length
@@ -5429,7 +5439,8 @@ function TraceBlock(props) {
                     : null,
                   h(
                     'div',
-                    { style: { display: 'flex', gap: 8 } },
+                    { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                    // 查阅：只留这一个。其余动作不解决人类的问题，机器自己会做（望月 2026-11-07）。
                     h(
                       'button',
                       {
@@ -5443,23 +5454,40 @@ function TraceBlock(props) {
                       'button',
                       {
                         type: 'button',
-                        disabled: busy === item.id,
-                        onClick: () => act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
-                        style: BUTTON_STYLE,
+                        onClick: () => setVetoOf(vetoOf === item.id ? '' : item.id),
+                        title: '否决权（平时不用点）：只能叫停这一条',
+                        style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
                       },
-                      '⏸ 叫停这条',
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        disabled: busy === item.id,
-                        onClick: () => act(item, { id: item.id, lane: 'human' }, `${item.id} 已收回人工车道`),
-                        style: BUTTON_STYLE,
-                      },
-                      '收回人工',
+                      vetoOf === item.id ? '收起 ⚙' : '⚙',
                     ),
                   ),
+                  vetoOf === item.id
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            display: 'flex',
+                            gap: 8,
+                            alignItems: 'center',
+                            flexWrap: 'wrap',
+                            fontSize: 11,
+                            color: 'var(--dsw-alias-label-secondary)',
+                          },
+                        },
+                        h('span', null, '机器不请你管这条；真要停就点这里（或在对话里说一句）：'),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            disabled: busy === item.id,
+                            onClick: () =>
+                              act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
+                            style: BUTTON_STYLE,
+                          },
+                          '⏸ 叫停这条',
+                        ),
+                      )
+                    : null,
                 );
               }),
             )
@@ -5624,7 +5652,8 @@ function TraceBlock(props) {
                       h(SubagentStrip, { list: item.subagents }),
                       h(
                         'div',
-                        { style: { display: 'flex', gap: 8 } },
+                        { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                        // 查阅：只留这一个。其余动作不解决人类的问题，机器自己会做（望月 2026-11-07）。
                         h(
                           'button',
                           {
@@ -5638,23 +5667,40 @@ function TraceBlock(props) {
                           'button',
                           {
                             type: 'button',
-                            disabled: busy === item.id,
-                            onClick: () => act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
-                            style: BUTTON_STYLE,
+                            onClick: () => setVetoOf(vetoOf === item.id ? '' : item.id),
+                            title: '否决权（平时不用点）：只能叫停这一条',
+                            style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
                           },
-                          '⏸ 叫停这条',
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            disabled: busy === item.id,
-                            onClick: () => act(item, { id: item.id, lane: 'human' }, `${item.id} 已收回人工车道`),
-                            style: BUTTON_STYLE,
-                          },
-                          '收回人工',
+                          vetoOf === item.id ? '收起 ⚙' : '⚙',
                         ),
                       ),
+                      vetoOf === item.id
+                        ? h(
+                            'div',
+                            {
+                              style: {
+                                display: 'flex',
+                                gap: 8,
+                                alignItems: 'center',
+                                flexWrap: 'wrap',
+                                fontSize: 11,
+                                color: 'var(--dsw-alias-label-secondary)',
+                              },
+                            },
+                            h('span', null, '机器不请你管这条；真要停就点这里（或在对话里说一句）：'),
+                            h(
+                              'button',
+                              {
+                                type: 'button',
+                                disabled: busy === item.id,
+                                onClick: () =>
+                                  act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
+                                style: BUTTON_STYLE,
+                              },
+                              '⏸ 叫停这条',
+                            ),
+                          )
+                        : null,
                       traceOf === item.id
                         ? h(
                             'div',
