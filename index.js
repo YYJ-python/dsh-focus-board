@@ -14240,8 +14240,7 @@ function refillLaneIfStalled(board, now = Date.now()) {
       checkableIds: checkable.map((it) => textOf(it.id)).slice(0, 8),
     });
   }
-  if (now - Number(sched.laneFillAt || 0) < FILL_INTERVAL_MS) return;
-  if (!ready.length) {
+  if (checkable.length && !ready.length) {
     // 有可自检条目，但都在时间门后面 —— 记下最早那个时刻，到点再来（不推进 laneFillAt）。
     const first = gated.filter((row) => row.gate.dueAt).sort((a, b) => a.gate.dueAt - b.gate.dueAt)[0];
     board.sched = {
@@ -14256,6 +14255,7 @@ function refillLaneIfStalled(board, now = Date.now()) {
     saveBoard(board);
     return;
   }
+  if (now - Number(sched.laneFillAt || 0) < FILL_INTERVAL_MS) return;
 
   const target = ready
     .map((row) => row.it)
