@@ -3108,11 +3108,17 @@ async function ensureDirectionSession(controller, board, dir, probe = sessionSan
  * 所以这里给超级焦点留一条**专用会话**（第一次用时创建，之后复用）：它不和任何人抢队列，
  * 进来的提示词几乎立刻被执行。会话 id 记在 `board.sched.superSessionId`，人/机都能看见这条会话。
  */
-async function ensureSuperSession(controller, board, item) {
+async function ensureSuperSession(controller, board, item, deps = {}) {
   if (!controller || typeof controller.create !== 'function') throw new Error('宿主没有 sessionController.create');
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const bytesOf = typeof deps.sessionBytes === 'function' ? deps.sessionBytes : sessionBytesOf;
   const existing = textOf(sched.superSessionId);
-  if (existing && !isBadSandboxMode(sessionSandboxMode(existing))) return existing;
+  // f-616：超焦会话也要按体积轮换 —— autoTargetSession 那条路径对超焦被显式排除（`!isSuperTarget`），
+  // 于是它只增不减：实测 18:00 建、22:26 已 3.13MB（阈值 2.5MB），每轮都把整份历史重发一遍。
+  // 超限就新建一条接管，旧的留着只读（不删，别毁证据）。
+  const existingBytes = existing ? Number(bytesOf(existing) || 0) : 0;
+  const tooLong = existingBytes > SESSION_MAX_BYTES;
+  if (existing && !tooLong && !isBadSandboxMode(sessionSandboxMode(existing))) return existing;
   // 工作空间：条目自己记的 cwd > 所属方向的工作空间 > 进程目录。
   // 最后一级只是兜底：进程目录是 profile 目录（没有仓库上下文），所以留痕里记一笔 workspaceFrom，
   // 事后能看出这条会话是「没方向可用」才落在那儿的（2026-11-07 实测 f-509 探针就落在 profiles\desktop）。
@@ -3133,6 +3139,17 @@ async function ensureSuperSession(controller, board, item) {
   };
   saveBoard(board);
   logAction(board, 'machine', 'super-session-created', { sessionId, cwd: wanted, workspaceFrom, from: existing || '' });
+  // f-616：换人时把「为什么换」写清楚（旧会话多大、上限多少），事后可核对。
+  if (existing && tooLong) {
+    logAction(board, 'machine', 'super-session-rotated', {
+      from: existing,
+      to: sessionId,
+      bytes: existingBytes,
+      limit: SESSION_MAX_BYTES,
+      fromMB: Math.round((existingBytes / 1048576) * 100) / 100,
+    });
+    if (board.sched && typeof board.sched === 'object') board.sched.superRetired = [...(Array.isArray(sched.superRetired) ? sched.superRetired : []), existing].slice(-5);
+  }
   saveBoard(board);
   return sessionId;
 }

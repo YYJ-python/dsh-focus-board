@@ -134,4 +134,29 @@ ok(/super-session-fallback/.test(src), '建会话失败要留痕并退回原会�
   ok(memo2.sched.superSessionId === 'session-in-memo', '内存里已有就用内存的（磁盘旧值不覆盖）', memo2.sched.superSessionId);
 }
 
+/* 7) f-616：超焦会话超体积上限要轮换（不能只增不减） */
+{
+  const MB = 1024 * 1024;
+  writeBoard({ sched: { superSessionId: 'session-old-big', superSessionAt: 1 } });
+  const before = calls.length;
+  const rotated = await __ensure(controller, readBoard(), { id: 'f-super', directionId: 'd-x' }, { sessionBytes: () => 3.13 * MB });
+  ok(rotated !== 'session-old-big', `超限的旧超焦会话不被复用（实得 ${rotated}）`);
+  ok(calls.length === before + 1, '超限时真的新建了一条', String(calls.length - before));
+  const rb = readBoard();
+  ok(rb.sched.superSessionId === rotated, 'sched.superSessionId 换成新会话', String(rb.sched.superSessionId));
+  const rot = (rb.actions || []).filter((a) => a.type === 'super-session-rotated').pop();
+  ok(rot && rot.from === 'session-old-big' && rot.to === rotated, '留痕 super-session-rotated 带 from/to', JSON.stringify(rot));
+  ok(rot && Number(rot.bytes) > 2.5 * MB && Number(rot.limit) === 2.5 * MB, '留痕里带旧会话体积与上限', JSON.stringify(rot));
+  ok(Array.isArray(rb.sched.superRetired) && rb.sched.superRetired.includes('session-old-big'), '旧会话记进 superRetired（留着只读）', JSON.stringify(rb.sched.superRetired));
+}
+
+/* 8) f-616 反例：没超限就照旧复用，不许每轮新建 */
+{
+  writeBoard({ sched: { superSessionId: 'session-old-small', superSessionAt: 1 } });
+  const before = calls.length;
+  const reused = await __ensure(controller, readBoard(), { id: 'f-super', directionId: 'd-x' }, { sessionBytes: () => 1 * 1024 * 1024 });
+  ok(reused === 'session-old-small', `没超限就复用（实得 ${reused}）`);
+  ok(calls.length === before, '没超限时不新建', String(calls.length - before));
+}
+
 console.log(`\n${pass} passed`);
