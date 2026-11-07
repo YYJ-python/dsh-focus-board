@@ -228,6 +228,14 @@ function main() {
       if (autoJobs.length > 5) lines.push(`  （另有 ${autoJobs.length - 5} 条同序排队，未展开）`);
     }
   }
+  // f-483：同目标串行跳过的条数（多 agent 同时改同一个文件的保护，不算空转）。
+  {
+    const skipped = Number(stats.serializedSkipped || 0);
+    if (skipped) {
+      const at = Number(stats.serializedAt || 0);
+      lines.push(`串行跳过 累计 ${skipped} 条（同目标正在被改${at ? `，最近 ${fmtAgo(at)}` : ''}）`);
+    }
+  }
   const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
   if (staleSeen.length) {
     lines.push(

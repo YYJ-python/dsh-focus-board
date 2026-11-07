@@ -12752,6 +12752,52 @@ function compareMachinePriority(a, b) {
   return textOf(a && a.item && a.item.id).localeCompare(textOf(b && b.item && b.item.id));
 }
 
+/**
+ * f-483：这条活会改哪些文件/服务 —— 拿它做「同目标串行」，避免两个 agent 同时改一处。
+ *
+ * 今天（2026-11-07）实测代价：`plugins/dsh-focus-board/index.js` 在 55 分钟内被 10 次提交改动，
+ * 造成 3 次实际事故（改动被别人的 `git add -A` 带走 / 测试因他人改动变红 / 每次要重载时文件又被改了）。
+ *
+ * 口径：只认**带扩展名的文件路径**（`x.js`、`src/App.vue`…），归一到「仓:文件名」；
+ * 抓不到就返回空数组 = 不加锁（宁可不锁，也别把不相关的活串行掉）。
+ */
+const TARGET_FILE_RE = /(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:js|mjs|cjs|ts|vue|css|scss|sql|py|md|json|yaml|yml)/g;
+const TARGET_REPO_HINTS = [
+  'superportal',
+  'supercompute',
+  'superingest',
+  'supergate',
+  'superkite',
+  'superfocus',
+  'superassets',
+  'supertune',
+  'dsh-focus-board',
+];
+
+function targetKeysOf(item) {
+  const hay = [textOf(item && item.title), textOf(item && item.next), textOf(item && item.conclusion)]
+    .filter(Boolean)
+    .join(' ');
+  if (!hay) return [];
+  const lower = hay.toLowerCase();
+  const repo = TARGET_REPO_HINTS.find((name) => lower.includes(name)) || '';
+  const keys = new Set();
+  for (const match of hay.matchAll(TARGET_FILE_RE)) {
+    const base = textOf(match[0]).split('/').pop().toLowerCase();
+    if (!base) continue;
+    keys.add(repo ? `${repo}:${base}` : base);
+  }
+  return [...keys];
+}
+
+/** 本条目要的文件里，有没有已经被别的条目占住的（返回命中的那个键，没有就是空串）。 */
+function firstClashingTarget(item, busyTargets) {
+  const id = textOf(item && item.id);
+  const keys = targetKeysOf(item);
+  const clash = keys.find((key) => busyTargets.has(key) && busyTargets.get(key) !== id);
+  return { keys, clash: clash || '' };
+}
+
 function schedTick(now = Date.now()) {
   const board = loadBoard();
   const cfg = schedCfg(board);
@@ -13078,6 +13124,15 @@ function schedTick(now = Date.now()) {
     const target = openById.get(job.itemId);
     return Boolean(target && looksLikeDeploy(target));
   }).length;
+  // f-483：同目标串行 —— 先占住「队列里在途的活会改哪些文件」，本 tick 再排时跳过同目标的。
+  // 安全闸，不是冷静期：两个 agent 同时改同一个文件会互相覆盖（今天 55 分钟 10 次同文件提交）。
+  const busyTargets = new Map(); // targetKey -> 占着它的条目 id
+  for (const job of cfg.jobs) {
+    const target = openById.get(job.itemId);
+    if (!target) continue;
+    for (const key of targetKeysOf(target)) busyTargets.set(key, target.id);
+  }
+  let serializedOut = 0;
   for (const entry of machineQueue) {
     const item = entry.item;
     const priority = entry.priority || priorityOf(item);
@@ -13197,6 +13252,20 @@ function schedTick(now = Date.now()) {
       }
       continue;
     }
+    // f-483：同目标串行。安全闸，不是冷静期 —— 两个 agent 同时改同一个文件会互相覆盖
+    // （今天 55 分钟 10 次同文件提交，造成改动被 add -A 带走 / 测试被他人改动弄红）。
+    const { keys: targets, clash: clashKey } = firstClashingTarget(item, busyTargets);
+    if (clashKey) {
+      serializedOut += 1;
+      logAction(board, 'scheduler', 'auto-serialized', {
+        itemId: item.id,
+        target: clashKey,
+        holder: busyTargets.get(clashKey),
+        super: isSuperItem,
+      });
+      machineDirty = true;
+      continue;
+    }
     cfg.seq += 1;
     enqueued.push({
       id: `j-${cfg.seq}`,
@@ -13213,9 +13282,12 @@ function schedTick(now = Date.now()) {
       rank: priority.rank,
       why: priority.why,
       stallMin: Math.round(priority.stallMs / 60000),
+      // f-483：这条 job 占住的目标键，供本 tick 与下一轮在途判断用。
+      targets,
       // f-335：记下排队那一刻条目的 updatedAt；发车前如果它变大了（被改过/收尾），这轮就不发。
       itemUpdatedAt: Number(item.updatedAt || 0),
     });
+    for (const key of targets) busyTargets.set(key, item.id);
     autoQueued += 1;
     if (looksLikeDeploy(item)) deployQueued += 1;
     machineSent.push(now);
@@ -13230,6 +13302,12 @@ function schedTick(now = Date.now()) {
       autoStuck: '',
       lastKind: 'auto',
     };
+    machineDirty = true;
+  }
+  // f-483：本 tick 因「同目标正在被改」跳过的条数（报告里能看到，不算空转）。
+  if (serializedOut && board.sched && typeof board.sched === 'object') {
+    board.sched.serializedSkipped = Number((board.sched.serializedSkipped || 0) + serializedOut);
+    board.sched.serializedAt = now;
     machineDirty = true;
   }
   if (autoQueued) {
