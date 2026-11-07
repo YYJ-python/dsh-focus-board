@@ -6539,7 +6539,8 @@ function TraceBlock(props) {
       const [runsOf, setRunsOf] = React.useState('');
       const [traceOf, setTraceOf] = React.useState('');
       // 工作空间体检：真建一个会话、真跑一句命令，过程直接摊在这张卡下面。
-      const [probe, setProbe] = React.useState(null);
+      // 管理动作默认收起：日常路径只有查阅（望月 2026-11-07）
+      const [adminOf, setAdminOf] = React.useState('');
       // 识别关键词：人在对话里提到这些词时，那句话会被截流进这条方向。
       const [tags, setTags] = React.useState('');
       // 人提的具体问题：展开哪张卡的输入框 + 正在写的内容。
@@ -6917,7 +6918,7 @@ function TraceBlock(props) {
                         ? `下次 ${untilText(dir.nextAt)}`
                         : '已暂停',
                 ),
-            // 「评」：候选只提示，退役仍由人/方向自己点（f-333）。
+            // 「评」：候选持续 24h 由机器自己退役（f-528），到这里只是让人看见倒计时，不需要点任何东西。
             dir.retire && dir.retire.candidate
               ? h(
                   'span',
@@ -6925,7 +6926,12 @@ function TraceBlock(props) {
                     title: `判据：${(dir.retire.reasons || []).join(' · ')}`,
                     style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' },
                   },
-                  `可退役 · 闲置 ${dir.retire.idleDays} 天`,
+                  dir.retire.autoRetireAt
+                    ? `可退役 · 闲置 ${dir.retire.idleDays} 天 · 机器 ${Math.max(
+                        0,
+                        Math.ceil((dir.retire.autoRetireAt - Date.now()) / 3600000),
+                      )}h 后自动退役`
+                    : `可退役 · 闲置 ${dir.retire.idleDays} 天`,
                 )
               : null,
             dir.lastRunAt
@@ -7030,90 +7036,8 @@ function TraceBlock(props) {
                 ),
           h(
             'div',
-            { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-            dir.status === 'retired'
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: async () => {
-                      setBusy(true);
-                      const data = await postDirection({ action: 'run', id: dir.id });
-                      setBusy(false);
-                      if (!data) return say('排队失败（Host 没重载？）');
-                      say(
-                        data.queued
-                          ? `「${dir.title}」已排队，15 秒内由焦点台面板发出去`
-                          : data.note || '已经有一轮在队列里',
-                      );
-                      refresh();
-                    },
-                    style: { ...BUTTON_STYLE, fontWeight: 600 },
-                  },
-                  '立即执行一次',
-                ),
-            dir.status === 'retired'
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy,
-                    title: '在这个工作空间里真跑一句 node --version，看 shell 到底能不能起来',
-                    onClick: async () => {
-                      setBusy(true);
-                      const data = await postDirection({ action: 'probe', id: dir.id });
-                      setBusy(false);
-                      if (!data) return say('体检没发起（Host 没重载？）');
-                      if (data.error) return say(data.error);
-                      setProbe({ dirId: dir.id, sessionId: data.probeSessionId });
-                      say(`已在 ${dir.cwd} 里跑一句 node --version，结果在下面`);
-                    },
-                    style: BUTTON_STYLE,
-                  },
-                  '体检 shell',
-                ),
-            h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
-            dir.status === 'retired'
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => act({ action: 'restore', id: dir.id }, '已恢复'),
-                    style: { ...BUTTON_STYLE, fontWeight: 600 },
-                  },
-                  '↩ 恢复',
-                )
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () =>
-                      dir.status === 'proposed'
-                        ? act({ action: 'accept', id: dir.id }, '已采纳')
-                        : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
-                    style: BUTTON_STYLE,
-                  },
-                  dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
-                ),
-            dir.status === 'proposed' || dir.status === 'retired'
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy,
-                    onClick: () => {
-                      if (!window.confirm(`退役「${dir.title}」？之后不再派活，历史与条目保留，可随时恢复。`)) return;
-                      act({ action: 'retire', id: dir.id }, '已退役');
-                    },
-                    style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
-                  },
-                  '⏹ 退役',
-                ),
+            { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
+            // 查阅：只留这两个。其余手动按钮不解决任何人类的问题，机器自己会做（望月 2026-11-07）。
             h(
               'button',
               {
@@ -7134,19 +7058,76 @@ function TraceBlock(props) {
               },
               traceOf === dir.id ? '收起全貌' : '看它跑过什么',
             ),
+            // 管理口：到点自己跑、闲置自动退役、工作空间不好自己报 —— 这些机器自己会做。
+            // 「编辑 / 启停 / 退役 / 删除」只留作人类的否决权，默认收起，不进日常路径。
             h(
               'button',
               {
                 type: 'button',
-                onClick: () => {
-                  if (!window.confirm(`删除大方向「${dir.title}」？留档的提示词也会一起删掉。`)) return;
-                  act({ action: 'delete', id: dir.id }, '已删除');
-                },
-                style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
+                onClick: () => setAdminOf(adminOf === dir.id ? '' : dir.id),
+                style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
+                title: '管理（平时不用点）：编辑 / 启停 / 退役 / 删除',
               },
-              '删除',
+              adminOf === dir.id ? '收起管理' : '⚙',
             ),
           ),
+          adminOf === dir.id
+            ? h(
+                'div',
+                { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
+                h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
+                dir.status === 'retired'
+                  ? h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy,
+                        onClick: () => act({ action: 'restore', id: dir.id }, '已恢复'),
+                        style: { ...BUTTON_STYLE, fontWeight: 600 },
+                      },
+                      '↩ 恢复',
+                    )
+                  : h(
+                      'button',
+                      {
+                        type: 'button',
+                        onClick: () =>
+                          dir.status === 'proposed'
+                            ? act({ action: 'accept', id: dir.id }, '已采纳')
+                            : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
+                        style: BUTTON_STYLE,
+                      },
+                      dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
+                    ),
+                dir.status === 'proposed' || dir.status === 'retired'
+                  ? null
+                  : h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: busy,
+                        onClick: () => {
+                          if (!window.confirm(`退役「${dir.title}」？之后不再派活，历史与条目保留，可随时恢复。`)) return;
+                          act({ action: 'retire', id: dir.id }, '已退役');
+                        },
+                        style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
+                      },
+                      '⏹ 退役',
+                    ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => {
+                      if (!window.confirm(`删除大方向「${dir.title}」？留档的提示词也会一起删掉。`)) return;
+                      act({ action: 'delete', id: dir.id }, '已删除');
+                    },
+                    style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
+                  },
+                  '删除',
+                ),
+              )
+            : null,
           openRuns && (dir.runs || []).length
             ? h(
                 'div',
@@ -7171,28 +7152,6 @@ function TraceBlock(props) {
             : null,
           traceOf === dir.id
             ? h(TraceBlock, { sessionId: dir.hostSessionId, limit: 80 })
-            : null,
-          probe && probe.dirId === dir.id
-            ? h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 4,
-                    padding: '6px 8px',
-                    borderRadius: 8,
-                    border: '1px solid var(--dsw-alias-border-l1)',
-                    background: 'var(--dsw-alias-bg-base)',
-                  },
-                },
-                h(
-                  'div',
-                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  '体检：刚刚在这个工作空间里跑了一句 node --version',
-                ),
-                h(TraceBlock, { sessionId: probe.sessionId, limit: 30 }),
-              )
             : null,
         );
       };
