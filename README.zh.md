@@ -13,7 +13,7 @@
 ## 安装
 
 ```sh
-dsh plugin --profile web add dsh-focus-board
+dsh plugin --profile web add github:YYJ-python/dsh-focus-board
 ```
 
 重启 `dsh web`（只有客户端半边改动时刷新页面即可）。入口出现在全局侧边栏：**焦点台**。

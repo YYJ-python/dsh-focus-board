@@ -19,9 +19,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/geraldyip/dsh-focus-board.git"
+    "url": "git+https://github.com/YYJ-python/dsh-focus-board.git"
   },
-  "homepage": "https://github.com/geraldyip/dsh-focus-board#readme",
+  "homepage": "https://github.com/YYJ-python/dsh-focus-board#readme",
   "engines": {
     "dsh": ">=0.2.0-0"
   },

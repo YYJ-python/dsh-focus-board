@@ -14,7 +14,7 @@ English | [中文](README.zh.md)
 ## Install
 
 ```sh
-dsh plugin --profile web add dsh-focus-board
+dsh plugin --profile web add github:YYJ-python/dsh-focus-board
 ```
 
 Restart `dsh web` (or refresh the page if only the client half changed). The entry appears in the
