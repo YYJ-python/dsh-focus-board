@@ -202,3 +202,24 @@ ok(!payload8.open.some((item) => item.id === 'f-3'), '机机条目不会混进�
 fs.rmSync(copy, { force: true });
 fs.rmSync(home, { recursive: true, force: true });
 console.log(`\n${pass} passed`);
+
+/* f-646：机器自选不许 A→B→A 乒乓 —— 10 分钟内不把「刚被换下的那条」重新挑回来。
+   实测 2026-11-08 01:31-01:36：f-229→f-645→f-644→f-229，五分钟连换三次。 */
+{
+  const now = Date.now();
+  const b = {
+    items: [
+      { id: 'f-A', title: 'A', status: 'open', lane: 'human', updatedAt: now - 1000, priority: 'P0' },
+      { id: 'f-B', title: 'B', status: 'open', lane: 'human', updatedAt: now - 2000 },
+    ],
+    actions: [{ at: now - 60 * 1000, actor: 'scheduler', type: 'super-focus-normalized', from: 'f-A', to: 'f-B' }],
+    sched: {},
+  };
+  const picked = m.__pick(b, now);
+  ok(picked && picked.id === 'f-B', '刚被换下的 f-A 在 10 分钟内不会被重新挑回（选中 f-B）', picked && picked.id);
+
+  const b2 = JSON.parse(JSON.stringify(b));
+  b2.actions[0].at = now - 11 * 60 * 1000; // 超出窗口 → 允许回头
+  const picked2 = m.__pick(b2, now);
+  ok(picked2 && picked2.id === 'f-A', '超过 10 分钟窗口后允许回头（f-A 的分更高）', picked2 && picked2.id);
+}

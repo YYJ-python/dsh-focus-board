@@ -699,6 +699,28 @@ function machineCanAdvance(item) {
   return !(owner === 'human' || owner === 'authorization');
 }
 
+/**
+ * f-646：刚当过 ★ 的条目在窗口内不再被机器重选（防 A→B→A 乒乓）。
+ *
+ * 实测 2026-11-08 01:31-01:36 五分钟内连换三次（f-229→f-645→f-644→f-229）：
+ * 候选池一有变动（条目被收尾/blocked），机器就把**刚换下的那条**重新挑回来 ——
+ * 人看到的 ★ 到处跳，「唯一指针」失效，每换一次还得多投递一次专用会话。
+ * 取 from 侧（被换下的）而不是 to：当前那条如果还能 keep 就根本不会走到选人这步。
+ */
+function recentSuperFocusIds(board, now = Date.now(), windowMs = SUPER_STICKY_MS) {
+  const recent = new Set();
+  const actions = Array.isArray(board && board.actions) ? board.actions : [];
+  for (const entry of actions) {
+    if (!entry) continue;
+    const type = textOf(entry.type);
+    if (type !== 'super-focus-normalized' && type !== 'super-focus-switched') continue;
+    if (now - Number(entry.at || 0) > windowMs) continue;
+    const from = textOf(entry.from);
+    if (from) recent.add(from);
+  }
+  return recent;
+}
+
 function pickSuperFocus(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
   // f-556：机器自选优先只从「能推的」里挑。blocked 条目不会被派发，把 ★ 挂上去等于把
@@ -727,9 +749,18 @@ function pickSuperFocus(board, now = Date.now()) {
   // f-575：第三次同款错位 —— ★ 落在「机器推不动」的条目上（f-571 等望月填 SMB_PASSWORD，
   // 机器不猜凭据、每轮只能原地复述卡点）。等人 / 等授权的一律先跳过；全账本都在等人时
   // 才回落（否则宁可没超焦也没意义 —— 但那会让面板没指针，所以仍回落并写明原因）。
+  const recentIds = recentSuperFocusIds(board, now);
+  const fresh = (list) => list.filter((item) => !recentIds.has(item.id));
   for (const tier of tiers) {
     const advanceable = tier.filter(machineCanAdvance);
-    if (advanceable.length) return bestOf(advanceable);
+    const freshAdvanceable = fresh(advanceable);
+    // f-646：优先挑「窗口内没当过 ★」的；都当过才允许回头（否则宁可重复也不能没有指针）。
+    if (freshAdvanceable.length) return bestOf(freshAdvanceable);
+    if (advanceable.length && !fresh(tier).length) return bestOf(advanceable);
+  }
+  for (const tier of tiers) {
+    const freshTier = fresh(tier);
+    if (freshTier.length) return bestOf(freshTier);
   }
   for (const tier of tiers) if (tier.length) return bestOf(tier);
   return null;
@@ -790,7 +821,13 @@ function effectiveSuperFocus(board, now = Date.now()) {
   const state = normalizeSuperFocus(board, now);
   const after = textOf(state && state.id);
   if (after !== before) {
-    logAction(board, 'scheduler', 'super-focus-normalized', { from: before, to: after });
+    // f-646：把「为什么换」一起留痕 —— 以前只有 from/to，事后无法判断是「旧条目收尾了」
+    // 还是「池子一动就重挑」，也就没法给这条 bug 定性。
+    logAction(board, 'scheduler', 'super-focus-normalized', {
+      from: before,
+      to: after,
+      reason: textOf(state && state.reason).slice(0, 120),
+    });
     saveBoard(board);
   }
   return state;
@@ -10778,7 +10815,8 @@ const AUTO_IDLE_STOP = 5;
 // d-20 的原话是「无冷静期、零等待，一路推进到解决」；实测 f-539 被 auto-idle-stop 打成 blocked 后
 // 因为调度只推 open/doing 而再也不进队列，等于最该被推进的那条被自己的刹车停死。
 const SUPER_IDLE_STOP = 10;
-
+// f-646：机器自选的最短停留 —— 10 分钟内不再把「刚被换下的那条」重新挑回来（防 A→B→A 乒乓）。
+const SUPER_STICKY_MS = 10 * 60 * 1000;
 /**
  * f-546：空转到阈值时该怎么办（纯函数，单测直接打这一条）。
  * - 普通机机条目：idle ≥ AUTO_IDLE_STOP(5) → 停（blocked），这是刹车。
