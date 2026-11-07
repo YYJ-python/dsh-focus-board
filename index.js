@@ -395,12 +395,49 @@ function saveBoard(board) {
   } catch {
     /* 读不到就当没有：宁可丢旁路，也不要写坏账本 */
   }
+  // ---- 并发写保护（f-534）-------------------------------------------------
+  // 症状：另一个会话拿着「旧快照」保存时，会把这期间新建的条目整条抹掉——
+  // 因为 mergeBoardSidecar 只并旁路字段，不并 items。
+  // 做法：落盘前先把磁盘上的 items 并回来（同 id 取 updatedAt 新的），再裁容量。
+  try {
+    const onDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (onDisk && Array.isArray(onDisk.items) && onDisk.items.length) {
+      const byId = new Map();
+      for (const it of board.items) if (it && it.id) byId.set(it.id, it);
+      let revived = 0;
+      for (const it of onDisk.items) {
+        if (!it || !it.id) continue;
+        const mine = byId.get(it.id);
+        if (!mine) {
+          byId.set(it.id, it);
+          revived += 1;
+        } else if (Number(it.updatedAt || 0) > Number(mine.updatedAt || 0)) {
+          byId.set(it.id, it);
+        }
+      }
+      if (revived) {
+        board.items = [...byId.values()];
+        // 不静默：让「被旧快照救回来几条」在动作日志里查得到
+        logAction(board, 'scheduler', 'items-revived-from-disk', { count: revived });
+      }
+    }
+  } catch {
+    /* 首次写入 / 文件损坏：没有可并的旧账本，按现状写 */
+  }
+
   if (board.items.length > MAX_ITEMS) {
-    const kept = board.items
-      .slice()
-      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0))
-      .slice(0, MAX_ITEMS);
+    // 裁容量时**未收尾条目优先**（f-534）：以前只按 updatedAt 排序，
+    // 一条挂了很久的 open 条目会先被挤掉，而收尾条目的 updatedAt 反而更新。
+    const open = [];
+    const closed = [];
+    for (const it of board.items) (isOpen(it) ? open : closed).push(it);
+    const byNewest = (a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+    open.sort(byNewest);
+    closed.sort(byNewest);
+    const kept = open.concat(closed).slice(0, MAX_ITEMS);
+    const dropped = board.items.length - kept.length;
     board.items = kept;
+    if (dropped > 0) logAction(board, 'scheduler', 'items-evicted', { count: dropped });
   }
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(board, null, 2)}\n`, 'utf8');
@@ -2562,10 +2599,15 @@ function autoMaintain(board, now = Date.now()) {
       });
   }
 
-  // 5) 大方向「评」：退役候选每小时留一次痕（10 分钟去重），只提示不自动退役（f-334）。
+  // 5) 大方向「评」：退役候选每小时留一次痕（10 分钟去重）；候选持续 24 小时由机器自己退役（f-528）。
   const retireLogged = logDirectionRetireCandidates(board, now);
   if (retireLogged.length) {
     report.retireCandidates = retireLogged.length;
+    report.changed = true;
+  }
+  const autoRetired = autoRetireDirections(board, now);
+  if (autoRetired.length) {
+    report.autoRetired = autoRetired;
     report.changed = true;
   }
 
@@ -11309,6 +11351,79 @@ function logDirectionRetireCandidates(board, now = Date.now()) {
   return logged;
 }
 
+// 机器自己退役：退役候选（f-333）以前只在卡片上提示，得有人来点「退役」——
+// 一件纯账本事实的判定却要人来做，就是「机不找人」的反面（望月 2026-11-07 截图指出）。
+// 口径：候选**持续** RETIRE_AUTO_AFTER_MS 才算确认，过时由机器自己退；
+// 停用（enabled=false）与候选态（proposed）一律不动 —— 那是人自己的意图，机器不去覆盖。
+const RETIRE_AUTO_AFTER_MS = 24 * 60 * 60 * 1000;
+
+function autoRetireDirections(board, now = Date.now()) {
+  const dirs = normalizeDirections(board && board.directions);
+  const items = (board && board.items) || [];
+  const sched = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const prev =
+    sched.retireCandidateSeen && typeof sched.retireCandidateSeen === 'object' ? sched.retireCandidateSeen : {};
+  const seen = { ...prev };
+  const retired = [];
+  let changed = false;
+  // 已经不在账本里的方向（删了/被并了）不能永远占着这张表。
+  const alive = new Set(dirs.map((dir) => dir.id));
+  for (const id of Object.keys(seen)) {
+    if (!alive.has(id)) {
+      delete seen[id];
+      changed = true;
+    }
+  }
+  for (const dir of dirs) {
+    const signal = directionRetireSignal(dir, items, now);
+    const eligible = signal.candidate && dir.status === 'active' && dir.enabled === true;
+    if (!eligible) {
+      if (seen[dir.id]) {
+        delete seen[dir.id];
+        changed = true;
+      }
+      continue;
+    }
+    const first = Number(seen[dir.id] || 0);
+    if (!first) {
+      seen[dir.id] = now;
+      changed = true;
+      continue;
+    }
+    if (now - first < RETIRE_AUTO_AFTER_MS) continue;
+    const result = setDirectionRetired(board, dir, true, now, 'machine');
+    if (!result || result.ok !== true) {
+      // 退不了（例如刚好又冒出未收尾条目）：清掉候选计时，下一轮重新计。
+      delete seen[dir.id];
+      changed = true;
+      continue;
+    }
+    dir.runs = [
+      ...(Array.isArray(dir.runs) ? dir.runs : []),
+      {
+        at: now,
+        kind: 'retired',
+        note: `机器自动退役：闲置 ${signal.idleDays} 天 / 已收尾 ${signal.closed} 条（候选持续 ${RETIRE_AUTO_AFTER_MS / 3600000}h）`,
+      },
+    ].slice(-20);
+    delete seen[dir.id];
+    changed = true;
+    retired.push(dir.id);
+    logAction(board, 'machine', 'direction-auto-retired', {
+      directionId: dir.id,
+      title: dir.title,
+      idleDays: signal.idleDays,
+      closed: signal.closed,
+      reasons: signal.reasons.slice(0, 4).join(' / ').slice(0, 200),
+    });
+  }
+  if (changed) {
+    board.directions = dirs;
+    board.sched = { ...sched, retireCandidateSeen: seen };
+  }
+  return retired;
+}
+
 /**
  * 大方向的每日汇报：成功/失败/受阻各多少、障碍点与矛盾点排前几、建议人做什么。
  * 全部从账本事实里算，不编数；没有的就不写。
@@ -11650,7 +11765,13 @@ function publicDirections(board, now = Date.now()) {
       // 退役时间：面板「已退役」区与恢复按钮靠它显示「什么时候退的」。
       retiredAt: Number(dir.retiredAt || 0) || null,
       // 「评」的实时信号（f-333）：卡片上的「可退役 · 闲置 N 天」用它，不依赖每天重算的 dirBrief。
-      retire: directionRetireSignal(dir, board.items || [], now),
+      // autoRetireAt：候选第一次被记下的时刻 +24h —— 过了这个点机器自己退（f-528），人不用再点。
+      retire: (() => {
+        const signal = directionRetireSignal(dir, board.items || [], now);
+        const seenMap = board && board.sched && board.sched.retireCandidateSeen;
+        const first = Number((seenMap && seenMap[dir.id]) || 0);
+        return { ...signal, autoRetireAt: first ? first + RETIRE_AUTO_AFTER_MS : 0 };
+      })(),
       origin: dir.origin,
       confidence: dir.confidence,
       evidence: dir.evidence,
