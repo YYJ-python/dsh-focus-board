@@ -530,6 +530,30 @@ function main() {
         `blocked 复查 ${blockedItems.length} 条 = ${parts.join(' · ')}` +
           ' —— 清单跑 `node scripts/blocked-audit.mjs`；「可立即复查」要跑命令，别把「等时间点」当成现在能动',
       );
+      // f-672：stall 归属与文本对不上 —— 这类条目会被「机器可推」当成本钱（blockedAuditTick /
+      // 补给通道都按 owner=machine 挑人），但人一看那段字就知道机器推不动（f-626「需要人换口径」、
+      // f-6「等一次真实上传」都标着 machine）。报告负责点名，改不改是条目的事。
+      {
+        const HUMAN_TEXT_RE = /需要人|等人|等授权|等上传|等你|换口径/;
+        const mismatch = blockedItems.filter((it) => {
+          const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
+          const owner = String(stall.owner || '').trim();
+          const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
+          if (owner === 'machine' && HUMAN_TEXT_RE.test(text)) return true;
+          if ((owner === 'human' || owner === 'authorization') && /[0-9]{1,2}:[0-9]{2}|点后/.test(text) && /python |node |check_/.test(text)) {
+            return true;
+          }
+          return false;
+        });
+        if (mismatch.length) {
+          lines.push(
+            `blocked 归属自检：${mismatch.length} 条 stall 归属与文本不一致（${mismatch
+              .slice(0, 6)
+              .map((it) => `${it.id}(${String((it.stall || {}).owner || '?')})`)
+              .join('、')}）—— 文本写着等人，却被记成机器可推；这类条目机器永远推不动，应改 stall.owner`,
+          );
+        }
+      }
       // f-649：「到点」现在有自动解锁（index.js blockedAuditTick，10 分钟一轮）。这一行是它的**观测点**：
       // 复查停了 / 到点却没解，都会在这一行显形 —— 否则闭环失效时又回到「没人知道」。
       const ba = sched && sched.blockedAudit && typeof sched.blockedAudit === 'object' ? sched.blockedAudit : null;
