@@ -2095,12 +2095,14 @@ function doctorAction(board, args, now = Date.now()) {
   const findings = doctorScan(board, now);
   const result = doctorApply(board, findings, now, { apply });
   if (apply && (result.fixed.length || result.opened.length)) {
-    saveBoard(board);
+    // f-345：原来先 saveBoard 再 logAction —— 动作只写进内存，没落盘，
+    // 账本上「谁一次开了 6 条自检」查不到。顺序反了才是真因。
     logAction(board, 'scheduler', 'doctor', {
       fixed: result.fixed.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
       opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
       skipped: result.skipped.length,
     });
+    saveBoard(board);
   }
   const lines = [`自检：发现问题 ${findings.length} 条（${apply ? '已处置' : 'dry-run，未处置'}）`];
   for (const row of result.fixed) lines.push(`  ✓ 修：${row.kind} ${row.id} —— ${row.detail}`);
@@ -2126,6 +2128,7 @@ function doctorTick(board, now = Date.now()) {
       opened: result.opened.map((row) => `${row.kind}:${row.id}`).slice(0, 10),
       skipped: result.skipped.length,
     });
+    saveBoard(board);
   }
   return result;
 }
