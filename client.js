@@ -1989,7 +1989,29 @@ function useBoard() {
               { style: { display: 'flex', alignItems: 'center', gap: 8 } },
               dot(item.status),
               h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, item.id),
-              isSuperRow ? h('span', { title: '超级焦点', style: { color: '#b45309', lineHeight: 1 } }, '★') : null,
+              isSuperRow
+                ? h(
+                    'span',
+                    {
+                      title: '超级焦点（全账本唯一，最高调度优先）',
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 3,
+                        padding: '0 7px 0 3px',
+                        borderRadius: 999,
+                        background: 'rgba(245,158,11,.18)',
+                        border: '1px solid #f59e0b',
+                        color: '#b45309',
+                        fontWeight: 800,
+                        whiteSpace: 'nowrap',
+                        fontSize: 10,
+                      },
+                    },
+                    h('span', { style: { fontSize: 15, lineHeight: 1.1 } }, '★'),
+                    '超级焦点',
+                  )
+                : null,
               h(
                 'span',
                 {
@@ -5331,7 +5353,36 @@ function TraceBlock(props) {
                     'div',
                     { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                     h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
-                    isSuper ? h('span', { title: '超级焦点', style: { color: '#b45309', fontSize: 12 } }, '★ 超级焦点') : null,
+                    // 超级焦点（f-376）：★ 必须醒目 —— 大号金星 + 来源标签，就在这一行上。
+                    isSuper
+                      ? h(
+                          'span',
+                          {
+                            title:
+                              (board.superFocus && board.superFocus.by === 'human'
+                                ? '人工指定：机器不会换它，直到它收尾或搁置'
+                                : '机器自选：出现更急的会自动换') + '（点下面按钮可切换）',
+                            style: {
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '0 8px 0 4px',
+                              borderRadius: 999,
+                              background: 'rgba(245,158,11,.18)',
+                              border: '1px solid #f59e0b',
+                              color: '#b45309',
+                              fontWeight: 800,
+                              whiteSpace: 'nowrap',
+                            },
+                          },
+                          h('span', { style: { fontSize: 17, lineHeight: 1.1 } }, '★'),
+                          h(
+                            'span',
+                            { style: { fontSize: 11, letterSpacing: 0.5 } },
+                            board.superFocus && board.superFocus.by === 'human' ? '超级焦点·人工指定' : '超级焦点·机器自选',
+                          ),
+                        )
+                      : null,
                     h('span', { style: { fontSize: 12, fontWeight: 600 } }, labelOf(item.directionId)),
                     h(
                       'span',
@@ -5461,7 +5512,26 @@ function TraceBlock(props) {
                         { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
                         h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
                         board && board.superFocus && board.superFocus.id === item.id
-                          ? h('span', { title: '超级焦点', style: { color: '#b45309', fontSize: 11 } }, '★')
+                          ? h(
+                              'span',
+                              {
+                                title: '超级焦点（全账本唯一，最高调度优先）',
+                                style: {
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '0 8px 0 4px',
+                                  borderRadius: 999,
+                                  background: 'rgba(245,158,11,.18)',
+                                  border: '1px solid #f59e0b',
+                                  color: '#b45309',
+                                  fontWeight: 800,
+                                  whiteSpace: 'nowrap',
+                                },
+                              },
+                              h('span', { style: { fontSize: 16, lineHeight: 1.1 } }, '★'),
+                              h('span', { style: { fontSize: 10 } }, board.superFocus.by === 'human' ? '超级焦点' : '超级焦点·自选'),
+                            )
                           : null,
                         h('span', { style: { fontSize: 13, fontWeight: 600 } }, item.title),
                         item.origin === 'human'
@@ -8489,35 +8559,41 @@ function TraceBlock(props) {
                   `🙋 你提的 · 已被 ${item.directionId || '大方向'} 收录 · 机机在推，你可插手`,
                 )
               : null,
-            h(
-              'button',
-              {
-                type: 'button',
-                'data-fb-super-toggle': item.id,
-                disabled: locked,
-                onClick: () => {
-                  if (locked) {
-                    say(cardLockWhy);
-                    return;
-                  }
-                  markSuper(item);
+            // 超级焦点开关（f-376）：状态直接由账本算，不依赖外层作用域里的变量。
+            (() => {
+              const on = Boolean(board && board.superFocus && board.superFocus.id === item.id);
+              return h(
+                'button',
+                {
+                  type: 'button',
+                  'data-fb-super-toggle': item.id,
+                  disabled: locked,
+                  onClick: () => {
+                    if (locked) {
+                      say(cardLockWhy);
+                      return;
+                    }
+                    markSuper(item);
+                  },
+                  title: on
+                    ? '点一下取消超级焦点（交还机器自选）'
+                    : '点一下把这条设为超级焦点（全账本唯一、置顶高亮、机器零等待推进；人工指定后机器不换）',
+                  style: {
+                    padding: '3px 10px',
+                    borderRadius: 6,
+                    border: '1px solid #f59e0b',
+                    background: on ? '#f59e0b' : 'transparent',
+                    color: on ? '#3b2400' : '#b45309',
+                    fontFamily: 'inherit',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    opacity: locked ? 0.45 : 1,
+                    cursor: locked ? 'not-allowed' : 'pointer',
+                  },
                 },
-                title: '设为 / 取消超级焦点：全账本唯一一条、面板与条带置顶。人工指定后机器不再替换，直到它收尾。',
-                style: {
-                  padding: '3px 10px',
-                  borderRadius: 6,
-                  border: '1px solid #f59e0b',
-                  background: board && board.superFocus && board.superFocus.id === item.id ? 'rgba(245,158,11,.16)' : 'transparent',
-                  color: '#b45309',
-                  fontFamily: 'inherit',
-                  fontSize: 12,
-                  fontWeight: 700,
-                  opacity: locked ? 0.45 : 1,
-                  cursor: locked ? 'not-allowed' : 'pointer',
-                },
-              },
-              board && board.superFocus && board.superFocus.id === item.id ? '★ 超级焦点' : '☆ 设为超级焦点',
-            ),
+                on ? '★ 超级焦点 · 点此取消' : '☆ 设为超级焦点',
+              );
+            })(),
             item.review && item.review !== 'fresh'
               ? h(
                   'button',
@@ -8808,6 +8884,28 @@ function TraceBlock(props) {
             { style: { color: 'var(--dsw-alias-label-secondary)' } },
             `${counts.open || items.length} 项未收尾 · 进行中 ${counts.doing || 0} · 受阻 ${counts.blocked || 0} · 待决策 ${pending} · 待复核 ${due} · 本会话 ${mine}`,
           ),
+          (() => {
+            // 超级焦点状态（f-376）：不另开区域，只在标题行放一枚状态徽标，回答「现在是谁、怎么来的」。
+            const sf = board && board.superFocus;
+            if (!sf || !sf.id) return null;
+            const title = sf.item ? sf.item.title : sf.id;
+            return h(
+              'span',
+              {
+                title: `${sf.id} ${title}\n${sf.by === 'human' ? '人工指定：机器不会换，直到它收尾/搁置' : '机器自选：出现更急的会自动换'}`,
+                style: {
+                  padding: '1px 8px',
+                  borderRadius: 999,
+                  border: '1px solid #f59e0b',
+                  color: '#b45309',
+                  background: 'rgba(245,158,11,.12)',
+                  fontWeight: 700,
+                  whiteSpace: 'nowrap',
+                },
+              },
+              `★ 超级焦点 ${sf.id} · ${sf.by === 'human' ? '人工指定' : '机器自选'}`,
+            );
+          })(),
           (() => {
             const eligible = latest.filter((item) => item.loop && item.loop.ok).length;
             return h(
