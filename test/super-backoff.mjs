@@ -115,6 +115,20 @@ __tick(NOW);
   ok(wasted.length >= 1 && wasted[wasted.length - 1].super === true, '浪费台账里标出这一轮来自超焦（super=true）');
 }
 
+// ③ 同一窗口内再 tick 一次：闸门要挡住，不许再记一次空转（这是 f-558 的根因）
+writeBoard(makeBoard(3));
+__tick(NOW);
+const idle1 = Number(((readBoard().sched.runs || {})[ITEM] || {}).autoIdle || 0);
+const noop1 = Number((readBoard().sched.waste || {}).noop || 0);
+__tick(NOW + 15 * 1000);
+{
+  const b = readBoard();
+  const idle2 = Number(((b.sched.runs || {})[ITEM] || {}).autoIdle || 0);
+  const noop2 = Number((b.sched.waste || {}).noop || 0);
+  ok(idle2 === idle1, '同一窗口内再 tick：空转代次不再 +1（闸门对超焦生效）', `${idle1} → ${idle2}`);
+  ok(noop2 === noop1, '浪费台账不重复计数', `${noop1} → ${noop2}`);
+}
+
 console.log(`\n${pass} passed`);
 try {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

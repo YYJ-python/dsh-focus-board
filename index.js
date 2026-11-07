@@ -13903,7 +13903,11 @@ function schedTick(now = Date.now()) {
     if (rounds > 0 && !rewritten && generation <= lastGeneration) {
       // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
-      if (!isSuperItem && Number(run.autoNextAt || 0) > now) continue;
+      // f-558：闸门对超焦也生效 —— 原来这里的 `!isSuperItem` 让超焦不看自己排的下一轮时间，
+      // 于是同一分钟内两次 tick 都判空转、idle 秒涨（实测 f-555：19:59:00 idle=2 → 19:59:01 idle=3
+      // → 20:00:00 idle=4 → 20:00:01 idle=5），f-549 排的退避因此形同虚设。
+      // 超焦的 autoNextAt 本来就只 10 秒，去掉豁免仍是「零等待」，但不会重复记账。
+      if (Number(run.autoNextAt || 0) > now) continue;
       const sentAt = Number(run.autoSentAt || 0);
       const noAnswerWaitMs = isSuperItem ? 0 : isFastAuto(item) ? Math.max(30000, gapOf(item)) : 25 * 60 * 1000;
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
