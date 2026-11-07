@@ -13245,6 +13245,7 @@ function schedCfg(board) {
     // f-667：恢复判据探针（同族白名单坑）
     restoreProbeAt: Number(raw.restoreProbeAt || 0),
     restoreProbe: raw.restoreProbe && typeof raw.restoreProbe === 'object' ? raw.restoreProbe : null,
+    laneWakeAt: Number(raw.laneWakeAt || 0),
     machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
     humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,
@@ -13295,6 +13296,8 @@ function mergeSchedFromDisk(local) {
     // f-667：恢复判据探针的节流/结果键（同族白名单坑 —— 不进来就被 tick 的旧快照抹掉）
     restoreProbeAt: Number(local.restoreProbeAt || 0),
     restoreProbe: local.restoreProbe && typeof local.restoreProbe === 'object' ? local.restoreProbe : null,
+    // f-671：补给通道的「到点才补」时刻（同族白名单坑 —— 不进来就被 tick 旧快照抹掉）
+    laneWakeAt: Number(local.laneWakeAt || 0),
   };
   let disk = null;
   try {
@@ -13342,6 +13345,8 @@ function mergeSchedFromDisk(local) {
   // f-664：补给通道节流键同理 —— 取「更晚的那次」，别让 tick 的旧快照把它们写回 0。
   out.laneFillAt = Math.max(Number(sched.laneFillAt || 0), Number(out.laneFillAt || 0));
   out.laneStalledAt = Math.max(Number(sched.laneStalledAt || 0), Number(out.laneStalledAt || 0));
+  // f-671：laneWakeAt 取「更晚的」没有意义（它是「最早可执行时刻」），以本轮写入为准、盘上兜底。
+  out.laneWakeAt = Number(out.laneWakeAt || 0) || Number(sched.laneWakeAt || 0);
 
   // f-667：探针记录同理 —— 取「复查时间更晚」的那份。
   const diskProbe = sched.restoreProbe && typeof sched.restoreProbe === 'object' ? sched.restoreProbe : null;
@@ -14207,6 +14212,25 @@ function refillLaneIfStalled(board, now = Date.now()) {
     return CHECKABLE_RE.test(`${textOf(it.next)} ${textOf(it.stallNote)}`);
   });
 
+  // f-671：补给通道原先不认「时间门」—— 判据写着 04:10 / 07:30 / 08:30，02:31 就派人去核，
+  // 结论必然是「还没到」，条目一轮烧掉、目标仍 blocked，下一轮再补（12 条解封条目全 done）。
+  // 这里复用 f-649 的 recoveryDueAt（同一份时刻解析，别再写一套）：
+  //   · 只把「已到点」或「不带时间门」的条目当候选；
+  //   · 全都没到点 → 记 laneWakeAt（最早那个时刻）并停手，到点那一轮才真正补。
+  const gateOf = (it) => {
+    const blob = `${textOf(it.next)} ${textOf(it.stall && it.stall.note)}`;
+    const due = recoveryDueAt(blob, now);
+    return { dueAt: due.dueAt, dueLocal: due.dueLocal, passed: due.passed };
+  };
+  const gated = checkable.map((it) => ({ it, gate: gateOf(it) }));
+  const ready = gated.filter((row) => !row.gate.dueAt || row.gate.passed === true);
+  const wakeTimes = gated.map((row) => row.gate.dueAt).filter((t) => t);
+  const wakeAt = wakeTimes.length ? Math.min(...wakeTimes) : 0;
+
+  // 上一个「到点时刻」还没到 → 整段跳过（连 lane-stalled 都不重复记，别刷日志/刷轮次）。
+  const wake = Number(sched.laneWakeAt || 0);
+  if (wake && now < wake) return;
+
   if (now - Number(sched.laneStalledAt || 0) >= LANE_STALL_LOG_MS) {
     board.sched = { ...sched, laneStalledAt: now };
     logAction(board, 'scheduler', 'lane-stalled', {
@@ -14217,9 +14241,24 @@ function refillLaneIfStalled(board, now = Date.now()) {
     });
   }
   if (now - Number(sched.laneFillAt || 0) < FILL_INTERVAL_MS) return;
+  if (!ready.length) {
+    // 有可自检条目，但都在时间门后面 —— 记下最早那个时刻，到点再来（不推进 laneFillAt）。
+    const first = gated.filter((row) => row.gate.dueAt).sort((a, b) => a.gate.dueAt - b.gate.dueAt)[0];
+    board.sched = {
+      ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
+      laneWakeAt: wakeAt,
+    };
+    logAction(board, 'scheduler', 'lane-fill-deferred', {
+      for: first ? textOf(first.it.id) : '',
+      dueLocal: first ? first.gate.dueLocal : '',
+      checkable: gated.length,
+    });
+    saveBoard(board);
+    return;
+  }
 
-  const target = checkable
-    .slice()
+  const target = ready
+    .map((row) => row.it)
     .sort((a, b) => Number(a.blockedAt || a.updatedAt || 0) - Number(b.blockedAt || b.updatedAt || 0))[0];
   if (!target) {
     board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), laneFillAt: now };
@@ -14271,8 +14310,12 @@ function refillLaneIfStalled(board, now = Date.now()) {
   };
   items.push(created);
   board.items = items;
-  board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), laneFillAt: now };
-  logAction(board, 'scheduler', 'lane-fill', { for: targetId, created: id, checkable: checkable.length });
+  board.sched = {
+    ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
+    laneFillAt: now,
+    laneWakeAt: 0,
+  };
+  logAction(board, 'scheduler', 'lane-fill', { for: targetId, created: id, checkable: ready.length });
   saveBoard(board);
 }
 

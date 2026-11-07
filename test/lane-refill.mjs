@@ -152,5 +152,63 @@ const byType = (b, t) => (b.actions || []).filter((a) => a.type === t);
   ok(Number(cfg.laneStalledAt) === 111, 'schedCfg 带 laneStalledAt', String(cfg.laneStalledAt));
 }
 
+/* ⑧ f-671：判据带时间门且还没到 → 不派人，只记 laneWakeAt（最早那个时刻） */
+{
+  const at3 = new Date(now);
+  at3.setHours(3, 0, 0, 0);
+  write([
+    openItem('f-1'),
+    blockedItem('f-3', '04:10 只读核验 `select count(*) from fastapi.batch`'),
+    blockedItem('f-4', '08:05 后跑 `python superassets/tools/check_morning_chain.py`'),
+    blockedItem('f-5', '等一次真实上传', 'human'),
+  ]);
+  const b = read();
+  __refill(b, at3.getTime());
+  const after = read();
+  const def = byType(after, 'lane-fill-deferred');
+  ok(byType(after, 'lane-fill').length === 0, '全部未到点 → 不补票（不派人去核一个还没发生的事）');
+  ok(def.length === 1 && def[0].for === 'f-3', '记 lane-fill-deferred 且指向最早那条', JSON.stringify(def[0] || null));
+  const w = new Date(after.sched.laneWakeAt);
+  ok(w.getHours() === 4 && w.getMinutes() === 10, 'laneWakeAt = 最早时间门 04:10', String(w.toLocaleString('zh-CN', { hour12: false })));
+  ok(String(def[0].dueLocal).includes('4:10') || String(def[0].dueLocal).includes('04:10'), '留痕带 dueLocal', String(def[0].dueLocal));
+
+  // ⑨ 未到 laneWakeAt → 整段跳过（不刷 lane-stalled / 不重复 deferred）
+  const stalledBefore = byType(after, 'lane-stalled').length;
+  __refill(read(), at3.getTime() + 30 * 60 * 1000);
+  const again = read();
+  ok(
+    byType(again, 'lane-fill-deferred').length === def.length && byType(again, 'lane-stalled').length === stalledBefore,
+    'laneWakeAt 未到 → 不再记任何动作（不空转）',
+    JSON.stringify({ deferred: byType(again, 'lane-fill-deferred').length, stalled: byType(again, 'lane-stalled').length }),
+  );
+
+  // ⑩ 过了 laneWakeAt → 正常补一条，并把 laneWakeAt 归零
+  __refill(read(), at3.getTime() + 2 * 60 * 60 * 1000); // 05:00，过了 04:10
+  const fired = read();
+  ok(byType(fired, 'lane-fill').length === 1, '到点后补 1 条', String(byType(fired, 'lane-fill').length));
+  ok(Number(fired.sched.laneWakeAt) === 0, '补完把 laneWakeAt 归零', String(fired.sched.laneWakeAt));
+}
+
+/* ⑪ 不带时间门的候选 → 立刻补（不要被 laneWakeAt 误挡） */
+{
+  write([
+    openItem('f-1'),
+    blockedItem('f-3', '`GET /api/v1/ops/deploy` 看 dirty'),
+    blockedItem('f-4', '04:10 只读核验 `select 1`'),
+    blockedItem('f-5', '等一次真实上传', 'human'),
+  ]);
+  __refill(read(), now);
+  ok(byType(read(), 'lane-fill').length === 1, '没有时间门的判据 → 直接补一条');
+}
+
+/* ⑫ f-671：laneWakeAt 必须进两处白名单（同族坑：不进来就被 tick 旧快照抹掉） */
+{
+  write([openItem('f-1')]);
+  const merged = __mergeSched({ seen: {}, autoDay: null, lastDirectionAt: 0, laneWakeAt: 4321 });
+  ok(Number(merged.laneWakeAt) === 4321, 'mergeSchedFromDisk 带 laneWakeAt', String(merged.laneWakeAt));
+  const cfg = __schedCfg({ sched: { laneWakeAt: 555 } });
+  ok(Number(cfg.laneWakeAt) === 555, 'schedCfg 带 laneWakeAt', String(cfg.laneWakeAt));
+}
+
 fs.rmSync(copyPath, { force: true });
 console.log(`\n${pass} passed · 临时账本 ${home}`);
