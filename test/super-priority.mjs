@@ -38,7 +38,9 @@ const mkItem = (id, extra = {}) => ({
 const board = {
   version: 1,
   seq: 10,
-  items: [mkItem('f-1'), mkItem('f-2')],
+  // f-1 普通机机条目；f-2 是超级焦点，但**属于人的待办（lane 非 auto）**——
+  // 望月 2026-11-07 要求：指定为超级焦点之后，哪怕它是人的条目也要机器一路推。
+  items: [mkItem('f-1'), mkItem('f-2', { lane: '', origin: 'human', sessionId: 'session-test-1' })],
   directions: [],
   superFocus: { id: 'f-2', by: 'human', at: NOW, auto: false, reason: '人工指定' },
   sched: {

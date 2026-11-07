@@ -12547,7 +12547,9 @@ function schedTick(now = Date.now()) {
     return Number((runs[a.id] && runs[a.id].autoSentAt) || 0) - Number((runs[b.id] && runs[b.id].autoSentAt) || 0);
   };
   const machineQueue = open
-    .filter((item) => item.lane === 'auto')
+    // 超级焦点即使是「人的待办（lane 非 auto）」也进调度队列（f-374）：
+    // 望月把它指定为超级焦点，就是要机器一路推到解决，而不是等他自己去点连发。
+    .filter((item) => item.lane === 'auto' || (superFocusId && item.id === superFocusId))
     .sort(superFirst);
   // 部署串行的计数起点：队列里已经在途的部署类 job 有几个。
   const openById = new Map(open.map((entry) => [entry.id, entry]));
@@ -12571,7 +12573,7 @@ function schedTick(now = Date.now()) {
     }
     // 机机条目就是大方向派出来的活：同一套窗口，白天贵时段整段停手（人的对话优先）。
     if (!isSuperItem && !windowOpen) break;
-    if (item.lane !== 'auto') continue;
+    if (item.lane !== 'auto' && !isSuperItem) continue;
     // 只推「还在跑」的条目：done / dropped / pending 一律跳过。
     // 以前这里只挡 blocked —— 结果**已 close 的条目会被继续派活**，直到 auto-idle-stop 才停
     // （2026-11-06 实测：f-242 早已 close，仍被连派 6+ 轮，每轮都只是复述结论）。
