@@ -248,8 +248,11 @@ function main() {
       for (const row of wasteRecent) {
         const id = String((row && row.itemId) || '?');
         const at = Number((row && row.at) || 0);
-        const prev = byItem.get(id) || { id, count: 0, idle: 0, lastAt: 0, super: false };
-        prev.count += 1;
+        const prev = byItem.get(id) || { id, count: 0, rows: 0, idle: 0, lastAt: 0, super: false };
+        // f-607：窗口已按条目分桶（同 id 最多留 3 条），真实条数在 row.count 上 —— 只数行数会少算。
+        // 老账本里的行没有 count 字段，回落到「行数」口径，两者取大（迁移期混合数据也说得通）。
+        prev.rows += 1;
+        prev.count = Math.max(prev.count, Number((row && row.count) || 0), prev.rows);
         prev.idle = Math.max(prev.idle, Number((row && row.idle) || 0));
         prev.lastAt = Math.max(prev.lastAt, at);
         // f-549：超焦的空转要单独标出来 —— 一条超焦能吃掉当天大部分空转样本（f-539 占过 16/20）。
@@ -257,7 +260,8 @@ function main() {
         byItem.set(id, prev);
       }
       const nowMs = Date.now();
-      const top = [...byItem.values()].sort((a, b) => b.idle - a.idle || b.count - a.count).slice(0, 5);
+      // f-607：先按真实条数（谁烧得最多），再按 idle —— 以前只按 idle，分桶后条数才有区分度。
+      const top = [...byItem.values()].sort((a, b) => b.count - a.count || b.idle - a.idle).slice(0, 5);
       const text = top
         .map((row) => {
           const agoMin = row.lastAt ? Math.max(0, Math.round((nowMs - row.lastAt) / 60000)) : -1;

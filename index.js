@@ -355,6 +355,9 @@ function mergeBoardSidecar(board, file) {
  *   no-write 序号跟上了但账本没被改写（会话回了但没有落账）
  */
 const WASTE_RECENT_MAX = 20;
+// f-607：同一个条目在一个窗口里最多留几条 —— 以前按原始条数保留，谁跑得勤谁把窗口占满
+// （实测 f-576 一个条目吃掉 11/20），报告里的「谁在烧轮次」于是只看得到它一个。
+const WASTE_PER_ITEM_MAX = 3;
 
 function mergeWasteRecent(a, b) {
   const rows = [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])]
@@ -370,16 +373,34 @@ function mergeWasteRecent(a, b) {
       nextInMin: Number(row.nextInMin || 0),
       // f-549：这一轮是不是超焦 —— 同样必须显式带过，否则报告里看不出「超焦占了多少空转样本」。
       super: row.super === true,
+      // f-607：该条目在窗口内的真实条数（下面会按 WASTE_PER_ITEM_MAX 截断，只靠行数会少算）。
+      count: Number(row.count || 0),
     }));
   const seen = new Set();
-  const out = [];
+  const seq = [];
   for (const row of rows.sort((x, y) => x.at - y.at)) {
     const key = `${row.itemId}@${row.at}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(row);
+    seq.push(row);
   }
-  return out.slice(-WASTE_RECENT_MAX);
+  // f-607：按条目分桶截断 —— 每个 itemId 只留最近 WASTE_PER_ITEM_MAX 条，但把总条数记在 count 上。
+  const buckets = new Map();
+  for (const row of seq) {
+    const list = buckets.get(row.itemId) || [];
+    list.push(row);
+    buckets.set(row.itemId, list);
+  }
+  const kept = [];
+  for (const [itemId, list] of buckets) {
+    // f-607：真实条数 = 已记过的最大 count（保留下来的行代表此前那些样本）+ 本批新来的行数。
+    // 不能把每行的 count 相加 —— 同一批样本会被重复计入（实测连推 8 次会算成 1336）。
+    const known = list.reduce((max, row) => Math.max(max, Number(row.count || 0)), 0);
+    const fresh = list.filter((row) => !(Number(row.count || 0) > 0)).length;
+    const total = known + fresh;
+    for (const row of list.slice(-WASTE_PER_ITEM_MAX)) kept.push({ ...row, itemId, count: total });
+  }
+  return kept.sort((x, y) => x.at - y.at).slice(-WASTE_RECENT_MAX);
 }
 
 /**
