@@ -550,7 +550,7 @@ function main() {
             `blocked 归属自检：${mismatch.length} 条 stall 归属与文本不一致（${mismatch
               .slice(0, 6)
               .map((it) => `${it.id}(${String((it.stall || {}).owner || '?')})`)
-              .join('、')}）—— 文本写着等人，却被记成机器可推；这类条目机器永远推不动，应改 stall.owner`,
+              .join('、')}）—— 文本写着等人/换口径，却被记成机器可推；这类条目机器永远推不动。人车厢（lane!==auto）应改 stall.owner；机机车厢（lane=auto）改不动 —— 调度器会把 owner 改回 machine（机不找人），这类应当 drop 或改写判据`,
           );
         }
       }
@@ -677,6 +677,28 @@ function main() {
       diskMtime = 0;
     }
     lines.push(freshnessLine(codeFreshness(boot, diskMtime)));
+    // f-667：机器车道的「可自动解封」要一眼可见 —— 探针结果落在 sched.restoreProbe 里
+    //（跑过什么、exit code 多少），不是每条一次动作日志，所以从 sched 读，别从 actions 猜。
+    {
+      const rp = (board.sched && typeof board.sched === 'object' ? board.sched.restoreProbe : null) || null;
+      const blockedAuto = (Array.isArray(board.items) ? board.items : []).filter(
+        (item) => item && item.status === 'blocked' && item.lane === 'auto' && item.stall && item.stall.owner === 'machine',
+      );
+      if (rp && rp.at) {
+        const ran = Array.isArray(rp.ran) ? rp.ran : [];
+        const passed = ran.filter((row) => Number(row && row.code) === 0).length;
+        const at = new Date(Number(rp.at)).toLocaleTimeString('zh-CN', { hour12: false });
+        const head = ran.length
+          ? ran
+              .slice(0, 3)
+              .map((row) => `${row.id} exit ${row.code}`)
+              .join(' / ')
+          : rp.note || '没有可自动核验的只读审计脚本';
+        lines.push(`可自动解封（${at} 那一轮）：跑了 ${ran.length} 条，通过 ${passed} 条 —— ${head}`);
+      } else if (blockedAuto.length) {
+        lines.push(`可自动解封：机器车道有 ${blockedAuto.length} 条 blocked，探针还没跑过`);
+      }
+    }
     // f-632：自动重载熔断时别静默循环 —— 报告里直接说「需要人跑一次」。
     const st = (board.sched && typeof board.sched === 'object' ? board.sched : {});
     const blockedAt = Number(st.autoReloadBlockedAt || 0);
