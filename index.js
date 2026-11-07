@@ -10549,6 +10549,22 @@ const DIRECTION_MAX_PENDING = 1;
 // f-236：单条机机活每天最多推 12 轮（原 40）——40 轮 × 6 条方向 ≈ 240 轮/天，是 token 账单的主项。
 const AUTO_MAX_ROUNDS = 12;
 const AUTO_IDLE_STOP = 5;
+// f-546：超级焦点的空转上限更高，而且到 5 轮不是「停」而是「换路子」——
+// d-20 的原话是「无冷静期、零等待，一路推进到解决」；实测 f-539 被 auto-idle-stop 打成 blocked 后
+// 因为调度只推 open/doing 而再也不进队列，等于最该被推进的那条被自己的刹车停死。
+const SUPER_IDLE_STOP = 10;
+
+/**
+ * f-546：空转到阈值时该怎么办（纯函数，单测直接打这一条）。
+ * - 普通机机条目：idle ≥ AUTO_IDLE_STOP(5) → 停（blocked），这是刹车。
+ * - 超级焦点：5 ≤ idle < 10 → 不 block，**换路子**（idle 归零 + 退避 + 留痕）；idle ≥ 10 才允许停。
+ */
+function idleStopDecision(isSuperItem, idle) {
+  const n = Number(idle) || 0;
+  if (!isSuperItem) return { stop: n >= AUTO_IDLE_STOP, switchRoute: false, limit: AUTO_IDLE_STOP };
+  if (n >= SUPER_IDLE_STOP) return { stop: true, switchRoute: false, limit: SUPER_IDLE_STOP };
+  return { stop: false, switchRoute: n >= AUTO_IDLE_STOP, limit: SUPER_IDLE_STOP };
+}
 // f-236：全机机车道每天最多 60 轮（原 240）。240 轮/天 ≈ 每 6 分钟一轮，远超「有事才跑」。
 const AUTO_PER_DAY = 60;
 // 一条大方向手头积压太多活就不再派新的：不然每 6 小时一轮、每轮 3 条，
@@ -13858,7 +13874,10 @@ function schedTick(now = Date.now()) {
       if (!sentAt || now - sentAt <= noAnswerWaitMs) continue;
       const idle = Number(run.autoIdle || 0) + 1;
       // f-538：这一轮排下一次的间隔 —— 空转要指数退避（1x → 2x → 4x → 8x，封顶 60 分钟）。
-      const nextGapMs = isSuperItem ? SUPER_TICK_GAP_MS : backoffOf(item, idle);
+      // f-549：超焦有优先权、没有免疫权 —— idle<3 仍按 SUPER_TICK_GAP_MS 快推，idle≥3 起
+      // 跟普通条目用同一把尺子退避（实测 f-539 被 10 秒一轮连烧 16 次、空转样本占满）。
+      const superGapMs = isSuperItem && idle >= 3 ? Math.max(SUPER_TICK_GAP_MS, backoffOf(item, idle)) : SUPER_TICK_GAP_MS;
+      const nextGapMs = isSuperItem ? superGapMs : backoffOf(item, idle);
       // 浪费台账（f-375）：这一轮没推进 → 记一笔「花了但没用」，供 sched-report 算产出率。
       // f-489：连「是谁、哪一类」一起记（只记样本，不做任何限制），否则 62% 的有效率无从下手。
       if (board.sched && typeof board.sched === 'object') {
@@ -13871,6 +13890,8 @@ function schedTick(now = Date.now()) {
           // 只按能观测到的事实分类：扫描序号没跟上 = no-scan；跟上了但账本没被改写 = no-write。
           kind: generation < lastGeneration ? 'no-scan' : 'no-write',
           idle,
+          // f-549：超焦也进浪费台账时标出来，报告里能单独看见「超焦占了几个空转样本」。
+          super: isSuperItem,
           sentAgoMin: sentAt ? Math.round((now - sentAt) / 60000) : 0,
           noteAgoMin: lastNoteAt ? Math.round((now - lastNoteAt) / 60000) : -1,
           // f-538：这一轮排的下次间隔（分钟）——「到底退没退」一眼可查。
@@ -13880,11 +13901,44 @@ function schedTick(now = Date.now()) {
       // 超级焦点连发时也记「下一轮时间」，但它只防同一 tick 内重复派（不是冷静期）。
       runs[item.id] = { ...run, autoIdle: idle, autoNextAt: now + nextGapMs };
       machineDirty = true;
+      if (isSuperItem && idle >= 3) {
+        logAction(board, 'scheduler', 'super-focus-backoff', {
+          itemId: item.id,
+          idle,
+          fromSec: Math.round(SUPER_TICK_GAP_MS / 1000),
+          toMin: Math.round(nextGapMs / 60000),
+        });
+      }
       if (idle >= AUTO_IDLE_STOP) {
-        item.status = 'blocked';
-        item.next = `机器连续 ${idle} 轮没推进（上一轮没带来新回答）。可能是它认为做完了但没 focus close —— 去「看全貌」核一下再决定收尾还是继续。`;
-        item.updatedAt = now;
-        logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle });
+        // f-546：超焦不许被自己的刹车停死 —— 5~9 轮改成「换路子」（idle 归零 + 退避 + 留痕），
+        // 只有到 SUPER_IDLE_STOP(10) 才停，且停时标 stall=machine 说明「换不出结果」。
+        const decision = idleStopDecision(isSuperItem, idle);
+        if (decision.stop) {
+          item.status = 'blocked';
+          item.next = isSuperItem
+            ? `超焦连 ${idle} 轮换不出结果（换通道 / 换会话 / 换参数都试过）：需要人换口径或补信息，别再空转。`
+            : `机器连续 ${idle} 轮没推进（上一轮没带来新回答）。可能是它认为做完了但没 focus close —— 去「看全貌」核一下再决定收尾还是继续。`;
+          if (isSuperItem) {
+            item.stall = {
+              owner: 'machine',
+              note: `超焦连 ${idle} 轮无产出：机器能换的通道/会话/参数都换过，需要人换口径或补信息`,
+            };
+          }
+          item.updatedAt = now;
+          logAction(board, 'scheduler', 'auto-idle-stop', { itemId: item.id, idle, super: isSuperItem });
+        } else if (decision.switchRoute) {
+          const switchGapMs = backoffOf(item, idle);
+          runs[item.id] = { ...(runs[item.id] || run), autoIdle: 0, autoNextAt: now + switchGapMs };
+          item.next = `换一条路子：换通道 / 换会话 / 换参数（超焦不许因空转被停；同一路子再推一轮没意义）`;
+          item.updatedAt = now;
+          logAction(board, 'scheduler', 'super-idle-switch', {
+            itemId: item.id,
+            idle,
+            limit: decision.limit,
+            nextInMin: Math.round(switchGapMs / 60000),
+          });
+          machineDirty = true;
+        }
       }
       continue;
     }
