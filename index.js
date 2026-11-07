@@ -11074,6 +11074,114 @@ function recoveryDueAt(text, now = Date.now()) {
   };
 }
 
+/**
+ * f-667：blocked+owner=machine 的「恢复判据」没有定时核验 —— 只认**只读审计脚本**，把它接成闭环。
+ *
+ * 与 f-649 的差别（两条互补，别互相吃）：
+ *   · f-649 blockedAuditTick：只有「时间到点」这一种能自动解（不跑命令）；
+ *   · 本函数：判据里写着 `python superassets/tools/check_*.py` 这类**只读审计脚本**时，
+ *     到点/随时真跑一次，exit 0 = 判据成立 = 解回 open。
+ *
+ * 安全边界（宁可漏，不许乱跑）：
+ *   ① 只认 `superassets/tools/` 与 `plugins/dsh-focus-board/scripts/` 两个目录；
+ *   ② 文件名必须以 check_ / probe_ / verify_ / audit_ 开头 —— `prod_ops.py deploy` 这类有副作用的
+ *      即使写在 next 里也不会被执行（部署仍然只能由人或显式判据发起）；
+ *   ③ 60 秒超时、每轮最多 2 条、30 分钟节流（`sched.restoreProbeAt`，两处白名单都要有）。
+ * 判据只读、可回滚：解错了最坏是多派一轮，条目会按 idle 规则自己再停下。
+ */
+const RESTORE_PROBE_MS = 30 * 60 * 1000;
+const RESTORE_CMD_RE = /(?:python3?|node)\s+([^\s`'"()，。；]+\.(?:py|mjs))/g;
+const RESTORE_DIRS = ['superassets/tools/', 'plugins/dsh-focus-board/scripts/'];
+const RESTORE_BASENAME_RE = /^(check|probe|verify|audit)[-_][A-Za-z0-9_.-]+\.(?:py|mjs)$/;
+
+/**
+ * 从一段文本里抽出「允许自动跑的只读审计脚本」（相对路径）。没有就返回空串。
+ *
+ * 用「先抓全部命令、再按目录+文件名过滤」而不是一个大正则 —— 一条 next 里常同时出现
+ * `prod_ops.py deploy`（有副作用）和 `check_*.py`（只读），必须能跳过前者取后者。
+ */
+function restoreScriptOf(text) {
+  const blob = String(text || '');
+  RESTORE_CMD_RE.lastIndex = 0;
+  for (let m = RESTORE_CMD_RE.exec(blob); m; m = RESTORE_CMD_RE.exec(blob)) {
+    const p = m[1].replace(/\\/g, '/');
+    const base = p.split('/').pop() || '';
+    if (!RESTORE_DIRS.some((dir) => p.startsWith(dir))) continue;
+    if (!RESTORE_BASENAME_RE.test(base)) continue;
+    return p;
+  }
+  return '';
+}
+
+function restoreProbeTick(board, now = Date.now(), opts = {}) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  const last = Number(sched.restoreProbeAt || 0);
+  if (last && now - last < RESTORE_PROBE_MS) return null;
+  const items = Array.isArray(board.items) ? board.items : [];
+  const targets = [];
+  for (const item of items) {
+    if (!item || item.status !== 'blocked') continue;
+    if (textOf(item.lane) !== 'auto') continue;
+    const owner = textOf(item.stall && item.stall.owner);
+    if (owner !== 'machine') continue;
+    const script = restoreScriptOf(
+      [item.next, item.stall && item.stall.note, item.stall && item.stall.stallNote].filter(Boolean).join(' ； '),
+    );
+    if (!script) continue;
+    targets.push({ item, script });
+  }
+  const live = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  live.restoreProbeAt = now;
+  if (!targets.length) {
+    live.restoreProbe = { at: now, ran: [], note: '没有可自动核验的只读审计脚本' };
+    return { ran: [], unlocked: [] };
+  }
+  const run =
+    opts.run ||
+    ((script) => {
+      try {
+        execFileSync(script.endsWith('.py') ? 'python' : 'node', [script], {
+          cwd: textOf(board.sched && board.sched.superSessionCwd) || process.cwd(),
+          timeout: 60000,
+          windowsHide: true,
+          encoding: 'utf8',
+          stdio: 'pipe',
+        });
+        return { code: 0, detail: '' };
+      } catch (error) {
+        const code = typeof error?.status === 'number' ? error.status : -1;
+        const detail = String(error?.stderr || error?.message || '').slice(0, 200);
+        return { code, detail };
+      }
+    });
+  const ran = [];
+  const unlocked = [];
+  for (const { item, script } of targets.slice(0, 2)) {
+    const result = run(script) || { code: -1, detail: '' };
+    ran.push({ id: item.id, script, code: Number(result.code), detail: textOf(result.detail).slice(0, 160) });
+    if (Number(result.code) !== 0) continue;
+    const prevNext = textOf(item.next).slice(0, 160);
+    item.status = 'open';
+    item.stall = null;
+    item.next = `恢复判据通过（${script} exit 0，机器自动解锁）：${prevNext}`;
+    item.updatedAt = now;
+    rearmMachineRun(board, item, now, { reason: 'restore-probe-passed', from: 'blocked' });
+    unlocked.push(item.id);
+  }
+  const liveNow = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
+  liveNow.restoreProbeAt = now;
+  liveNow.restoreProbe = { at: now, ran };
+  if (unlocked.length) {
+    logAction(board, 'scheduler', 'restore-passed', {
+      items: unlocked.slice(0, 6),
+      scripts: ran.filter((r) => unlocked.includes(r.id)).map((r) => r.script).slice(0, 6),
+    });
+  } else {
+    logAction(board, 'scheduler', 'restore-failed', { ran: ran.slice(0, 6) });
+  }
+  return { ran, unlocked };
+}
+
 /** 一轮 blocked 复查 + 到点解锁。节流 10 分钟；返回 null 表示这轮跳过。 */
 function blockedAuditTick(board, now = Date.now()) {
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
@@ -13134,6 +13242,9 @@ function schedCfg(board) {
     // f-664：补给通道节流键（同族白名单坑）—— 不在这份 cfg 里，saveSched 一写就被抹掉。
     laneFillAt: Number(raw.laneFillAt || 0),
     laneStalledAt: Number(raw.laneStalledAt || 0),
+    // f-667：恢复判据探针（同族白名单坑）
+    restoreProbeAt: Number(raw.restoreProbeAt || 0),
+    restoreProbe: raw.restoreProbe && typeof raw.restoreProbe === 'object' ? raw.restoreProbe : null,
     machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
     humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,
@@ -13181,6 +13292,9 @@ function mergeSchedFromDisk(local) {
     // 连开 5 条「解封」条目（f-656/657/661/662/664）。这是同坑第 5 次。
     laneFillAt: Number(local.laneFillAt || 0),
     laneStalledAt: Number(local.laneStalledAt || 0),
+    // f-667：恢复判据探针的节流/结果键（同族白名单坑 —— 不进来就被 tick 的旧快照抹掉）
+    restoreProbeAt: Number(local.restoreProbeAt || 0),
+    restoreProbe: local.restoreProbe && typeof local.restoreProbe === 'object' ? local.restoreProbe : null,
   };
   let disk = null;
   try {
@@ -13228,6 +13342,12 @@ function mergeSchedFromDisk(local) {
   // f-664：补给通道节流键同理 —— 取「更晚的那次」，别让 tick 的旧快照把它们写回 0。
   out.laneFillAt = Math.max(Number(sched.laneFillAt || 0), Number(out.laneFillAt || 0));
   out.laneStalledAt = Math.max(Number(sched.laneStalledAt || 0), Number(out.laneStalledAt || 0));
+
+  // f-667：探针记录同理 —— 取「复查时间更晚」的那份。
+  const diskProbe = sched.restoreProbe && typeof sched.restoreProbe === 'object' ? sched.restoreProbe : null;
+  const mineProbeAt = Number((out.restoreProbe && out.restoreProbe.at) || 0);
+  if (diskProbe && Number(diskProbe.at || 0) >= mineProbeAt) out.restoreProbe = diskProbe;
+  out.restoreProbeAt = Math.max(Number(sched.restoreProbeAt || 0), Number(out.restoreProbeAt || 0));
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
@@ -15788,6 +15908,13 @@ export function apply(ctx) {
           if (blockedAuditTick(board, Date.now())) saveBoard(board);
         } catch {
           /* 复查失败不拖垮调度 */
+        }
+        // f-667：判据写着「只读审计脚本」的 blocked 条目 → 30 分钟真跑一次，exit 0 就解锁。
+        try {
+          const board = loadBoard();
+          if (restoreProbeTick(board, Date.now())) saveBoard(board);
+        } catch {
+          /* 探针失败不拖垮调度 */
         }
         // 大方向到点后由宿主自己发（不需要浏览器）；面板只负责其余动作。
         try {
