@@ -3695,57 +3695,6 @@ async function relabelMachineSessions(controller) {
   return { labeled: Object.keys(labels).length, skipped: skipped.length };
 }
 
-/**
- * 望月 2026-11-07（f-503）：超级焦点的提示词要「最优先送达」。
- *
- * 同一个对话里做不到插队 —— 宿主的投递契约写得很死：到期投递只能在「当前这一轮跑完之后」
- * 作为普通追加消息进来，agent 永不打断正在跑的回合（@deepseek-ai/dsh-schedule README：
- * "Due reminders appear as ordinary follow-up messages after the conversation becomes idle;
- * the agent never interrupts a running turn."）。实测也印证：f-497 在 session-99393c83 里
- * 每 3 分钟派一次，但它前面还排着 f-470 / f-476 / f-478 的旧「自动推进」（2026-11-07
- * 17:05–17:09 的会话尾部），一条没过期的旧投递就要占掉一整轮。
- *
- * 所以超级焦点**单开一条专用对话**：里面只放它自己的提示词，永远排在自己那条队列的最前面。
- * 会话跟着 superFocus.id 走 —— 换了超级焦点就另开一条，旧的留着不影响谁。
- * 条目本身也一并挪过去（扫描是按 item.sessionId 找回答的，不挪 = 它在新会话里说什么都没人认）。
- */
-async function ensureSuperFocusSession(controller, board, item, now = Date.now()) {
-  const itemId = textOf(item && item.id);
-  const state = board && board.superFocus && typeof board.superFocus === 'object' ? board.superFocus : {};
-  const pinned = state.session && typeof state.session === 'object' ? state.session : {};
-  const existing = textOf(pinned.sessionId);
-  if (existing && textOf(pinned.itemId) === itemId && sessionFresh(existing, now).ok) {
-    return { sessionId: existing, created: false };
-  }
-  const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item && item.directionId));
-  const wanted = textOf(item && item.sessionCwd) || (dir ? directionWorkspace(dir) : '');
-  let created;
-  try {
-    created = await controller.create(wanted ? { cwd: wanted } : {});
-  } catch (error) {
-    throw new Error(`建超焦会话失败：${String((error && error.message) || error)}`);
-  }
-  const sessionId = textOf(created && created.sessionId);
-  if (!sessionId) throw new Error('宿主没能建出超焦专用会话');
-  markMachineSession(sessionId, { origin: 'super', itemId });
-  const settled = loadBoard();
-  const moved = rehomeDeadSession(settled, item, sessionId, '超级焦点单开专用对话（同对话内无法插队）', now);
-  if (moved) {
-    settled.superFocus = {
-      ...(settled.superFocus && typeof settled.superFocus === 'object' ? settled.superFocus : {}),
-      session: { itemId, sessionId, at: now },
-    };
-    saveBoard(settled);
-    logAction(loadBoard(), 'scheduler', 'super-session', { itemId, from: moved.from, to: sessionId });
-  }
-  try {
-    await labelMachineSession(controller, sessionId, `★ 超焦 · ${itemId} ${String(textOf(item && item.title)).slice(0, 50)}`);
-  } catch {
-    /* 命名失败不影响投递 */
-  }
-  return { sessionId, created: true, from: moved ? moved.from : '' };
-}
-
 async function hostDispatch() {
   if (!pluginCtx || hostBusy) return { ok: false, reason: 'busy' };
   const controller = pluginCtx.get('sessionController');
