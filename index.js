@@ -405,6 +405,7 @@ function saveBoard(board) {
       const byId = new Map();
       for (const it of board.items) if (it && it.id) byId.set(it.id, it);
       let revived = 0;
+      let refreshed = 0;
       for (const it of onDisk.items) {
         if (!it || !it.id) continue;
         const mine = byId.get(it.id);
@@ -413,12 +414,16 @@ function saveBoard(board) {
           revived += 1;
         } else if (Number(it.updatedAt || 0) > Number(mine.updatedAt || 0)) {
           byId.set(it.id, it);
+          refreshed += 1;
         }
       }
-      if (revived) {
+      // f-534：`refreshed > 0` 也必须把结果写回 board.items —— 只算 revived 的话，
+      // 「旧快照把较新版本改回去」这种情况算了却丢了（2026-11-07 test/board-cap.mjs 抓到）。
+      if (revived || refreshed) {
         board.items = [...byId.values()];
         // 不静默：让「被旧快照救回来几条」在动作日志里查得到
-        logAction(board, 'scheduler', 'items-revived-from-disk', { count: revived });
+        if (revived) logAction(board, 'scheduler', 'items-revived-from-disk', { count: revived });
+        if (refreshed) logAction(board, 'scheduler', 'items-refreshed-from-disk', { count: refreshed });
       }
     }
   } catch {
@@ -1716,6 +1721,122 @@ function isWaitingOnExternal(item) {
   return RELOAD_STALL_RE.test(blob);
 }
 
+/**
+ * f-535：七品质注册表 —— 让「判据本身也能被 doctor 检查」这句不再是空话。
+ * 每条品质配一个**当场可算**的 probe，返回 { state: 'ok' | 'gap' | 'no-data', detail }。
+ * 三态是刻意的：没有样本（no-data）不等于机制坏了（gap），别把「还没数据」当红灯报出来。
+ */
+function qualitySnapshot(board, now = Date.now()) {
+  const items = Array.isArray(board.items) ? board.items : [];
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const waste = sched.waste && typeof sched.waste === 'object' ? sched.waste : null;
+  const out = [];
+  const add = (id, name, state, detail) => out.push({ id, name, state, detail });
+
+  // 1 懂人类：同类题按 choiceClass 计票，且已有类达到「≥3 票」才算判据活着
+  {
+    const log = Array.isArray(board.choiceLog) ? board.choiceLog : [];
+    const withClass = log.filter((row) => row && textOf(row.choiceClass));
+    if (!log.length) add('know-human', '懂人类', 'no-data', 'choiceLog 还是空的（没有同类选择题样本）');
+    else if (!withClass.length) add('know-human', '懂人类', 'gap', `${log.length} 条选择记录没有一条带 choiceClass（没按题类计票）`);
+    else {
+      const tally = new Map();
+      for (const row of withClass) {
+        const key = textOf(row.choiceClass);
+        tally.set(key, (tally.get(key) || 0) + 1);
+      }
+      const best = Math.max(...tally.values());
+      add('know-human', '懂人类', best >= 3 ? 'ok' : 'no-data', `最大同类票数 ${best}（≥3 才能自动拍板）`);
+    }
+  }
+
+  // 2 主动：机器轮次在转，且最近 2 小时内有派发
+  {
+    const rounds = Number((waste && waste.rounds) || 0);
+    const last = Number(sched.lastAutoAt || sched.lastMachineAt || 0);
+    if (!rounds) add('proactive', '主动', 'gap', 'waste.rounds=0（机机轮次一次都没记）');
+    else if (last && now - last <= 2 * 3600000) add('proactive', '主动', 'ok', `${rounds} 轮，最近派发 ${Math.round((now - last) / 60000)} 分钟前`);
+    else add('proactive', '主动', 'gap', `${rounds} 轮，但最近派发在 ${last ? Math.round((now - last) / 3600000) + ' 小时前' : '从没记过'}`);
+  }
+
+  // 3 干活利索：空转率 ≤ 50%
+  if (!waste || !Number(waste.rounds)) add('efficient', '干活利索', 'no-data', '还没有空转统计');
+  else {
+    const rounds = Number(waste.rounds);
+    const noop = Number(waste.noop || 0);
+    const rate = noop / rounds;
+    add('efficient', '干活利索', rate <= 0.5 ? 'ok' : 'gap', `空转 ${noop}/${rounds}（${Math.round(rate * 100)}%，上限 50%）`);
+  }
+
+  // 4 留痕：done 条目里「没 artifact 也没证据结论」的比例 ≤ 5%
+  {
+    const dones = items.filter((item) => item && item.status === 'done');
+    if (!dones.length) add('trace', '留痕', 'no-data', '还没有收尾条目');
+    else {
+      const bare = dones.filter((item) => {
+        const hasArtifact = (Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact);
+        return !hasArtifact && !conclusionHasEvidence(item);
+      });
+      const rate = bare.length / dones.length;
+      add('trace', '留痕', rate <= 0.05 ? 'ok' : 'gap', `无产物且无证据结论 ${bare.length}/${dones.length}（${Math.round(rate * 100)}%，上限 5%）`);
+    }
+  }
+
+  // 5 不怕犯错：高风险 done 的 rollback 覆盖率 ≥ 80%
+  {
+    const risky = items.filter(
+      (item) =>
+        item &&
+        item.status === 'done' &&
+        (HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) || HIGH_RISK_TEXT.test(textOf(item.title))),
+    );
+    if (!risky.length) add('safe', '不怕犯错', 'no-data', '没有高风险收尾条目');
+    else {
+      const covered = risky.filter((item) => textOf(item.rollback)).length;
+      const rate = covered / risky.length;
+      add('safe', '不怕犯错', rate >= 0.8 ? 'ok' : 'gap', `rollback 覆盖 ${covered}/${risky.length}（${Math.round(rate * 100)}%，下限 80%）`);
+    }
+  }
+
+  // 6 知错就改：改过口的条目都得写「同类还有没有」
+  {
+    const correctedIds = new Set(
+      (Array.isArray(board.actions) ? board.actions : [])
+        .filter((act) => act && textOf(act.type) === 'conclusion-corrected')
+        .map((act) => textOf(act.itemId)),
+    );
+    const corrected = items.filter(
+      (item) =>
+        item &&
+        (correctedIds.has(textOf(item.id)) ||
+          (Array.isArray(item.notes) && item.notes.some((note) => /^改口留痕：/.test(textOf(note && note.text))))),
+    );
+    if (!corrected.length) add('self-correct', '知错就改', 'no-data', '还没有改口记录');
+    else {
+      const half = corrected.filter((item) => {
+        const says = (Array.isArray(item.notes) ? item.notes : []).filter(
+          (note) => !textOf(note && note.text).startsWith('（还差第三样：'),
+        );
+        const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
+        return !['同类', '举一反三', '还有几处', '无需沉淀'].some((word) => blob.includes(word));
+      });
+      add('self-correct', '知错就改', half.length === 0 ? 'ok' : 'gap', `改口 ${corrected.length} 条，缺第三样 ${half.length} 条`);
+    }
+  }
+
+  // 7 自我进化：经验在沉淀、能算周报、升级通道有字段
+  {
+    const lessons = Array.isArray(board.lessons) ? board.lessons : [];
+    if (!lessons.length) add('evolve', '自我进化', 'gap', '经验库是空的');
+    else {
+      const promoted = lessons.filter((lesson) => lesson && lesson.promoted).length;
+      add('evolve', '自我进化', 'ok', `${lessons.length} 条经验，已升级成 skill ${promoted} 条，周报可算`);
+    }
+  }
+
+  return out;
+}
+
 function doctorScan(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
   const dirs = normalizeDirections(board.directions);
@@ -2001,6 +2122,20 @@ function doctorScan(board, now = Date.now()) {
     });
   }
 
+  // ⑦ f-535：七品质的判据本身能不能被检查 —— 汇总成一条 finding，别一条品质一条噪声。
+  {
+    const snap = qualitySnapshot(board, now);
+    const gaps = snap.filter((row) => row.state === 'gap');
+    if (gaps.length) {
+      pushItem('quality-unproven', 'direction', {
+        id: 'd-18',
+        directionId: 'd-18',
+        detail: `七品质里有 ${gaps.length} 条判据没兑现：${gaps.map((row) => `${row.name}「${row.detail}」`).join('；')}`,
+        next: `按 ${gaps.map((row) => row.name).join(' / ')} 的判据把机制补齐，或把阈值/口径改成真实的（探针在 index.js 的 qualitySnapshot，sched-report 会打一行「七品质」）；只改说明不算。`,
+      });
+    }
+  }
+
   return findings;
 }
 
@@ -2234,6 +2369,9 @@ function doctorTick(board, now = Date.now()) {
   const last = Number(sched.doctorAt || 0);
   if (last && now - last < DOCTOR_INTERVAL_MS) return null;
   sched.doctorAt = now;
+  // f-535：把七品质探针结果落进账本，sched-report 直接读它 —— 单一来源，不在报告里另算一遍。
+  sched.quality = qualitySnapshot(board, now);
+  sched.qualityAt = now;
   const findings = doctorScan(board, now);
   if (!findings.length) return null;
   const result = doctorApply(board, findings, now, { apply: true });

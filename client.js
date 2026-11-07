@@ -129,7 +129,7 @@ if (!window.__dshFocusBoardBooted) {
       }
     }
 
-    /** 大方向：留档 / 启停 / 删除 / 立即执行一次。 */
+    /** 大方向：留档 / 启停 / 退役 / 删除（卡片上默认只露查阅，管理动作在 ⚙ 里）。 */
     async function postDirection(payload) {
       try {
         const response = await fetch(`${API}directions`, {
