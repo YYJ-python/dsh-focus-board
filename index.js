@@ -1664,6 +1664,35 @@ function doctorScan(board, now = Date.now()) {
     }
   }
 
+  // ⑥ 机器条目 blocked 太久没动（f-403）：卡住不换路子 = 原地重试。
+  //    判据看「停住的时刻」（stall.at，f-333 已单独记），没有就退回 updatedAt；
+  //    只抓 owner=machine 的（等人 / 等外部条件的停滞是设计如此，不该报）。
+  const stalled = [];
+  for (const item of items) {
+    if (item.status !== 'blocked') continue;
+    const stall = item.stall && typeof item.stall === 'object' ? item.stall : {};
+    const owner = textOf(stall.owner);
+    if (owner !== 'machine' && !(!owner && item.lane === 'auto')) continue;
+    const since = Number(stall.at || 0) || Number(item.updatedAt || 0);
+    if (!since) continue;
+    if (now - since < 24 * 3600000) continue;
+    stalled.push({ item, since, hours: Math.round((now - since) / 3600000) });
+  }
+  // 停得越久越先报（先救最老的）。
+  stalled.sort((a, b) => a.since - b.since);
+  for (const row of stalled.slice(0, DOCTOR_MAX_PER_KIND)) {
+    pushItem('stalled-too-long', 'item', {
+      id: row.item.id,
+      itemId: row.item.id,
+      directionId: textOf(row.item.directionId) || '',
+      detail: `${row.item.id}「${textOf(row.item.title).slice(0, 30)}」机器卡了 ${row.hours} 小时没换路子`,
+      next: `换一条验证路子（换通道 / 换参数 / 临时账本复现），或者把结论写成「已验证到此为止 + 剩余风险」后收尾——不要继续在原条件上等（原卡点：${textOf((row.item.stall && row.item.stall.note) || row.item.next).slice(0, 80)}）。`,
+    });
+  }
+
+
+  //    判据是「出事时能不能一条命令退回」，所以只看 `rollback` 字段，不看 conclusion 散文里有没有
+  //    写「可回滚」—— 那正是这条要治的毛病。确实不可回滚的，也要显式写「不可回滚 + 为什么 + 备份在哪」。
   // ⑤ 高风险动作收尾了却没有结构化回滚口径（f-402）：
   //    判据是「出事时能不能一条命令退回」，所以只看 `rollback` 字段，不看 conclusion 散文里有没有
   //    写「可回滚」—— 那正是这条要治的毛病。确实不可回滚的，也要显式写「不可回滚 + 为什么 + 备份在哪」。
@@ -1768,9 +1797,32 @@ function doctorDirectionFor(board, finding) {
  */
 function doctorApply(board, findings, now = Date.now(), opts = {}) {
   const apply = opts.apply === true;
-  const result = { fixed: [], opened: [], skipped: [] };
+  const result = { fixed: [], opened: [], skipped: [], closed: [] };
   const items = Array.isArray(board.items) ? board.items : [];
   const findItemById = (id) => items.find((item) => item.id === id);
+
+  // f-404：主体修好后，之前为它开的自检条目要自己收尾 —— 否则条目只增不减，
+  // 人看到的是「一堆已收尾条目的自检还挂着」。判据：它的 (sourceItemId, checkKind)
+  // 这一轮已经不在 findings 里了。
+  const liveKeys = new Set(
+    findings
+      .filter((finding) => finding.severity === 'item')
+      .map((finding) => `${textOf(finding.sourceItemId || finding.itemId || finding.id)}\u0000${textOf(finding.kind)}`),
+  );
+  for (const item of items) {
+    if (textOf(item.source) !== 'doctor') continue;
+    if (!OPEN_STATUSES.has(item.status)) continue;
+    const owner = textOf(item.sourceItemId);
+    if (!owner) continue;
+    if (liveKeys.has(`${owner}\u0000${textOf(item.checkKind)}`)) continue;
+    if (apply) {
+      item.status = 'done';
+      item.next = '';
+      item.conclusion = `主体已修好，自动收尾：自检不再报 ${textOf(item.checkKind)}（f-404）`.slice(0, 800);
+      item.updatedAt = now;
+    }
+    result.closed.push({ id: item.id, sourceItemId: owner, checkKind: textOf(item.checkKind) });
+  }
 
   for (const finding of findings) {
     if (finding.severity === 'fix') {
@@ -1806,17 +1858,28 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
       continue;
     }
 
-    // item 类：落成一条机机待办（同题 3 天内不重复开）
+    // item 类：落成一条机机待办（同题不重复开）
     const key = `${DOCTOR_TITLE_PREFIX}${textOf(finding.detail).slice(0, 40)}`;
+    // f-404：判重必须按「被检查条目 + 判据」而不是标题 —— 标题截断到 40 字后，同一条目同一条
+    // 判据每轮都能拼出略不同的标题（详情里带「还剩 N 步」这类数字），于是 f-54 连开 5 条、
+    // f-55 连开 3 条，越治越多。有主体时只认 (sourceItemId, kind)，不设时间窗。
+    const sourceItemId = textOf(finding.sourceItemId || finding.itemId || finding.id);
     const dup = items.find(
       (item) =>
         textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX) &&
-        Number(item.createdAt || 0) > now - DOCTOR_DEDUP_MS &&
         OPEN_STATUSES.has(item.status) &&
-        // 必须比「同一条问题」：只按前缀找会把 A 的问题当成 B 的重复，于是每轮都新开一条
-        textOf(item.title).slice(0, 40) === key.slice(0, 40),
+        (sourceItemId
+          ? textOf(item.sourceItemId) === sourceItemId && textOf(item.checkKind) === textOf(finding.kind)
+          : Number(item.createdAt || 0) > now - DOCTOR_DEDUP_MS &&
+            textOf(item.title).slice(0, 40) === key.slice(0, 40)),
     );
     if (dup) {
+      // 已在办就只更新 note（留「又出现了」的证据），不新建。
+      if (apply) {
+        dup.notes = Array.isArray(dup.notes) ? dup.notes : [];
+        dup.notes.push({ at: now, text: `自检又报同一问题（${textOf(finding.kind)}）：${textOf(finding.detail).slice(0, 120)}` });
+        dup.updatedAt = now;
+      }
       result.skipped.push({ ...finding, why: `${dup.id} 已在办` });
       continue;
     }
@@ -1852,6 +1915,9 @@ function doctorApply(board, findings, now = Date.now(), opts = {}) {
       decision: null,
       conclusion: '',
       source: 'doctor',
+      // f-404：自检条目记「被检查的是谁 + 哪条判据」，判重与自动收尾都靠它（标题不可靠）。
+      sourceItemId,
+      checkKind: textOf(finding.kind),
     };
     items.push(created);
     items[items.length - 1] = created;
@@ -3878,6 +3944,10 @@ function closeAction(board, args, now) {
   item.next = '';
   const artifact = textOf(args.artifact);
   if (artifact) addArtifact(item, artifact);
+  // f-404：收尾也能落 plan —— 以前只有 updateAction 收 args.plan（:3731），close 时传进来的
+  // plan 被静默丢弃，所以「收尾时把剩余步骤标 done」永远不生效，doctor 每轮都看到
+  // done-with-open-plan，同一件事反复生成自检条目（f-54 五次、f-55 三次）。
+  if (Array.isArray(args.plan)) item.plan = normalizePlan(args.plan);
   // 回滚口径（f-402）：收尾时可以补写；高风险动作没有就写「不可回滚 + 为什么」。
   if (args.rollback !== undefined) item.rollback = textOf(args.rollback).slice(0, 300);
   touch(item);
@@ -13635,12 +13705,13 @@ async function schedRoute(req, res) {
   for (const key of ['tickSec', 'minGapMin', 'maxPerHour', 'maxPerTick']) {
     if (body[key] !== undefined) overrides[key] = Number(body[key]);
   }
-  board.sched = {
-    ...cfg,
+  // f-407：同一类坑的第二处 —— 这里原来也是纯白名单重建，保存一次配置就把
+  // waste / doctorAt / machineQuietAt 抹掉。改用 schedSnapshot 保底。
+  board.sched = schedSnapshot(board.sched, cfg, {
     overrides,
     enabled: body.enabled !== undefined ? Boolean(body.enabled) : cfg.enabled,
     cascade: body.cascade !== undefined ? Boolean(body.cascade) : cfg.cascade,
-  };
+  });
   logAction(board, 'human', 'sched-config', { enabled: board.sched.enabled, overrides: Object.keys(overrides) });
   saveBoard(board);
   // f-252：暂停时清掉「还没开始」的排队活。schedTick 在 enabled=false 时直接 return，

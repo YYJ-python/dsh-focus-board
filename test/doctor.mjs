@@ -33,6 +33,10 @@ const board = {
     { id: 'f-8', title: '部署上线了但没写回滚', status: 'done', lane: 'auto', directionId: 'd-1', grantCategory: 'deploy', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '已部署到生产并回读 200', artifacts: ['docs/deploy.md'], links: [], plan: [] },
     { id: 'f-9', title: '部署上线且写了一条回滚命令', status: 'done', lane: 'auto', directionId: 'd-1', grantCategory: 'deploy', rollback: 'git revert -m 1 abc1234', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '已部署到生产', artifacts: ['docs/deploy.md'], links: [], plan: [] },
     { id: 'f-10', title: '整理了一份文档', status: 'done', lane: 'auto', directionId: 'd-1', createdAt: NOW - 2 * DAY, updatedAt: NOW - DAY, conclusion: '整理完成，见 docs/x.md', artifacts: ['docs/x.md'], links: [], plan: [] },
+    // f-403：机器条目 blocked 太久没换路子
+    { id: 'f-11', title: '机器卡了 50 小时', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - 3 * DAY, updatedAt: NOW - 50 * 3600 * 1000, stall: { owner: 'machine', note: '等下一次轮次跑到 done', at: NOW - 50 * 3600 * 1000 }, next: '等下一次轮次', links: [], plan: [] },
+    { id: 'f-12', title: '等人回填的条目卡了 50 小时', status: 'blocked', lane: 'human', directionId: 'd-1', createdAt: NOW - 3 * DAY, updatedAt: NOW - 50 * 3600 * 1000, stall: { owner: 'human', note: '等望月回填', at: NOW - 50 * 3600 * 1000 }, next: '等回填', links: [], plan: [] },
+    { id: 'f-13', title: '刚停一小时的机机条目', status: 'blocked', lane: 'auto', directionId: 'd-1', createdAt: NOW - DAY, updatedAt: NOW - 3600 * 1000, stall: { owner: 'machine', note: '等数据', at: NOW - 3600 * 1000 }, next: '等数据', links: [], plan: [] },
   ],
   directions: [
     { id: 'd-1', title: '方向一', enabled: true, cwd: process.cwd(), schedule: { type: 'daily', time: '09:00' }, runs: [{ at: NOW - 3600 * 1000, kind: 'done' }], createdAt: NOW - 10 * DAY },
@@ -113,6 +117,12 @@ ok(findings.some((row) => row.kind === 'auto-item-orphan' && row.id === 'f-7'), 
 ok(findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-8'), '高风险收尾没写 rollback → 报出');
 ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-9'), '写了 rollback → 不报');
 ok(!findings.some((row) => row.kind === 'high-risk-done-no-rollback' && row.id === 'f-10'), '非高风险收尾 → 不报');
+
+// f-403：机器条目 blocked 太久没换路子
+const stalled = findings.filter((row) => row.kind === 'stalled-too-long').map((row) => row.id);
+ok(stalled.includes('f-11'), '机器卡了 50 小时 → 报出');
+ok(!stalled.includes('f-12'), '等人回填的停滞 → 不报');
+ok(!stalled.includes('f-13'), '刚停 1 小时 → 不报');
 
 // ① dry-run 不许改内存
 const dry = __apply(live, findings, NOW, { apply: false });
