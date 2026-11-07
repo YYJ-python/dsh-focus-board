@@ -619,10 +619,15 @@ function superItemScore(item, now) {
 }
 
 function pickSuperFocus(board, now = Date.now()) {
-  const open = (Array.isArray(board.items) ? board.items : []).filter((item) => OPEN_STATUSES.has(item.status));
+  const items = Array.isArray(board.items) ? board.items : [];
+  // f-556：机器自选优先只从「能推的」里挑。blocked 条目不会被派发，把 ★ 挂上去等于把
+  // 「最高调度优先权」给了一个推不动的东西（实测两次补选都落在 blocked 的 f-229，
+  // 而当时 f-541/f-540 都是 open）。只有一条能推的都没有时，才回落到 blocked —— 那也比没有超焦好。
+  const active = items.filter((item) => item.status === 'open' || item.status === 'doing');
+  const pool = active.length ? active : items.filter((item) => item.status === 'blocked');
   let best = null;
   let bestScore = -1;
-  for (const item of open) {
+  for (const item of pool) {
     const score = superItemScore(item, now);
     if (score > bestScore) {
       best = item;
@@ -652,7 +657,10 @@ function normalizeSuperFocus(board, now = Date.now()) {
     by: 'machine',
     at: now,
     auto: true,
-    reason: current && current.id ? `${current.id} 已不在未收尾清单，机器补选` : '没有超级焦点，机器自选',
+    reason:
+      (current && current.id ? `${current.id} 已不在未收尾清单，机器补选` : '没有超级焦点，机器自选') +
+      // f-556：回落也要说清楚 —— 不是因为「只剩受阻的」而选它，才会有人去改它。
+      (next.status === 'blocked' ? '（没有能推的了，只剩受阻条目）' : ''),
   };
   return board.superFocus;
 }

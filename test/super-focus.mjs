@@ -54,10 +54,13 @@ const ok = (cond, name) => {
 };
 
 // ① 没有超级焦点 → 机器自选「最需要人的注意力」的那条
+// f-556：机器自选只在 open/doing 里挑 —— blocked 不会被派发，不能占着 ★（f-1 是 blocked 的「等人拍板」）
 const b1 = m.__load();
 const picked = m.__norm(b1, NOW);
-ok(picked && picked.id === 'f-1', `机器自选命中「等人拍板」的 f-1（实得 ${picked && picked.id}）`);
+ok(picked && picked.id === 'f-2', `机器自选命中能推的 f-2（实得 ${picked && picked.id}）`);
 ok(picked.by === 'machine', '自选的来源标记为 machine');
+ok(picked.id !== 'f-1', '有 open/doing 时不选 blocked 的 f-1（f-556）');
+ok(!/只剩受阻/.test(picked.reason || ''), '不是回落，reason 不该提受阻', picked.reason);
 
 // ② 人指定 → 机器不许换（哪怕 f-1 更急）
 const b2 = m.__load();
@@ -75,7 +78,18 @@ m.__set(b3, 'f-2', NOW);
 b3.items.find((item) => item.id === 'f-2').status = 'done';
 const repick = m.__norm(b3, NOW);
 ok(repick && repick.id !== 'f-2' && repick.by === 'machine', `人指定的那条收尾后机器补选（实得 ${repick && repick.id}）`);
-ok(repick.id === 'f-1', '补选命中最急的 f-1');
+ok(repick.id === 'f-3', '补选在能推的条目里挑（f-2 收尾后是 f-3，而不是 blocked 的 f-1）');
+
+// ④b f-556 回落：一条 open/doing 都没有时，仍然选 blocked（不能因为挑剔而没有超焦）
+{
+  const b5 = m.__load();
+  for (const item of b5.items) {
+    if (item.status === 'open' || item.status === 'doing') item.status = 'done';
+  }
+  const fb = m.__norm(b5, NOW);
+  ok(fb && fb.id === 'f-1' && fb.by === 'machine', `只剩 blocked 时仍能选（实得 ${fb && fb.id}）`);
+  ok(/只剩受阻/.test(fb.reason || ''), '回落要在 reason 里写明「只剩受阻条目」', fb.reason);
+}
 
 // ⑤ 交还机器
 const b4 = m.__load();
