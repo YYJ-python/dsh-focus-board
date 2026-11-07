@@ -329,6 +329,15 @@ function mergeBoardSidecar(board, file) {
     const merged = maxNum(diskSched[key], memo[key]);
     if (merged) memo[key] = merged;
   }
+  // f-503：超级焦点专用会话 id 是「建一次就该一直在」的旁路键。
+  // 实测：`super-session-created` 动作写下了 sessionId、machineSessions 也记了 origin=super，
+  // 但 board.sched.superSessionId 在一次 tick 的整份回写后又变回 null —— 又是旧快照覆盖。
+  // 口径同 f-407：内存里没有就从磁盘并回，别让任何写者把它抹掉。
+  if (!textOf(memo.superSessionId) && textOf(diskSched.superSessionId)) {
+    memo.superSessionId = textOf(diskSched.superSessionId);
+    if (diskSched.superSessionAt) memo.superSessionAt = Number(diskSched.superSessionAt);
+    if (diskSched.superSessionCwd) memo.superSessionCwd = textOf(diskSched.superSessionCwd);
+  }
   board.sched = memo;
 }
 
@@ -2629,9 +2638,14 @@ async function ensureSuperSession(controller, board, item) {
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
   const existing = textOf(sched.superSessionId);
   if (existing && !isBadSandboxMode(sessionSandboxMode(existing))) return existing;
-  // 工作空间：跟这条超级焦点所属方向一致（没有方向就用条目会话的 cwd，再没有就当前进程目录）。
+  // 工作空间：条目自己记的 cwd > 所属方向的工作空间 > 进程目录。
+  // 最后一级只是兜底：进程目录是 profile 目录（没有仓库上下文），所以留痕里记一笔 workspaceFrom，
+  // 事后能看出这条会话是「没方向可用」才落在那儿的（2026-11-07 实测 f-509 探针就落在 profiles\desktop）。
   const dir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item && item.directionId));
-  const wanted = dir ? directionWorkspace(dir) : process.cwd();
+  const itemCwd = textOf(item && item.cwd);
+  const dirCwd = dir ? directionWorkspace(dir) : '';
+  const wanted = itemCwd || dirCwd || process.cwd();
+  const workspaceFrom = itemCwd ? 'item.cwd' : dirCwd ? 'direction' : 'process.cwd';
   const created = await controller.create({ cwd: wanted });
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出超级焦点会话');
@@ -2643,7 +2657,7 @@ async function ensureSuperSession(controller, board, item) {
     superSessionCwd: wanted,
   };
   saveBoard(board);
-  logAction(board, 'machine', 'super-session-created', { sessionId, cwd: wanted, from: existing || '' });
+  logAction(board, 'machine', 'super-session-created', { sessionId, cwd: wanted, workspaceFrom, from: existing || '' });
   saveBoard(board);
   return sessionId;
 }
@@ -12319,6 +12333,13 @@ function mergeSchedFromDisk(local) {
     // 会把本轮 push 进 machineSent 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空数组。
     // 所以跟 seen 一样按「只增不减」合并：取并集，保留最近一小时、最多 200 条。
     machineSent: Array.isArray(local.machineSent) ? [...local.machineSent] : [],
+    // f-503：超级焦点的专用会话 id 也在这个坑里 —— 它不在 schedCfg 的白名单里，而一趟 tick 里的
+    // board 是「建会话之前」的快照：hostDispatch 建了会话并落盘，tick 收尾整份覆盖又把它抹掉。
+    // 实测 17:34 有 super-session-created 留痕、`sched.superSessionId` 却是空 → 下一轮再建一条，
+    // 「专用会话」退化成「每次新开」。跟 seen 一样以盘上为准合并（盘上更晚就用盘上的）。
+    superSessionId: textOf(local.superSessionId),
+    superSessionAt: Number(local.superSessionAt || 0),
+    superSessionCwd: textOf(local.superSessionCwd),
   };
   let disk = null;
   try {
@@ -12353,6 +12374,15 @@ function mergeSchedFromDisk(local) {
 
   // lastDirectionAt：单调递增，谁大用谁（防把大方向之间的 10 分钟间隔写回 0 而让几条方向撞车）。
   out.lastDirectionAt = Math.max(Number(sched.lastDirectionAt || 0), out.lastDirectionAt);
+
+  // f-503：超级焦点专用会话 id —— 盘上有、且比内存这份「建会话之前的快照」更新，就用盘上的。
+  const diskSuperId = textOf(sched.superSessionId);
+  const diskSuperAt = Number(sched.superSessionAt || 0);
+  if (diskSuperId && diskSuperAt > out.superSessionAt) {
+    out.superSessionId = diskSuperId;
+    out.superSessionAt = diskSuperAt;
+    out.superSessionCwd = textOf(sched.superSessionCwd) || out.superSessionCwd;
+  }
 
   // f-225：machineSent 取并集并收敛到最近一小时。并发写盘（HTTP 路由 / focus 工具 / 清扫闭包
   // 各自 loadBoard→saveBoard）会把本轮 push 的时间戳整段盖回旧值 —— 实测 21:03 派了两轮、盘上仍是空。
@@ -13603,6 +13633,10 @@ function schedTick(now = Date.now()) {
       autoDay: merged.autoDay,
       autoAt: autoReport ? now : autoAt,
       lastDirectionAt: merged.lastDirectionAt,
+      // f-503：专用会话 id 显式带过去（理由见 mergeSchedFromDisk 里同名那段注释）。
+      superSessionId: merged.superSessionId || '',
+      superSessionAt: merged.superSessionAt || 0,
+      superSessionCwd: merged.superSessionCwd || '',
       unmatched: Array.isArray(live.unmatched) ? live.unmatched : [],
       discoverCursor: Number(live.discoverCursor || 0),
       lastDiscoverAt: Number(live.lastDiscoverAt || 0),

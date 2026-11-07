@@ -18,8 +18,8 @@ const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const tmpDir = new URL('./.tmp/', import.meta.url);
 fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = new URL('./index-super.mjs', tmpDir);
-fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure };\n`, 'utf8');
-const { __ensure } = await import(copyPath.href);
+fs.writeFileSync(copyPath, `${src}\nexport { ensureSuperSession as __ensure, mergeBoardSidecar as __merge };\n`, 'utf8');
+const { __ensure, __merge } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -91,5 +91,29 @@ ok(/const isSuperTarget = Boolean\(superId\) && freshItem\.id === superId/.test(
 ok(/super-session-routed/.test(src), '换到专用会话要留痕');
 ok(/if \(sessionId && !isSuperTarget\) \{/.test(src), '超级焦点不再走「健康检查换会话」（否则会把专用会话换回去）');
 ok(/super-session-fallback/.test(src), '建会话失败要留痕并退回原会话');
+
+/* 6) 写盘边界：内存里丢了 superSessionId，磁盘有 → 必须并回来（真机 09:34 就是被整份回写抹成 null） */
+{
+  const diskBoard = {
+    items: [],
+    directions: [],
+    actions: [],
+    sched: {
+      superSessionId: 'session-from-disk',
+      superSessionAt: 1234567890,
+      superSessionCwd: 'D:/x',
+    },
+  };
+  fs.writeFileSync(boardFile, JSON.stringify(diskBoard, null, 2), 'utf8');
+  const memo = { items: [], directions: [], actions: [], sched: {} };
+  __merge(memo, boardFile);
+  ok(memo.sched.superSessionId === 'session-from-disk', '旧快照回写时把 superSessionId 从磁盘并回', String(memo.sched.superSessionId));
+  ok(Number(memo.sched.superSessionAt) === 1234567890, '并回时带上建会话时间');
+  ok(memo.sched.superSessionCwd === 'D:/x', '并回时带上工作空间');
+  // 内存里已经有值时不覆盖（磁盘的旧值不许赢）
+  const memo2 = { items: [], directions: [], actions: [], sched: { superSessionId: 'session-in-memo' } };
+  __merge(memo2, boardFile);
+  ok(memo2.sched.superSessionId === 'session-in-memo', '内存里已有就用内存的（磁盘旧值不覆盖）', memo2.sched.superSessionId);
+}
 
 console.log(`\n${pass} passed`);
