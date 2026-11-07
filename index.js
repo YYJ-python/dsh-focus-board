@@ -13078,6 +13078,11 @@ function schedCfg(board) {
     machineSessions: raw.machineSessions && typeof raw.machineSessions === 'object' ? raw.machineSessions : {},
     sessionLabels: raw.sessionLabels && typeof raw.sessionLabels === 'object' ? raw.sessionLabels : {},
     labelTombstones: Array.isArray(raw.labelTombstones) ? raw.labelTombstones : [],
+    // f-649：blocked 到点复查的记录（blockedAuditTick 每 10 分钟写）。不在这份白名单里，任何一次
+    // saveBoard 都会把它抹掉 —— 实测 02:15:37 写进去、02:19 已经不见了（mergeSchedFromDisk 那层
+    // 也挡不住，因为 save 走的是 schedCfg → saveSched({...cfg})）。同一族坑第 N 次。
+    blockedAuditAt: Number(raw.blockedAuditAt || 0),
+    blockedAudit: raw.blockedAudit && typeof raw.blockedAudit === 'object' ? raw.blockedAudit : null,
     machineSessionsBootstrapped: Boolean(raw.machineSessionsBootstrapped),
     humanSessionsRestored: Boolean(raw.humanSessionsRestored),
     mode: activity.mode,

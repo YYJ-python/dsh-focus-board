@@ -507,6 +507,27 @@ function main() {
         `blocked 复查 ${blockedItems.length} 条 = ${parts.join(' · ')}` +
           ' —— 清单跑 `node scripts/blocked-audit.mjs`；「可立即复查」要跑命令，别把「等时间点」当成现在能动',
       );
+      // f-649：「到点」现在有自动解锁（index.js blockedAuditTick，10 分钟一轮）。这一行是它的**观测点**：
+      // 复查停了 / 到点却没解，都会在这一行显形 —— 否则闭环失效时又回到「没人知道」。
+      const ba = sched && sched.blockedAudit && typeof sched.blockedAudit === 'object' ? sched.blockedAudit : null;
+      if (ba) {
+        const auditAgoMin = Math.max(0, Math.round((nowMs - Number(ba.checkedAt || 0)) / 60000));
+        const dueRows = Array.isArray(ba.due) ? ba.due : [];
+        const passed = dueRows.filter((row) => row && row.passed === true);
+        const unlockedIds = Array.isArray(ba.unlocked) ? ba.unlocked : [];
+        const machineSet = new Set(Array.isArray(ba.machineCheck) ? ba.machineCheck : []);
+        const humanSet = new Set(Array.isArray(ba.human) ? ba.human : []);
+        // 到点、机器可跑、没人挡、却没出现在 unlocked 里 —— 四条判据里有一条没满足，是真缺陷。
+        const stuck = passed.filter(
+          (row) => row && row.owner === 'machine' && machineSet.has(row.id) && !humanSet.has(row.id) && !unlockedIds.includes(row.id),
+        );
+        lines.push(
+          `blocked 到点解锁：复查于 ${fmtAgo(Number(ba.checkedAt || 0))} · 已到点 ${passed.length} 条` +
+            `${unlockedIds.length ? ` · 已自动解锁 ${unlockedIds.length} 条（${unlockedIds.slice(0, 5).join('、')}）` : ' · 本轮无解锁'}` +
+            `${stuck.length ? ` · ⚠ 已到点但没解 ${stuck.length} 条（${stuck.slice(0, 4).map((row) => `${row.id} ${row.dueLocal}`).join('、')}）—— 查四条判据（机器可推/已过点/有命令/无人挡）` : ''}` +
+            `${auditAgoMin > 20 ? ` · ⚠ 复查已停 ${auditAgoMin} 分钟（定时器挂了？看 blockedAuditAt）` : ''}`,
+        );
+      }
     }
   }
   lines.push(

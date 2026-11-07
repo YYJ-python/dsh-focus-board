@@ -32,11 +32,11 @@ const copyPath = new URL(`./index-blocked-audit-${process.pid}.mjs`, tmpDir);
 fs.writeFileSync(
   copyPath,
   `${fs.readFileSync(srcPath, 'utf8')}
-export { blockedAuditTick as __audit, recoveryDueAt as __due, mergeSchedFromDisk as __mergeSched };
+export { blockedAuditTick as __audit, recoveryDueAt as __due, mergeSchedFromDisk as __mergeSched, schedCfg as __cfg };
 `,
   'utf8',
 );
-const { __audit, __due, __mergeSched } = await import(`${copyPath.href}?t=${Date.now()}`);
+const { __audit, __due, __mergeSched, __cfg } = await import(`${copyPath.href}?t=${Date.now()}`);
 const { classifyRecovery } = await import('../scripts/blocked-audit.mjs');
 
 let pass = 0;
@@ -169,6 +169,19 @@ const byId = (board, id) => board.items.find((it) => it.id === id);
   const out = __mergeSched({ seen: {}, autoDay: null, lastDirectionAt: 0 });
   ok(out && out.blockedAudit && Number(out.blockedAudit.checkedAt) === 123, 'mergeSchedFromDisk 白名单带 blockedAudit', JSON.stringify(out && out.blockedAudit));
   ok(Number(out.blockedAuditAt) === 123, 'mergeSchedFromDisk 白名单带 blockedAuditAt', String(out && out.blockedAuditAt));
+}
+
+// ⑨ saveBoard 那条路（schedCfg）也必须带 blockedAudit —— 只加 mergeSchedFromDisk 不够：
+//    实测 02:15:37 写进账本、02:19 就不见了；抹掉它的是 schedCfg → saveSched({...cfg})，
+//    而 mergeSchedFromDisk 只护 tick 那一份快照。
+{
+  const cfg = __cfg({ sched: { blockedAuditAt: 456, blockedAudit: { checkedAt: 456, blocked: 3, due: [], unlocked: [] } } });
+  ok(
+    cfg && cfg.blockedAudit && Number(cfg.blockedAudit.checkedAt) === 456,
+    'schedCfg 白名单带 blockedAudit',
+    JSON.stringify(cfg && cfg.blockedAudit),
+  );
+  ok(Number(cfg.blockedAuditAt) === 456, 'schedCfg 白名单带 blockedAuditAt', String(cfg && cfg.blockedAuditAt));
 }
 
 console.log(`\n${pass} passed`);
