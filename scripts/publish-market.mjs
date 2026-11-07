@@ -58,20 +58,14 @@ step(!pkg.private, '不是 private 包', pkg.private ? 'package.json 里 private
 step(Boolean(pkg.license), '有 license 字段', pkg.license || '缺失');
 step(Boolean(pkg.description), '有 description（市场列表会显示）', pkg.description ? '有' : '缺失');
 
-const pack = spawnSync('npm', ['pack', '--dry-run', '--json'], { cwd: here, encoding: 'utf8', shell: true, timeout: 120000 });
-let fileCount = 0;
-let unpacked = 0;
-try {
-  const raw = String(pack.stdout || '');
-  const start = raw.indexOf('[');
-  const rows = JSON.parse(start >= 0 ? raw.slice(start) : '[]');
-  fileCount = Number(rows[0] && (rows[0].entryCount || (Array.isArray(rows[0].files) ? rows[0].files.length : 0))) || 0;
-  unpacked = Number(rows[0] && rows[0].unpackedSize) || 0;
-} catch {
-  // npm pack 偶尔混入提示行；拿不到就退回文本判断
-  fileCount = pack.status === 0 ? 1 : 0;
-}
-step(pack.status === 0, 'npm pack 能打出包', `files=${fileCount}, unpacked=${Math.round(unpacked / 1024)}kB`);
+const pack = spawnSync('npm', ['pack', '--dry-run'], { cwd: here, encoding: 'utf8', shell: true, timeout: 120000 });
+const packOut = `${pack.stdout || ''}${pack.stderr || ''}`;
+// 从 npm 的文本输出里取「total files: N」与「package size: X」——比解析 --json 稳（不同 npm 版本形状不一）。
+const totalMatch = packOut.match(/total files:\s*(\d+)/);
+const sizeMatch = packOut.match(/package size:\s*([\d.]+\s*[kKMG]?B)/);
+const fileCount = totalMatch ? Number(totalMatch[1]) : 0;
+const packedSize = sizeMatch ? sizeMatch[1] : '?';
+step(pack.status === 0 && fileCount > 0, 'npm pack 能打出包', `files=${fileCount}, size=${packedSize}`);
 
 // 2) npmjs 上这个名字现在是什么状态（可用 / 已存在 / 版本已占用）
 const viewName = spawnSync('npm', ['view', name, 'version', `--registry=${REGISTRY}`], { cwd: here, encoding: 'utf8', shell: true, timeout: 120000 });
