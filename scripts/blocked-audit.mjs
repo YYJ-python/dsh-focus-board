@@ -40,7 +40,8 @@ export function classifyRecovery(text, stall = {}, nowDate = new Date()) {
   const reasons = [];
 
   // human：主人是人，或文字里明说等人（注意「不需要人」是反例 —— 别把它也算成等人）
-  const humanHit = owner === 'human' || /(?<!不)需要人|等(人|授权|外部)|等人回|等上传|等你/.test(t);
+  // f-705：与 index.js 的 RECOVERY_HUMAN_RE 保持同口径（含「等…上传」夹字写法）。
+  const humanHit = owner === 'human' || /(?<!不)需要人|等(人|授权|外部)|等人回|等上传|等[^。；]{0,30}上传|等你/.test(t);
   if (humanHit) reasons.push('human');
 
   // machine-check：提到了可执行的判据

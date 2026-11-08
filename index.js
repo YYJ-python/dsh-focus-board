@@ -11142,7 +11142,10 @@ const BLOCKED_AUDIT_MS = 10 * 60 * 1000;
 const RECOVERY_CLOCK_RE = /(\d{1,2}):(\d{2})/;
 const RECOVERY_DIAN_RE = /(\d{1,2})\s*点后/;
 const RECOVERY_TOMORROW_RE = /明早|明天|次日/;
-const RECOVERY_HUMAN_RE = /(?<!不)需要人|等(人|授权|外部)|等人回|等上传|等你/;
+// f-705：`等上传` 只匹配连写 —— f-6 写的是「等一次「品牌推广 → 小红书」真实上传」，
+// 中间夹字就漏判，于是它既不算「等人」也不算「机器可核」，成了「已到点但不会解锁」的灰区。
+// 放宽到「同一句里出现 等…上传」；仍然要求两者在同一分句内，避免跨句误判。
+const RECOVERY_HUMAN_RE = /(?<!不)需要人|等(人|授权|外部)|等人回|等上传|等[^。；]{0,30}上传|等你/;
 const RECOVERY_MACHINE_RE =
   /dirty\s*==|dirty\s*===|fastapi\.batch|fastapi\.task_batch|GET\s+\/api\/|prod_ops|check_[a-z_]+\.(py|mjs)|python\s+superassets\/tools\//i;
 

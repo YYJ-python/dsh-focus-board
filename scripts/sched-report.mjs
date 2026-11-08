@@ -599,33 +599,92 @@ function main() {
   // f-640：blocked 条目的恢复判据没人复查 —— 车道会静默停摆（实测 open 1 / blocked 10）。
   // f-648：**必须分三桶**。上一版把 machine-check 与「已到点」糊成一句「恢复判据满足或已到点」，
   // 把「等 7 小时的事」写成了「现在能动」（实测 6/10 里 4 条其实未到点）。
-  // 判据实现复用 blocked-audit.mjs 的 classifyRecovery，不在这里另写一套。
+  // f-705：**必须与 blockedAuditTick 同一份判据**。07:58 实测两处口径分叉：报告写「可立即复查 1 条
+  // （f-6）」，同一刻审计的结果是「已到点 1 条 · 本轮无解锁」—— f-6 的文本含「等一次真实上传」，
+  // 审计按 RECOVERY_HUMAN_RE 判「等人」，永远不会自动解锁；而报告用 classifyRecovery 把它归进
+  // 「可立即复查」。现在优先读 `sched.blockedAudit`（blockedAuditTick 每 10 分钟写一次的四桶 + due），
+  // 只有审计过期（>20 分钟）才回落到 classifyRecovery，并在行尾注明。
   {
     const blockedItems = items.filter((it) => it && it.status === 'blocked');
+    const audit = sched.blockedAudit && typeof sched.blockedAudit === 'object' ? sched.blockedAudit : null;
+    const auditAt = Number((audit && audit.checkedAt) || 0);
+    const AUDIT_FRESH_MS = 20 * 60 * 1000;
+    const fresh = Boolean(audit && auditAt && now - auditAt <= AUDIT_FRESH_MS);
+    const laneOf = new Map(items.map((it) => [String(it.id), String((it && it.lane) || '')]));
     const immediate = [];
     const waiting = [];
-    const others = { human: 0, unknown: 0 };
-    for (const it of blockedItems) {
-      const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
-      const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
-      const rc = classifyRecovery(text, stall, new Date(now));
-      if (rc.unknownNote) {
-        /* 保留给未来的扩展字段 */
+    const dueStuck = []; // 已到点、但按审计判据不会自动解锁 —— 必须点名并给原因
+    const humanOnly = [];
+    let unknownOnly = 0;
+
+    // 解析审计里的 "M-D HH:MM"（本地时间），用于算「还有几分钟」
+    const dueMsOf = (dueLocal) => {
+      const m = /^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})/.exec(String(dueLocal || ''));
+      if (!m) return 0;
+      const d = new Date(now);
+      d.setMonth(Number(m[1]) - 1, Number(m[2]));
+      d.setHours(Number(m[3]), Number(m[4]), 0, 0);
+      return d.getTime();
+    };
+
+    if (blockedItems.length && fresh) {
+      const humanSet = new Set((Array.isArray(audit.human) ? audit.human : []).map(String));
+      const machineSet = new Set((Array.isArray(audit.machineCheck) ? audit.machineCheck : []).map(String));
+      const dueMap = new Map((Array.isArray(audit.due) ? audit.due : []).map((row) => [String(row && row.id), row]));
+      for (const it of blockedItems) {
+        const id = String(it.id);
+        const d = dueMap.get(id);
+        const isHuman = humanSet.has(id);
+        const isMachine = machineSet.has(id);
+        if (d && d.passed !== true) {
+          waiting.push({ id, dueLocal: String(d.dueLocal || '') });
+          continue;
+        }
+        // 与 blockedAuditTick 的解锁条件逐字对齐：到点 + 机器判据 + 非等人 + 机机车厢
+        if (d && d.passed === true && isMachine && !isHuman && laneOf.get(id) === 'auto') {
+          immediate.push(id);
+          continue;
+        }
+        if (d && d.passed === true) {
+          dueStuck.push({
+            id,
+            dueLocal: String(d.dueLocal || ''),
+            why: isHuman
+              ? '文本按审计属「等人/等上传」，不会自动解锁'
+              : !isMachine
+                ? '没写机器可核的判据'
+                : '不是机机车厢（lane≠auto），机器不解',
+          });
+          continue;
+        }
+        if (isHuman) {
+          humanOnly.push(id);
+          continue;
+        }
+        if (isMachine) {
+          immediate.push(id); // 没有时间门的机器判据：随时能查
+          continue;
+        }
+        unknownOnly += 1;
       }
-      // 未到点的排进「等时间点」——哪怕它也有 machine-check 判据，现在也跑不了。
-      if (rc.dueAt && rc.duePassed !== true) {
-        waiting.push({ id: it.id, dueAt: Number(new Date(rc.dueAt).getTime() || 0), dueLocal: rc.dueLocal || '' });
-        continue;
+    } else if (blockedItems.length) {
+      // 审计过期 / 从没跑过 → 回落近似判据（只用于展示，不当作「会解锁」的承诺）
+      for (const it of blockedItems) {
+        const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
+        const text = [it.next, stall.note, stall.stallNote].filter(Boolean).join(' ； ');
+        const rc = classifyRecovery(text, stall, new Date(now));
+        if (rc.dueAt && rc.duePassed !== true) {
+          waiting.push({ id: it.id, dueLocal: rc.dueLocal || '' });
+          continue;
+        }
+        if (rc.kinds.includes('machine-check') || rc.duePassed === true) immediate.push(it.id);
+        else if (rc.kinds.includes('human')) humanOnly.push(it.id);
+        else unknownOnly += 1;
       }
-      if (rc.kinds.includes('machine-check') || rc.duePassed === true) {
-        immediate.push(it.id);
-        continue;
-      }
-      if (rc.kinds.includes('human')) others.human += 1;
-      else others.unknown += 1;
     }
+
     if (blockedItems.length) {
-      waiting.sort((a, b) => a.dueAt - b.dueAt);
+      waiting.sort((a, b) => dueMsOf(a.dueLocal) - dueMsOf(b.dueLocal));
       const nowMs = Date.now();
       const parts = [];
       parts.push(
@@ -635,19 +694,33 @@ function main() {
         `等时间点 ${waiting.length} 条${waiting.length ? `（${waiting.slice(0, 4).map((w) => `${w.id} ${w.dueLocal}`).join('、')}${waiting.length > 4 ? ' …' : ''}）` : ''}`,
       );
       if (waiting.length) {
-        const mins = Math.max(0, Math.round((waiting[0].dueAt - nowMs) / 60000));
-        parts.push(`最近一个 ${waiting[0].dueLocal} 还有 ${mins} 分钟`);
+        const mins = Math.max(0, Math.round((dueMsOf(waiting[0].dueLocal) - nowMs) / 60000));
+        if (mins) parts.push(`最近一个 ${waiting[0].dueLocal} 还有 ${mins} 分钟`);
       }
-      parts.push(`等人 ${others.human} 条${others.unknown ? ` · 条件不明 ${others.unknown} 条（blocked 却没写可判定条件）` : ''}`);
+      if (dueStuck.length) {
+        parts.push(
+          `已到点但不会自动解锁 ${dueStuck.length} 条（${dueStuck
+            .slice(0, 4)
+            .map((row) => `${row.id}：${row.why}`)
+            .join('；')}${dueStuck.length > 4 ? ' …' : ''}）`,
+        );
+      }
+      parts.push(`等人 ${humanOnly.length} 条${unknownOnly ? ` · 条件不明 ${unknownOnly} 条（blocked 却没写可判定条件）` : ''}`);
       lines.push(
-        `blocked 复查 ${blockedItems.length} 条 = ${parts.join(' · ')}` +
-          ' —— 清单跑 `node scripts/blocked-audit.mjs`；「可立即复查」要跑命令，别把「等时间点」当成现在能动',
+        `blocked 复查 ${blockedItems.length} 条（审计${fresh ? ` ${fmtAgo(auditAt)}` : '过期'}）= ${parts.join(' · ')}` +
+          ' —— 清单跑 `node scripts/blocked-audit.mjs`；「可自动解锁」的四条判据 = 已到点 + 机器可核 + 非等人 + 机机车厢',
       );
+      if (!fresh) {
+        lines.push(
+          `⚠ 审计${auditAt ? `已过期（${fmtAgo(auditAt)}，阈值 20 分钟）` : '还没跑过'} —— 上面这行是 classifyRecovery 的近似判据，` +
+            '「可立即复查」不等于「会自动解锁」；等 blockedAuditTick 下一次复查（10 分钟一轮）后再看',
+        );
+      }
       // f-672：stall 归属与文本对不上 —— 这类条目会被「机器可推」当成本钱（blockedAuditTick /
       // 补给通道都按 owner=machine 挑人），但人一看那段字就知道机器推不动（f-626「需要人换口径」、
       // f-6「等一次真实上传」都标着 machine）。报告负责点名，改不改是条目的事。
       {
-        const HUMAN_TEXT_RE = /需要人|等人|等授权|等上传|等你|换口径/;
+        const HUMAN_TEXT_RE = /需要人|等人|等授权|等上传|等[^。；]{0,30}上传|等你|换口径/;
         const mismatch = blockedItems.filter((it) => {
           const stall = it.stall && typeof it.stall === 'object' ? it.stall : {};
           const owner = String(stall.owner || '').trim();
