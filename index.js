@@ -1014,15 +1014,77 @@ function superAction(board, args, now = Date.now()) {
   };
 }
 
+/**
+ * f-734：人提了、却没被任何条目接住的诉求（`board.sched.unmatched` 池里的片段）。
+ *
+ * 截流只给「命中某条大方向关键词」的片段建条目（`intakeScan`），其余按设计沉进
+ * `board.sched.unmatched` —— 池子只在 6 小时一轮的「方向发现」里被读到，而那一轮只产出
+ * **候选方向**，不补具体任务；面板与每步注入都不显示它。于是 2026-11-08 那句 6 段诉求
+ * 丢了 5 段（`intake.log` 原话「不属于任何方向，没建条目」），是人事后发现的。
+ *
+ * 这里只做「可见」：**只看最近一批**（一次提示词 = 一个 `at`），挑出还没被任何条目承载的
+ * 片段，交给注入说一句。**不建条目**——池子会自动建条目就立刻变噪音，收编还是丢弃由当轮判断。
+ *
+ * 为什么只报最近一批（2026-11-08 实测）：按 24h 全池算是 96 条（池内 151 条），里面大半是
+ * 对话里已被答掉的铺垫句（「还是说『标准模式』的问题」这种），每步挂「未收编 96 条」既吵又
+ * 没用。而真正要救的是**刚才那一句**里的诉求——它还来得及被收进条目。
+ *
+ * 判据：
+ * - 只取 `at` 最新的那一批（一次人话的拆句），再套 24h 上限；
+ * - 已被承载的不算：条目的 title / humanAsk / demand 里含该片段前 20 字（归一后）即视为收过。
+ *   **故意不看 intent**：截流建的条目 intent 存的是「人那一整段原话」（f-727 就是这样，5 段
+ *   都在里面），拿 intent 做包含判断会把 5 段全都当成「已承载」——正是这条要修的毛病；
+ * - 系统语料一律排除（跟 intake 同一道闸，别再让 DSH 提醒混进来）。
+ */
+const UNCLAIMED_WINDOW_MS = 24 * 60 * 60 * 1000;
+const UNCLAIMED_KEY_LEN = 20;
+
+function unclaimedDemands(board, now = Date.now()) {
+  const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const rows = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter((row) => {
+    const at = Number(row && row.at) || 0;
+    return at && now - at <= UNCLAIMED_WINDOW_MS;
+  });
+  if (!rows.length) return [];
+  const newestAt = Math.max(...rows.map((row) => Number(row.at) || 0));
+  const norm = (text) => textOf(text).replace(/\s+/g, '');
+  const carriers = (Array.isArray(board.items) ? board.items : [])
+    .filter((item) => item && item.status !== 'dropped')
+    .map((item) => norm(`${textOf(item.title)}${textOf(item.humanAsk)}${textOf(item.demand)}`))
+    .filter((text) => text.length >= 8);
+  const out = [];
+  const seen = new Set();
+  for (const row of rows) {
+    if ((Number(row.at) || 0) !== newestAt) continue;
+    const text = textOf(row && row.text).trim();
+    if (text.length < 6) continue;
+    if (isSystemishText(text)) continue;
+    const key = norm(text).slice(0, UNCLAIMED_KEY_LEN);
+    if (key.length < 6 || seen.has(key)) continue;
+    if (carriers.some((bag) => bag.includes(key))) continue;
+    seen.add(key);
+    out.push({ at: newestAt, text });
+  }
+  return out;
+}
+
 function digest(board) {
   const open = humanOpen(board);
   const machine = machineOpen(board);
+  const now = Date.now();
   // 机机只报一行总数，不逐条注入：那是机器自己的活，不该每一步都占人的上下文。
   const machineLine = machine.length
-    ? `\\n- 机机 ${machine.length} 条（大方向派出来的活，在「机机」页，由调度器自己推进；不用在这里逐条管）`
+    ? `\n- 机机 ${machine.length} 条（大方向派出来的活，在「机机」页，由调度器自己推进；不用在这里逐条管）`
     : '';
-  if (open.length === 0) return machineLine ? machineLine.replace('\\n- ', '') : '';
-  const now = Date.now();
+  // f-734：静默丢掉的人话要现形。只报最近一句、只报一行，别把池子铺进上下文。
+  const unclaimed = unclaimedDemands(board, now);
+  const unclaimedLatest = unclaimed.reduce((best, row) => (row.text.length > best.length ? row.text : best), '');
+  const unclaimedLine = unclaimed.length
+    ? `\n- 上一句人话里 ${unclaimed.length} 段没进任何条目（最长一段：${textOf(unclaimedLatest).replace(/^[<>]+/, '').slice(0, 40)}）—— 是需求就 focus open 收编，只是对话铺垫就在回答里答掉，别静默丢`
+    : '';
+  if (open.length === 0) {
+    return [unclaimedLine, machineLine].filter(Boolean).map((line) => line.replace(/^\n- /, '')).join('\n');
+  }
   // 超级焦点排最前（f-362）：显示上永远第一，标记 ★ 并说清它是人指定还是机器自选。
   const superState = normalizeSuperFocus(board, now);
   const allOpen = (Array.isArray(board.items) ? board.items : []).filter((item) => OPEN_STATUSES.has(item.status));
@@ -1046,7 +1108,7 @@ function digest(board) {
     due > 0
       ? `\n- ${due} 项带复核标记：先核对是否仍然成立（读产物 / 看 git log），再 \`focus review <id>\` 重建基线。`
       : '';
-  return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}${machineLine}`;
+  return `[焦点台] 未收尾 ${open.length} 项（跨会话，来自 dsh-focus-board）。回答前先核对：本次请求是否已在账本里，是否该更新下一步。\n${lines.join('\n')}${more}${audit}${unclaimedLine}${machineLine}`;
 }
 
 /**
