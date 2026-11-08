@@ -4185,6 +4185,8 @@ function useBoard() {
     function SchedPanel() {
       const [cfg, setCfg] = React.useState(null);
       const [actions, setActions] = React.useState([]);
+      // f-734：截流丢下的人话。只读展示，不给「收编」按钮 —— 收编是 AI 那一步的事。
+      const [unclaimed, setUnclaimed] = React.useState(null);
       React.useEffect(() => {
         let alive = true;
         const load = async () => {
@@ -4193,6 +4195,7 @@ function useBoard() {
             if (response.ok) {
               const data = await response.json();
               if (alive && data && data.cfg) setCfg(data.cfg);
+              if (alive && data && data.unclaimed) setUnclaimed(data.unclaimed);
             }
             const logRes = await fetch(`${API}actions?limit=30`);
             if (logRes.ok) {
@@ -4293,6 +4296,52 @@ function useBoard() {
                       { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } },
                       (Array.isArray(row.hits) ? row.hits.join(' · ') : '').slice(0, 90) || '-',
                     ),
+                  ),
+                ),
+          );
+        })(),
+        (() => {
+          if (!unclaimed) return null;
+          const rows = Array.isArray(unclaimed.rows) ? unclaimed.rows : [];
+          const openCount = Number(unclaimed.openRows || 0);
+          const over = openCount > Number(unclaimed.threshold || 0);
+          return h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
+            h(
+              'div',
+              {
+                style: {
+                  fontWeight: 600,
+                  fontSize: 12,
+                  color: over ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
+                },
+              },
+              `未收编 · 24h 池 ${Number(unclaimed.windowRows || 0)} 段，其中 ${openCount} 段没进任何条目（池内累计 ${Number(unclaimed.poolTotal || 0)} 条${over ? ' · 已超阈值，自检会开单' : ''}）`,
+            ),
+            h(
+              'div',
+              { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' } },
+              '截流只给「命中某条大方向关键词」的片段建条目，其余落在这里。这里只读：收编靠当轮 focus open 或方向归纳，不在面板上点。',
+            ),
+            rows.length === 0
+              ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '24h 内没有未收编的人话')
+              : rows.map((row, index) =>
+                  h(
+                    'div',
+                    { key: `unclaimed-${index}`, style: { display: 'flex', gap: 8, fontSize: 12 } },
+                    h('span', { style: { flex: '0 0 76px', color: 'var(--dsw-alias-label-secondary)' } }, agoText(row.at)),
+                    h(
+                      'span',
+                      {
+                        style: {
+                          flex: '0 0 62px',
+                          color: row.carried ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-brand-primary)',
+                        },
+                      },
+                      row.carried ? '已承载' : '没进条目',
+                    ),
+                    h('span', { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } }, (row.text || '').slice(0, 110)),
                   ),
                 ),
           );

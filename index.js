@@ -1030,23 +1030,21 @@ function superAction(board, args, now = Date.now()) {
  * 没用。而真正要救的是**刚才那一句**里的诉求——它还来得及被收进条目。
  *
  * 判据：
- * - 只取 `at` 最新的那一批（一次人话的拆句），再套 24h 上限；
- * - 已被承载的不算：条目的 title / humanAsk / demand 里含该片段前 20 字（归一后）即视为收过。
+ * - 池子只看 24h 内、非系统语料、按片段前 20 字去重（`unmatchedPool`）；
+ * - 「已被承载」= 条目的 title / humanAsk / demand 里含该片段前 20 字（归一后）。
  *   **故意不看 intent**：截流建的条目 intent 存的是「人那一整段原话」（f-727 就是这样，5 段
  *   都在里面），拿 intent 做包含判断会把 5 段全都当成「已承载」——正是这条要修的毛病；
- * - 系统语料一律排除（跟 intake 同一道闸，别再让 DSH 提醒混进来）。
+ * - 注入只取 `at` 最新的那一批；面板要的是「池里现在有什么」，所以给整段 24h 池。
  */
 const UNCLAIMED_WINDOW_MS = 24 * 60 * 60 * 1000;
 const UNCLAIMED_KEY_LEN = 20;
+// 自检阈值：24h 内「没被任何条目接住」的人话超过这么多条，说明截流在丢东西（f-734 ④）。
+const UNCLAIMED_ALERT_COUNT = 10;
 
-function unclaimedDemands(board, now = Date.now()) {
+function unmatchedPool(board, now = Date.now()) {
   const raw = board && board.sched && typeof board.sched === 'object' ? board.sched : {};
-  const rows = (Array.isArray(raw.unmatched) ? raw.unmatched : []).filter((row) => {
-    const at = Number(row && row.at) || 0;
-    return at && now - at <= UNCLAIMED_WINDOW_MS;
-  });
+  const rows = Array.isArray(raw.unmatched) ? raw.unmatched : [];
   if (!rows.length) return [];
-  const newestAt = Math.max(...rows.map((row) => Number(row.at) || 0));
   const norm = (text) => textOf(text).replace(/\s+/g, '');
   const carriers = (Array.isArray(board.items) ? board.items : [])
     .filter((item) => item && item.status !== 'dropped')
@@ -1055,17 +1053,25 @@ function unclaimedDemands(board, now = Date.now()) {
   const out = [];
   const seen = new Set();
   for (const row of rows) {
-    if ((Number(row.at) || 0) !== newestAt) continue;
+    const at = Number(row && row.at) || 0;
+    if (!at || now - at > UNCLAIMED_WINDOW_MS) continue;
     const text = textOf(row && row.text).trim();
     if (text.length < 6) continue;
     if (isSystemishText(text)) continue;
     const key = norm(text).slice(0, UNCLAIMED_KEY_LEN);
     if (key.length < 6 || seen.has(key)) continue;
-    if (carriers.some((bag) => bag.includes(key))) continue;
     seen.add(key);
-    out.push({ at: newestAt, text });
+    out.push({ at, text, carried: carriers.some((bag) => bag.includes(key)) });
   }
-  return out;
+  return out.sort((a, b) => a.at - b.at);
+}
+
+/** 注入用：最近一批里、还没被任何条目接住的片段（一次提示词 = 一个 `at`）。 */
+function unclaimedDemands(board, now = Date.now()) {
+  const rows = unmatchedPool(board, now);
+  if (!rows.length) return [];
+  const newestAt = Math.max(...rows.map((row) => row.at));
+  return rows.filter((row) => row.at === newestAt && !row.carried);
 }
 
 function digest(board) {
@@ -2412,6 +2418,23 @@ function doctorScan(board, now = Date.now()) {
       });
     }
   }
+
+  // ④ 截流在丢人话（f-734）：24h 内「没被任何条目接住」的人话超过阈值 —— 说明「未命中方向的
+  //    诉求」已经积到人看不见的程度。判据只读 sched.unmatched，不靠人报 bug
+  //    （2026-11-08：品牌费用那句 6 段丢了 5 段，是人事后发现的）。
+  //    按天分桶：同一份积压同一天只开一条（不刷屏），跨天仍会再报。
+  (() => {
+    const openRows = unmatchedPool(board, now).filter((row) => !row.carried);
+    if (openRows.length <= UNCLAIMED_ALERT_COUNT) return;
+    const latest = openRows[openRows.length - 1];
+    findings.push({
+      kind: 'intake-dropping',
+      severity: 'item',
+      sourceItemId: `intake.unclaimed:${localDayKey(now)}`,
+      detail: `截流在丢人话：24h 内 ${openRows.length} 段没进任何条目（最近一句「${textOf(latest.text).slice(0, 40)}」）`,
+      next: '看 /focus-board/sched 的 unclaimed 段：① 反复出现的同一类诉求 → focus direction mode=propose 建候选方向（tags 写人真会说的词）；② 一次性但真要做 → 按原话 focus open；③ 确认只是对话铺垫 → 不用管，24h 后自动掉出窗口。',
+    });
+  })();
 
   // ③ 飞书的「说」和「做」对不上（与日报同口径，但这里要处置而不只是列出来）
   const dayStart = doctorDayStart(now);
@@ -15975,6 +15998,18 @@ async function schedRoute(req, res) {
       queue: { pending, drainReady: cfgNow.enabled === false && pending === 0 },
       // f-251：机器车道窗口（默认全天）与「此刻是否在窗口内」，面板与 curl 共用。
       machine: { window: machineWindowOf(cfgNow), inWindow: inMachineWindow(Date.now(), cfgNow) },
+      // f-734：截流丢下的人话（24h 池）——面板「未收编」小节只读渲染它。
+      // 只读、不提供收编按钮：收编要么是当轮 AI 的 focus open，要么是方向发现，面板不代劳。
+      unclaimed: (() => {
+        const pool = unmatchedPool(board, Date.now());
+        return {
+          poolTotal: Array.isArray(board.sched && board.sched.unmatched) ? board.sched.unmatched.length : 0,
+          windowRows: pool.length,
+          openRows: pool.filter((row) => !row.carried).length,
+          threshold: UNCLAIMED_ALERT_COUNT,
+          rows: pool.slice(-20).reverse().map((row) => ({ at: row.at, text: row.text.slice(0, 240), carried: row.carried })),
+        };
+      })(),
     });
   }
   let body = {};

@@ -22,10 +22,10 @@ fs.mkdirSync(tmpDir, { recursive: true });
 const copy = new URL('./index-copy-f734.mjs', tmpDir);
 fs.writeFileSync(
   copy,
-  `${fs.readFileSync(src, 'utf8')}\nexport { unclaimedDemands as __unclaimed, digest as __digest };\n`,
+  `${fs.readFileSync(src, 'utf8')}\nexport { unclaimedDemands as __unclaimed, digest as __digest, unmatchedPool as __pool };\n`,
   'utf8',
 );
-const { __unclaimed, __digest } = await import(copy.href);
+const { __unclaimed, __digest, __pool } = await import(copy.href);
 
 let pass = 0;
 const ok = (cond, name, detail) => {
@@ -129,5 +129,14 @@ ok(!clean.includes('上一句人话里'), '池子为空时不出现未收编行'
 const snapshot = JSON.stringify(board);
 __unclaimed(board, NOW);
 ok(JSON.stringify(board) === snapshot, 'unclaimedDemands 不改账本（只读）');
+
+// 8) 面板用整段池（/sched 的 unclaimed 段）：carried 标出来，别把「已承载」也标成没进条目
+const pool = __pool(board, NOW);
+ok(pool.length === 6, '池子给面板的是整段 24h（6 段都在）', `实际 ${pool.length}`);
+ok(pool.filter((row) => row.carried).length === 1, '池子里只有被 f-727 承载的那 1 段标 carried');
+ok(
+  pool.every((row, index) => index === 0 || pool[index - 1].at <= row.at),
+  '池子按时间升序（面板倒序取最近 20 条）',
+);
 
 console.log(`\n${pass} 项通过${process.exitCode ? '（有失败）' : ''}`);
