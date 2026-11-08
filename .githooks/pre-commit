@@ -1,0 +1,27 @@
+#!/bin/sh
+# 提交前门禁：暂存的 js / mjs 必须过 `node --check`。
+#
+# 为什么有它（f-719）：`de536cc` 把 `scripts/sched-report.mjs` 写成了未闭合模板串，
+# 直接进了 HEAD —— 整条巡检链（报告 / 空转归因 / 车道健康度）静默失效，直到有人手动跑才发现。
+# 语法错误是最便宜能拦住的一类，不该靠记性。
+#
+# 用法：仓库里 `git config core.hooksPath .githooks`（本仓已设）。
+# 跳过（只在明确知道为什么时用）：`git commit --no-verify`
+
+fail=0
+files=$(git diff --cached --name-only --diff-filter=ACM 2>/dev/null | grep -E '\.(js|mjs)$' || true)
+
+for f in $files; do
+  [ -f "$f" ] || continue
+  if ! node --check "$f" >/dev/null 2>&1; then
+    echo "✖ node --check 未通过：$f" >&2
+    node --check "$f" >&2 || true
+    fail=1
+  fi
+done
+
+if [ "$fail" = "1" ]; then
+  echo "提交被拒：先修语法（node --check <文件>）再提交；确实要跳过用 --no-verify 并说明原因。" >&2
+  exit 1
+fi
+exit 0
