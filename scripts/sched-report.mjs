@@ -960,7 +960,7 @@ function main() {
     const blockedAt = Number(st.autoReloadBlockedAt || 0);
     if (blockedAt && Date.now() - blockedAt < 60 * 60 * 1000) {
       lines.push(
-        `⚠ 自动重载已停手（最近一次熔断保留在账本里）：同一磁盘版本试满后不再重试，等下一次代码变更会自动再来；若磁盘比载入新超过 20 分钟，会自动 override 一次（不需要人跑命令）
+        `⚠ 自动重载已停手（最近一次熔断保留在账本里）：同一磁盘版本试满后不再重试，等下一次代码变更会自动再来；若磁盘比载入新超过 20 分钟，会自动 override 一次（不需要人跑命令）`,
       );
     } else if (st.autoReloadOff) {
       lines.push('⚠ 自动重载已关闭（sched.autoReloadOff）：改动不会自动生效，需手工重载');
