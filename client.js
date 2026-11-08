@@ -7625,7 +7625,80 @@ function TraceBlock(props) {
         [],
       );
 
-      const latest = board && Array.isArray(board.open) ? board.open : [];
+      // f-785（望月 2026-11-08）：淘汰「机机 / 人工」两个子面板 —— 焦点页要能看见**全部**未收尾焦点。
+      // 以前机机条目只在「机机」页，人问的东西被派成机机条目后就从焦点页消失，人以为它没在做。
+      // f-785：因果链 —— 把「收尾的 / 执行中的」焦点按 links 串成链。
+      // 判据：链上还有任何一条没收尾的整条链都显示；**人发起的链全收尾了也一直留着**（f-785），
+      // 机器只过滤「全收尾且与人无关」的链，隐藏只能人来点（f-785 顺手把说明文案与代码对齐）。
+      // 显示刻意做粗：只要看得出「谁牵着谁、哪一条还开着」，不展开细节（细节在「执行中」里点）。
+      const chainGroups = React.useMemo(() => {
+        const g = (board && board.graph) || { nodes: [], edges: [] };
+        const nodes = Array.isArray(g.nodes) ? g.nodes : [];
+        const edges = Array.isArray(g.edges) ? g.edges : [];
+        const byId = new Map(nodes.map((n) => [n.id, n]));
+        const parent = new Map(nodes.map((n) => [n.id, n.id]));
+        const find = (x) => {
+          let cur = parent.get(x);
+          while (cur !== parent.get(cur)) cur = parent.get(cur);
+          return cur;
+        };
+        const union = (a, b) => {
+          const ra = find(a);
+          const rb = find(b);
+          if (ra !== rb) parent.set(ra, rb);
+        };
+        for (const e of edges) {
+          if (!e || !byId.has(e.from) || !byId.has(e.to)) continue;
+          union(e.from, e.to);
+        }
+        const groups = new Map();
+        for (const n of nodes) {
+          const root = find(n.id);
+          if (!groups.has(root)) groups.set(root, []);
+          groups.get(root).push(n);
+        }
+        const hidden = new Set(Array.isArray(g.hiddenChains) ? g.hiddenChains : []);
+        const inGroup = (rows, id) => rows.some((row) => row.id === id);
+        return [...groups.values()]
+          .map((rows) => {
+            // 链根：组内没有入边的那个；优先取「人发起」的（望月：第一条往往就是人的需求）。
+            const hasIncoming = new Set(edges.filter((e) => inGroup(rows, e.to)).map((e) => e.to));
+            const roots = rows.filter((row) => !hasIncoming.has(row.id));
+            const humanRoot = rows.find((row) => row.origin === 'human');
+            const root = humanRoot || roots[0] || rows[0];
+            const hasOpen = rows.some((row) => !['done', 'dropped'].includes(String(row.status)));
+            return { rows, root: root.id, human: rows.some((row) => row.origin === 'human'), hasOpen };
+          })
+          .filter((group) => group.rows.length > 1)
+          // 机器可以过滤「全收尾且与人无关」的链；**人发起的链永远不收**（f-785）。
+          .filter((group) => group.hasOpen || group.human)
+          // 只有人类点过「隐藏」的链才不显示 —— 这个集合只由面板按钮写入。
+          .filter((group) => !hidden.has(group.root))
+          .sort((a, b) => b.rows.length - a.rows.length);
+      }, [board]);
+
+      /**
+       * f-785：链节点那一行要能看出「处理到哪一步」——卡点优先，其次下一步，最后最近结论。
+       * 判据来源是宿主给的 node 字段（chainNodeOf，从条目现成字段取，不推断）；
+       * 三者都没有就返回空串，不占版面（望月：链上「不显示那么仔细」）。
+       */
+      const chainStepText = (row) => {
+        const stall = String((row && row.stall) || '').trim();
+        const stallNote = String((row && row.stallNote) || '').trim();
+        if (stall || stallNote) return `⛔ ${stallNote || stall}`;
+        const next = String((row && row.next) || '').trim();
+        if (next) return `→ ${next}`;
+        const conclusion = String((row && row.lastConclusion) || '').trim();
+        if (conclusion) return `✓ ${conclusion}`;
+        return '';
+      };
+
+      const latest = (() => {
+        const human = board && Array.isArray(board.open) ? board.open : [];
+        const machine = board && Array.isArray(board.machine) ? board.machine : [];
+        const seen = new Set(human.map((row) => row.id));
+        return [...human, ...machine.filter((row) => !seen.has(row.id))];
+      })();
       // 活跃自动收缩：展开着的那条一旦「正在跑」，立刻收回去，版面让给还能动的事。
       // 只收展开的那一条，不动别的；跑完仍可手动展开（不代表锁死）。
       React.useEffect(() => {
@@ -9086,13 +9159,11 @@ function TraceBlock(props) {
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'machine', 'directions', 'lessons', 'tools', 'pending', 'deploy', 'human', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...['items', 'directions', 'lessons', 'tools', 'pending', 'deploy', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
             const active = view === key;
             const label =
               key === 'items'
                 ? `焦点 ${latest.length}`
-                : key === 'machine'
-                  ? `机机 ${(board && Array.isArray(board.machine) ? board.machine.length : 0)}`
                 : key === 'tools'
                   ? `工具 ${(board && Array.isArray(board.tools) ? board.tools.filter((entry) => entry.status === 'active').length : 0)}`
                 : key === 'lessons'
@@ -9103,8 +9174,6 @@ function TraceBlock(props) {
                   ? `待定 ${(board && Array.isArray(board.pending) ? board.pending.length : 0)}`
                 : key === 'deploy'
                   ? '部署'
-                : key === 'human'
-                  ? '人工'
                 : key === 'gitee'
                   ? 'Gitee'
                   : key === 'sched'
@@ -9138,7 +9207,7 @@ function TraceBlock(props) {
             );
           }),
         ),
-        view === 'grants' || view === 'machine' || view === 'lessons' || view === 'tools' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'human' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'lessons' || view === 'tools' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
           ? h(
               'div',
               {
@@ -9156,8 +9225,6 @@ function TraceBlock(props) {
               },
               view === 'sched'
                 ? h(SchedPanel)
-                : view === 'machine'
-                  ? h(MachinePanel, { board: board, say: say, refresh: refresh })
                 : view === 'lessons'
                   ? h(LessonsPanel, { board: board, say: say, refresh: refresh })
                 : view === 'tools'
@@ -9168,8 +9235,6 @@ function TraceBlock(props) {
                   ? h(PendingPanel, { board: board })
                 : view === 'deploy'
                   ? h(DeployPanel)
-                : view === 'human'
-                  ? h(HumanPanel)
                 : view === 'grants'
                 ? h(GrantsPanel, { services: props.services })
                 : view === 'secrets'
@@ -9185,34 +9250,12 @@ function TraceBlock(props) {
               {
                 style: {
                   display: 'flex',
-                  gap: 14,
-                  alignItems: 'stretch',
+                  flexDirection: 'column',
+                  gap: 10,
                   flex: '1 1 0',
                   minHeight: 0,
                 },
               },
-              // 左列：常驻功能（自有滚动 + 卡片）
-              h(
-                'div',
-                {
-                  className: 'fb-scroll',
-                  style: {
-                    flex: '0 0 380px',
-                    maxWidth: 440,
-                    minWidth: 320,
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                    boxSizing: 'border-box',
-                    minHeight: 0,
-                    overflowY: 'auto',
-                    overflowX: 'hidden',
-                    padding: '12px',
-                    border: '1px solid var(--dsw-alias-border-l1)',
-                    borderRadius: 10,
-                    background: 'var(--dsw-alias-bg-layer-1)',
-                  },
-                },
         notice !== ''
           ? h('div', { style: { color: 'var(--dsw-alias-brand-primary)' } }, notice)
           : null,
@@ -9318,9 +9361,8 @@ function TraceBlock(props) {
             ? `大纲：${board.outline.path} · ${board.outline.chars} 字（选项与自动决策都以它为依据）`
             : '大纲：未找到（建议建 docs/项目大纲.md：目标 / 原则 / 禁区 / 当前阶段 / 成功标准）',
         ),
-        topology(board && board.graph),
-              ),
-              // 右列：焦点列表（自有滚动 + 卡片，默认折叠）
+        // f-785：拓扑图不再独占左列 —— 它成为「因果链」子板块的内容（见 listMode === 'chain'）。
+              // 焦点列表（单列：概览 + 列表 + 因果链）
               h(
                 'div',
                 {
@@ -9344,12 +9386,14 @@ function TraceBlock(props) {
                 h(
                   'div',
                   { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-                  ...['open', 'closed'].map((key) => {
+                  ...['open', 'closed', 'chain'].map((key) => {
                     const active = listMode === key;
                     const label =
                       key === 'open'
-                        ? `未收尾 ${latest.length}`
-                        : `已收尾 ${(board && board.counts && board.counts.closed) || 0}`;
+                        ? `执行中 ${latest.length}`
+                        : key === 'closed'
+                          ? `已收尾 ${(board && board.counts && board.counts.closed) || 0}`
+                          : `因果链 ${chainGroups.length}`;
                     return h(
                       'button',
                       {
@@ -9375,7 +9419,9 @@ function TraceBlock(props) {
                     { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
                     listMode === 'open'
                       ? '点一行展开；同一时间只展开一条'
-                      : '收尾不等于删除：这里能翻到结论、时间与产物数',
+                      : listMode === 'closed'
+                        ? '收尾不等于删除：这里能翻到结论、时间与产物数'
+                        : '只列「链上还有没收尾的」整条链；人发起的链全收尾了也一直留着，只有你能隐藏',
                   ),
                   h(
                     'button',
@@ -9398,7 +9444,106 @@ function TraceBlock(props) {
                     } · 每 ${(sched && sched.tickSec) || 60}s`,
                   ),
                 ),
-        listMode === 'closed'
+        listMode === 'chain'
+          ? (() => {
+              if (!chainGroups.length) {
+                return h(
+                  'div',
+                  { style: { padding: '24px', border: '1px dashed var(--dsw-alias-border-l1)', borderRadius: 10, color: 'var(--dsw-alias-label-secondary)' } },
+                  '没有「还牵着未收尾」的因果链 —— 眼下的活都是各自独立的。',
+                );
+              }
+              return h(
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+                ...chainGroups.map((group, index) => {
+                  const rows = group.rows;
+                  return h(
+                    'div',
+                    {
+                      key: `chain-${index}`,
+                      style: {
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                        padding: '10px 12px',
+                        border: group.human
+                          ? '1px solid var(--dsw-alias-brand-primary)'
+                          : '1px solid var(--dsw-alias-border-l1)',
+                        borderRadius: 10,
+                        background: 'var(--dsw-alias-bg-base)',
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                      group.human ? h('span', { style: { color: 'var(--dsw-alias-brand-primary)', fontWeight: 600 } }, '🙋 人发起') : null,
+                      h(
+                        'span',
+                        {},
+                        `链 ${index + 1} · ${rows.length} 条 · 未收尾 ${rows.filter((r) => !['done', 'dropped'].includes(String(r.status))).length}`,
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: '只有你能隐藏（机器不会隐藏人发起的链）。隐藏后可在「已收尾」下面用恢复按钮找回。',
+                          onClick: async () => {
+                            try {
+                              await fetch(`${API}chain-hide`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ root: group.root, hide: true }),
+                              });
+                              refresh();
+                            } catch {
+                              /* 隐藏失败不改本地状态，下一拍重拉 */
+                            }
+                          },
+                          style: { ...BUTTON_STYLE, marginLeft: 'auto', fontSize: 11 },
+                        },
+                        '隐藏这条链',
+                      ),
+                    ),
+                    ...rows.map((row) => {
+                      const closedRow = ['done', 'dropped'].includes(String(row.status));
+                      return h(
+                        'div',
+                        {
+                          key: row.id,
+                          style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, opacity: closedRow ? 0.62 : 1 },
+                        },
+                        h('span', { style: { color: closedRow ? 'var(--dsw-alias-state-success-primary)' : 'var(--dsw-alias-brand-primary)' } }, closedRow ? '✓' : '●'),
+                        h('span', { style: { color: 'var(--dsw-alias-label-secondary)', flex: '0 0 auto' } }, row.id),
+                        h('span', { style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, row.title),
+                        row.hasArtifact
+                          ? h('span', { title: '有交付物', style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } }, '📄')
+                          : null,
+                        chainStepText(row)
+                          ? h(
+                              'span',
+                              {
+                                title: chainStepText(row),
+                                style: {
+                                  flex: '0 1 auto',
+                                  maxWidth: '42%',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                  color: 'var(--dsw-alias-label-secondary)',
+                                },
+                              },
+                              chainStepText(row),
+                            )
+                          : null,
+                        h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } }, closedRow ? '收尾' : row.status),
+                      );
+                    }),
+                  );
+                }),
+              );
+            })()
+          : listMode === 'closed'
           ? (() => {
               const closed = (board && Array.isArray(board.closed) ? board.closed : []).filter(
                 (entry) => closedId === '' || entry.id === closedId,

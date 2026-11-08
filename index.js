@@ -1389,6 +1389,46 @@ function planProgress(plan) {
   return { done: steps.filter((step) => step.state === 'done').length, total: steps.length };
 }
 
+/**
+ * f-785：因果链节点要能看出「处理到哪一步」，不能只有标题 + 状态。
+ *
+ * 望月 2026-11-08：「因果链的第一个焦点往往就是人类发起的需求……人类可以清晰知道自己
+ * 关心的处理到什么程度了」。原来的节点只有 id/title/status/lane/origin/progress，人点开
+ * 链还得逐条翻条目才知道差什么。
+ *
+ * 全部从条目现成字段取，**不推断、不补写**；没有就留空（面板上自然不显示）：
+ *   - next           这一步要做什么（没有就靠 stall 说明卡点）
+ *   - stall / stallNote 卡在谁身上 / 卡在什么条件（stall 在账本里可能是对象 {owner, note}）
+ *   - lastConclusion 收尾或最近一次结论的前 80 字（全文仍要点开条目看）
+ *   - hasArtifact    有没有交付物（artifacts 数组或 artifact 字段，任一非空）
+ */
+function chainNodeOf(item) {
+  const row = item && typeof item === 'object' ? item : {};
+  // stall 在账本里有两种写法：对象 {owner, note} / 光秃秃一个 "machine"。
+  // 光有 owner 不是「卡在什么条件」——渲染成「⛔ machine」对人是噪音，宁可留空走 next。
+  const OWNER_ONLY = new Set(['human', 'machine', 'authorization', 'policy', 'none']);
+  const stallText = (() => {
+    const stall = row.stall;
+    if (stall && typeof stall === 'object') return textOf(stall.note);
+    const plainStall = textOf(stall);
+    return OWNER_ONLY.has(plainStall.toLowerCase()) ? '' : plainStall;
+  })();
+  const artifacts = Array.isArray(row.artifacts) ? row.artifacts : [];
+  return {
+    id: row.id,
+    title: String(row.title || '').slice(0, 40),
+    status: row.status,
+    lane: row.lane || 'human',
+    origin: textOf(row.origin) || '',
+    progress: planProgress(row.plan),
+    next: textOf(row.next).replace(/\s+/g, ' ').trim().slice(0, 120),
+    stall: stallText.slice(0, 40),
+    stallNote: textOf(row.stallNote).replace(/\s+/g, ' ').trim().slice(0, 120),
+    lastConclusion: textOf(row.conclusion).replace(/\s+/g, ' ').trim().slice(0, 80),
+    hasArtifact: artifacts.length > 0 || Boolean(textOf(row.artifact)),
+  };
+}
+
 /** Point the plan at the step this entry is about, by exact or partial title. */
 function markStep(item, stepRef) {
   const wanted = textOf(stepRef);
@@ -7612,7 +7652,7 @@ function panelPayload() {
         lastTick: Number(raw.lastTick || 0),
       };
     })(),
-    // f-770：因果链要能同时看到「执行中」和「已收尾」—— 旧 payload 只放 open，链一跨到已收尾就断。
+    // f-785：因果链要能同时看到「执行中」和「已收尾」—— 旧 payload 只放 open，链一跨到已收尾就断。
     // 现在：open 节点 + 与它们有 parent/links 关系的节点（含已收尾），边除了 linkGraph 的，
     // 再补一条「子项 → 主焦点」的 parent 边（parentId 是最常用、也最不容易断的那种关系）。
     graph: (() => {
@@ -7620,13 +7660,13 @@ function panelPayload() {
       const edges = chainEdges(board, graph.edges);
       const items = Array.isArray(board.items) ? board.items : [];
       const byId = new Map(items.map((item) => [item.id, item]));
-      // f-770：open 只含「人车道」的条目；机机条目在 board.machine 里，不是另一个宇宙 ——
+      // f-785：open 只含「人车道」的条目；机机条目在 board.machine 里，不是另一个宇宙 ——
       // 因果链要按「整本账还在跑的」来算，否则机机那条链永远进不来。
       const liveIds = new Set(
         items.filter((item) => ['open', 'doing', 'blocked', 'pending'].includes(textOf(item.status))).map((item) => item.id),
       );
       const openIds = liveIds;
-      // f-771（望月 2026-11-08）：因果链的第一条往往就是人发起的需求。
+      // f-785（望月 2026-11-08）：因果链的第一条往往就是人发起的需求。
       // 所以 parent 边不只从 open 条目上取 —— 整条链全收尾时也要留下来，
       // 否则「人发起的主线」会在收尾之后从链里消失，人就再也拎不住它。
       for (const item of items) {
@@ -7656,14 +7696,7 @@ function panelPayload() {
       const nodes = [...keep]
         .map((id) => byId.get(id))
         .filter(Boolean)
-        .map((item) => ({
-          id: item.id,
-          title: String(item.title || '').slice(0, 40),
-          status: item.status,
-          lane: item.lane || 'human',
-          origin: textOf(item.origin) || '',
-          progress: planProgress(item.plan),
-        }))
+        .map((item) => chainNodeOf(item))
         .slice(0, 160);
       // 人手动隐藏的链（只有面板上那个按钮会写它；机器永远不写）。
       const hiddenChains = Array.isArray(board.hiddenChains) ? board.hiddenChains.map((row) => textOf(row)).filter(Boolean) : [];
@@ -16731,7 +16764,7 @@ async function setNativePaused(paused) {
 }
 
 /**
- * f-771：因果链的「人工隐藏」入口。
+ * f-785：因果链的「人工隐藏」入口。
  *
  * 望月 2026-11-08：「由人类直接发起的因果链，其不允许被机器隐藏，需要人类去手动隐藏」。
  * 所以隐藏只有这一个写字口，且只由面板按钮（人点）调用；机器的任何自动清理/缩减都不碰它。
@@ -17248,7 +17281,7 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/rejudge`, handler: rejudgeRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
-    // f-771：因果链的人工隐藏（只有人点才会写；机器永不隐藏人发起的链）。
+    // f-785：因果链的人工隐藏（只有人点才会写；机器永不隐藏人发起的链）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/chain-hide`, handler: chainHideRoute }));
     // f-278：提示词预算只读镜像（固定注入各段 + 各方向派活 prompt 的实际/期望）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/budget`, handler: budgetRoute }));
