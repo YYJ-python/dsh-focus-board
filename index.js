@@ -13136,6 +13136,9 @@ function publicDirections(board, now = Date.now()) {
       confidence: dir.confidence,
       evidence: dir.evidence,
       nativeScheduleId: dir.nativeScheduleId,
+      // f-773：面板/接口要能看到「这条方向跑在哪个预设」——否则人无法核对
+      // 「自己优化自己的机机任务」到底吃的是创造模式还是 profile 默认（实测 22 条方向里 3 条是空的）。
+      agentPreset: textOf(dir.agentPreset),
       enabled: dir.enabled,
       schedule: dir.schedule,
       scheduleLabel: directionScheduleText(dir.schedule),
@@ -13539,7 +13542,16 @@ async function directionRoute(req, res) {
     // 空字符串表示回到 profile 默认预设。
     if (body.agentPreset !== undefined) {
       const preset = textOf(body.agentPreset).slice(0, 40);
+      const before = textOf(dir.agentPreset);
       dir.agentPreset = preset;
+      // f-773：预设变更要留痕 —— 否则「这条方向为什么突然变聪明/变笨」事后查不到。
+      if (before !== preset) {
+        logAction(board, 'machine', 'direction-preset-set', {
+          directionId: textOf(dir.id),
+          from: before || '(profile 默认)',
+          to: preset || '(profile 默认)',
+        });
+      }
     }
     dir.sessionId = textOf(body.sessionId) || dir.sessionId || '';
     // 关键词：逗号 / 顿号 / 空格分开都认；一个都没填就等于「不截流」，只能显式写 d-X。
