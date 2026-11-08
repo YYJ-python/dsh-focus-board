@@ -125,6 +125,25 @@ ok(autoJobs().length === 1, '方向队列清空后：恢复派机机轮次', `�
   ok(idxDue < idxFill && idxFill < idxUse, '填充点在 directionDue 之后、机机循环使用之前', `${idxDue} < ${idxFill} < ${idxUse}`);
 }
 
+// ③ f-706：方向活走原生投递、不进队列 —— 最近 10 分钟投递过也算忙
+{
+  const board = makeBoard([]);
+  board.directions[0].nativeDeliveredAt = NOW - 5 * MIN;
+  writeBoard(board);
+  __tick(NOW);
+  ok(autoJobs().length === 0, '方向最近 10 分钟原生投递过：同样不给机机条目排队', `实际 ${autoJobs().length}`);
+  ok(Number(readBoard().sched.directionBusySeen || 0) >= 1, 'directionBusySeen 记下「认出 N 个忙会话」', String(readBoard().sched.directionBusySeen));
+}
+
+// ④ 方向很久没投递（>10 分钟）→ 不算忙，机机照旧能派
+{
+  const board = makeBoard([]);
+  board.directions[0].nativeDeliveredAt = NOW - 30 * MIN;
+  writeBoard(board);
+  __tick(NOW);
+  ok(autoJobs().length === 1, '方向 30 分钟没投递：机机正常派', `实际 ${autoJobs().length}`);
+}
+
 console.log(`\n${pass} passed`);
 try {
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

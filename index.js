@@ -14935,18 +14935,27 @@ function schedTick(now = Date.now()) {
   // f-703：这里才是「方向活待发」的完整口径 —— 上一 tick 遗留的（cfg.jobs）∪ **本 tick 刚排的**（enqueued）。
   // 机机循环马上要用，所以现算；同时把「认出几个忙会话」记下来（directionBusySeen），
   // 免得下次又只能靠「跳过数一直是 undefined」反推护栏到底有没有工作。
+  // f-706：**冲突不走队列** —— 方向活多数是原生定时投递（direction-native-delivered），从不进
+  // cfg.jobs/enqueued。实测 17/20 空转仍落在方向宿主会话、而 f-703 的护栏认出 0，就是判据选错了层。
+  // 这里再按事实层补一条：该方向最近 10 分钟有过方向活动（原生投递 / 上轮原生对账）也算忙。
   {
+    const DIRECTION_BUSY_MS = 10 * 60 * 1000;
     const pendingDirectionIds = new Set(
       [...(Array.isArray(cfg.jobs) ? cfg.jobs : []), ...enqueued]
         .filter((job) => job && job.kind === 'direction' && textOf(job.directionId))
         .map((job) => textOf(job.directionId)),
     );
-    if (pendingDirectionIds.size) {
-      for (const dirEntry of normalizeDirections(board.directions)) {
-        if (!dirEntry || !pendingDirectionIds.has(textOf(dirEntry.id))) continue;
-        const host = textOf(dirEntry.hostSessionId);
-        if (host) directionBusySessions.add(host);
-      }
+    for (const dirEntry of normalizeDirections(board.directions)) {
+      if (!dirEntry) continue;
+      const host = textOf(dirEntry.hostSessionId);
+      if (!host) continue;
+      const queued = pendingDirectionIds.has(textOf(dirEntry.id));
+      const deliveredAt = Math.max(
+        Number(dirEntry.nativeDeliveredAt || 0),
+        Number(dirEntry.lastRunAt || 0),
+      );
+      const recentlyActive = deliveredAt > 0 && now - deliveredAt < DIRECTION_BUSY_MS;
+      if (queued || recentlyActive) directionBusySessions.add(host);
     }
     if (directionBusySessions.size && board.sched && typeof board.sched === 'object') {
       board.sched.directionBusySeen = directionBusySessions.size;
