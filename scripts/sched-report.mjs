@@ -465,6 +465,12 @@ function main() {
     ]);
     const whyCount = new Map();
     const legacyWhy = new Map();
+    // f-745：归因要和「是否仍在办」交叉，不能两行分开让读者自己拼。
+    // 实测 12:00：`落在人的对话里 13` 被读成「机器现在正往人的对话里塞活」，
+    // 而按 (why × item.status) 交叉后同一时刻是「仍在办 3 / 已收尾 10」。
+    // 判据用**条目当前** status（样本里有 itemId，直接查索引）。
+    const statusById = new Map(items.map((it) => [String(it.id), String(it.status || '')]));
+    const isLive = (row) => ['open', 'doing'].includes(statusById.get(String((row && row.itemId) || '')) || '');
     for (const row of wasteRecent) {
       const raw = String((row && row.why) || 'unknown');
       const key = WHY_ALIAS.get(raw) || raw;
@@ -474,11 +480,22 @@ function main() {
         legacyWhy.set(key, (legacyWhy.get(key) || 0) + 1);
         continue;
       }
-      whyCount.set(key, (whyCount.get(key) || 0) + 1);
+      const cur = whyCount.get(key) || { n: 0, live: 0 };
+      cur.n += 1;
+      if (isLive(row)) cur.live += 1;
+      whyCount.set(key, cur);
     }
     if (whyCount.size || legacyWhy.size) {
-      const parts = [...whyCount.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => `${WHY_LABELS[key]} ${n}`);
-      const total = [...whyCount.values()].reduce((a, b) => a + b, 0);
+      // 阈值 0.5：一半以上样本的条目**现在**还开着，才说明这一档真的在烧当前轮次；
+      // 低于一半多半是历史样本（条目早收尾了），不该拿它判断当前节奏。
+      const parts = [...whyCount.entries()]
+        .sort((a, b) => b[1].n - a[1].n)
+        .map(([key, v]) => {
+          const closed = v.n - v.live;
+          const burning = v.n > 0 && v.live / v.n >= 0.5;
+          return `${WHY_LABELS[key]} ${v.n}（仍在办 ${v.live} / 已收尾 ${closed}）${burning ? ' ← 这一档在烧当前轮次' : ''}`;
+        });
+      const total = [...whyCount.values()].reduce((a, b) => a + b.n, 0);
       const legacyParts = [...legacyWhy.entries()].sort((a, b) => b[1] - a[1]).map(([key, n]) => `${key} ${n}`);
       const legacyTotal = [...legacyWhy.values()].reduce((a, b) => a + b, 0);
       lines.push(
