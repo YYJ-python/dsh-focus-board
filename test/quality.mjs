@@ -59,6 +59,7 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
     items: [
       { id: 'f-1', title: '普通收尾', status: 'done', artifacts: ['docs/a.md'], lane: 'auto' },
       { id: 'f-2', title: '部署上线了', status: 'done', artifacts: ['docs/b.md'], rollback: 'git revert abc1234', lane: 'auto' },
+      { id: 'f-3', title: '在办的机机条目', status: 'open', lane: 'auto', updatedAt: NOW - 60000 },
     ],
     lessons: [{ id: 'l-1', title: '一条经验', createdAt: NOW - 1000, updatedAt: NOW, promoted: null }],
     actions: [{ type: 'conclusion-corrected', itemId: 'f-1' }],
@@ -67,13 +68,13 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
       { choiceClass: 'cls#a', optionId: 'a' },
       { choiceClass: 'cls#a', optionId: 'a' },
     ],
-    sched: { waste: { rounds: 10, noop: 2 }, autoAt: NOW - 5 * 60 * 1000 },
+    sched: { waste: { rounds: 10, noop: 2, recent: [{ itemId: 'f-3', at: NOW - 1000, kind: 'no-write' }, { itemId: 'f-1', at: NOW - 2000, kind: 'no-write' }, { itemId: 'f-2', at: NOW - 3000, kind: 'no-write' }, { itemId: 'f-1', at: NOW - 4000, kind: 'no-write' }] }, autoAt: NOW - 5 * 60 * 1000 },
   };
   board.items[0].notes = [{ at: NOW - 1000, text: '改口留痕：原结论「X」→ 新结论「Y」' }, { at: NOW, text: '同类还有 2 处，已一并修' }];
   const snap = __q(board, NOW);
   ok(byId(snap, 'know-human').state === 'ok', '同类票数 ≥3 → 懂人类 ok');
   ok(byId(snap, 'proactive').state === 'ok', '轮次有且 5 分钟前刚派 → 主动 ok');
-  ok(byId(snap, 'efficient').state === 'ok', '空转 2/10 = 20% → 干活利索 ok');
+  ok(byId(snap, 'efficient').state === 'ok', '近样本里在办 1/4 = 25% → 干活利索 ok（累计 20% 仅参考）');
   ok(byId(snap, 'trace').state === 'ok', '两条 done 都有 artifact → 留痕 ok');
   ok(byId(snap, 'safe').state === 'ok' && /100%/.test(byId(snap, 'safe').detail), '高风险 1/1 有 rollback → 不怕犯错 ok');
   ok(byId(snap, 'self-correct').state === 'ok', '改口写了「同类还有 2 处」→ 知错就改 ok');
@@ -88,15 +89,16 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
     items: [
       { id: 'f-1', title: '部署上线了', status: 'done', artifacts: ['docs/a.md'], lane: 'auto' },
       { id: 'f-2', title: '生产库写迁移', status: 'done', artifacts: ['docs/b.md'], lane: 'auto' },
+      { id: 'f-3', title: '在办的机机条目', status: 'open', lane: 'auto', updatedAt: NOW - 60000 },
     ],
     lessons: [{ id: 'l-1', title: '一条经验', createdAt: NOW - 1000, updatedAt: NOW }],
     actions: [{ type: 'conclusion-corrected', itemId: 'f-1' }],
     choiceLog: [],
-    sched: { waste: { rounds: 10, noop: 8 }, autoAt: NOW - 3 * 3600000 },
+    sched: { waste: { rounds: 10, noop: 8, recent: [{ itemId: 'f-3', at: NOW - 1000, kind: 'no-write' }, { itemId: 'f-3', at: NOW - 2000, kind: 'no-write' }] }, autoAt: NOW - 3 * 3600000 },
   };
   board.items[0].notes = [{ at: NOW - 1000, text: '改口留痕：原结论「X」→ 新结论「Y」' }];
   const snap = __q(board, NOW);
-  ok(byId(snap, 'efficient').state === 'gap', '空转 80% > 50% → 干活利索 gap');
+  ok(byId(snap, 'efficient').state === 'gap', '近样本全压在在办条目上 → 干活利索 gap');
   ok(byId(snap, 'safe').state === 'gap', '两条高风险都没 rollback → 不怕犯错 gap');
   ok(byId(snap, 'self-correct').state === 'gap', '改口没写同类 → 知错就改 gap');
   const findings = __scan(board, NOW).filter((row) => row.kind === 'quality-unproven');
@@ -150,6 +152,47 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
   ok(safe.state === 'gap', '真实高风险 1 缺 rollback / 2 → 仍判 gap（不被自检条目稀释成通过）', safe.detail);
   ok(/真实缺 rollback 1\/2/.test(safe.detail), '分母只剩真实高风险（2 条）', safe.detail);
   ok(/已排除自检条目 2 条/.test(safe.detail), 'detail 写明排除了几条自检条目', safe.detail);
+}
+// ⑥ f-731：老 choiceLog 没有 choiceClass 时，探针必须按 itemId 回算题类（不能一律 no-data）
+{
+  const opts = [{ id: 'a', label: '甲' }, { id: 'b', label: '乙' }];
+  const mk = (id) => ({ id, title: '这条路线要不要继续跑三天', status: 'done', options: opts, artifacts: ['x'], updatedAt: NOW - 86400000 });
+  const board = {
+    items: [mk('f-c1'), mk('f-c2'), { ...mk('f-c3'), title: '另一类题：要不要回滚这次部署' }],
+    lessons: [], actions: [], sched: {},
+    // 两条同类（同标题同选项）+ 一条不同题；三条都没有 choiceClass 字段
+    choiceLog: [
+      { itemId: 'f-c1', at: NOW - 1000, auto: false, executor: 'human', label: 'a' },
+      { itemId: 'f-c2', at: NOW - 2000, auto: false, executor: 'human', label: 'a' },
+      { itemId: 'f-c3', at: NOW - 3000, auto: false, executor: 'human', label: 'b' },
+    ],
+  };
+  const kh = __q(board, NOW).find((row) => row.id === 'know-human');
+  ok(/最大同类票数 2/.test(kh.detail), '老记录按 itemId 回算题类：最大票数 2', kh.detail);
+  ok(/还差 1 票/.test(kh.detail), 'detail 写明还差几票才够自动拍板', kh.detail);
+  ok(kh.state === 'no-data', '票数不足 3 → no-data（既不是 ok 也不是 gap）', kh.detail);
+}
+{
+  const opts = [{ id: 'a', label: '甲' }, { id: 'b', label: '乙' }];
+  const mk = (id) => ({ id, title: '这条路线要不要继续跑三天', status: 'done', options: opts, artifacts: ['x'], updatedAt: NOW - 86400000 });
+  const board = {
+    items: [mk('f-d1'), mk('f-d2'), mk('f-d3')],
+    lessons: [], actions: [], sched: {},
+    choiceLog: [
+      { itemId: 'f-d1', at: NOW - 1000, auto: false, label: 'a' },
+      { itemId: 'f-d2', at: NOW - 2000, auto: false, label: 'a' },
+      { itemId: 'f-d3', at: NOW - 3000, auto: false, label: 'a' },
+    ],
+  };
+  const kh = __q(board, NOW).find((row) => row.id === 'know-human');
+  ok(kh.state === 'ok', '同类票数 3 → ok（够自动拍板）', kh.detail);
+}
+
+// ⑦ 报告措辞：有 no-data 时不许说「全部兑现」
+{
+  const report = fs.readFileSync(new URL('../scripts/sched-report.mjs', import.meta.url), 'utf8');
+  ok(/兑现 \$\{quality\.length - noData\.length\}\/\$\{quality\.length\}/.test(report), '报告按「兑现 X/Y」措辞（不再一律「全部兑现」）');
+  ok(/没证据 ≠ 达标/.test(report), '报告显式说明「没证据 ≠ 达标」');
 }
 console.log(`\n${pass} passed`);
 fs.rmSync(tmp, { recursive: true, force: true });

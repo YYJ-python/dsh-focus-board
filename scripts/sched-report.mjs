@@ -388,7 +388,15 @@ function main() {
         .map((row) => `${row.name}${row.state === 'ok' ? '✓' : row.state === 'gap' ? '✗' : '·'}`)
         .join(' ');
       const gaps = quality.filter((row) => row.state === 'gap').map((row) => `${row.name}（${row.detail}）`);
-      lines.push(`七品质：${marks}${gaps.length ? ` · 未兑现：${gaps.join('；')}` : ' · 全部兑现'}`);
+      const noData = quality.filter((row) => row.state !== 'ok' && row.state !== 'gap').map((row) => row.name);
+      // f-731：三档分开 —— no-data 不是「兑现」。以前只要没有 gap 就打「全部兑现」，
+      // 结果行里两个 `·`（没有数据）被这句话盖住了。
+      const verdict = gaps.length
+        ? ` · 未兑现：${gaps.join('；')}${noData.length ? ` · 无数据：${noData.join('、')}` : ''}`
+        : noData.length
+          ? ` · 兑现 ${quality.length - noData.length}/${quality.length}，无数据：${noData.join('、')}（没证据 ≠ 达标）`
+          : ' · 全部兑现';
+      lines.push(`七品质：${marks}${verdict}`);
     } else {
       // f-606：以前只会说「等一次自检 tick」，分不清「真没到 6 小时」与「每次都失败被吞掉」。
       // 三选一（按证据判读，不猜）：

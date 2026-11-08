@@ -2072,25 +2072,28 @@ function qualitySnapshot(board, now = Date.now()) {
   const out = [];
   const add = (id, name, state, detail) => out.push({ id, name, state, detail });
 
-  // 1 懂人类：同类题按 choiceClass 计票，且已有类达到「≥3 票」才算判据活着
+  // 1 懂人类：同类题按题类计票，且已有类达到「≥3 票」才算判据活着
   {
     const log = Array.isArray(board.choiceLog) ? board.choiceLog : [];
-    const withClass = log.filter((row) => row && textOf(row.choiceClass));
-    // 判「机制坏了」需要证据：只有在「自动拍板」的记录里出现缺 choiceClass，才说明计票链路没记题类；
-    // 人工裁决的老记录（choiceClass 上线之前写的）不算，否则会误报（实测 choiceLog 三条都是 11-03/04 的老人工单）。
+    // f-731：老记录里没有 choiceClass，但 `choiceClassOfEntry` 能按 itemId 回算 ——
+    // 以前探针直接按 row.choiceClass 过滤，把 3 条老记录全丢了，于是永远 no-data。
+    // 同一事实只留一个算法：这里只调那个函数，不再自己写一套。
+    const withClass = log
+      .map((row) => ({ row, cls: choiceClassOfEntry(board, row) }))
+      .filter((entry) => textOf(entry.cls));
     const recentAuto = log.filter((row) => row && row.auto === true && now - Number(row.at || 0) <= 86400000);
     if (!log.length) add('know-human', '懂人类', 'no-data', 'choiceLog 还是空的（没有同类选择题样本）');
-    else if (recentAuto.length && !recentAuto.some((row) => textOf(row.choiceClass))) {
-      add('know-human', '懂人类', 'gap', `24 小时内 ${recentAuto.length} 条自动拍板都没有 choiceClass（没按题类计票）`);
-    } else if (!withClass.length) add('know-human', '懂人类', 'no-data', `${log.length} 条记录都还没有题类（choiceClass 今天才开始记）`);
+    else if (!withClass.length) add('know-human', '懂人类', 'no-data', `${log.length} 条记录回算不出题类（题目已被删/无 itemId）`);
     else {
       const tally = new Map();
-      for (const row of withClass) {
-        const key = textOf(row.choiceClass);
-        tally.set(key, (tally.get(key) || 0) + 1);
-      }
-      const best = Math.max(...tally.values());
-      add('know-human', '懂人类', best >= 3 ? 'ok' : 'no-data', `最大同类票数 ${best}（≥3 才能自动拍板）`);
+      for (const entry of withClass) tally.set(entry.cls, (tally.get(entry.cls) || 0) + 1);
+      const ranked = [...tally.entries()].sort((a, b) => b[1] - a[1]);
+      const best = ranked.length ? ranked[0][1] : 0;
+      const top3 = ranked.slice(0, 3).map(([cls, n]) => `${cls}×${n}`).join(' / ');
+      const autoWithoutClass = recentAuto.length && !recentAuto.some((row) => textOf(choiceClassOfEntry(board, row)));
+      if (autoWithoutClass) add('know-human', '懂人类', 'gap', `24 小时内 ${recentAuto.length} 条自动拍板都回算不出题类（没按题类计票）`);
+      else if (best >= 3) add('know-human', '懂人类', 'ok', `最大同类票数 ${best}（已够自动拍板）· ${top3}`);
+      else add('know-human', '懂人类', 'no-data', `最大同类票数 ${best}，还差 ${3 - best} 票才够自动拍板 · ${top3}`);
     }
   }
 
