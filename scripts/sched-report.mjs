@@ -1007,6 +1007,17 @@ function main() {
             '两者都没有才算不忙。若方向确实在派、这里却长期为 0，先查 directions[].nativeDeliveredAt 是否有值（f-706 就是补这一条）',
         );
       }
+      // f-769：与「方向宿主忙」并列给出「同会话在途」的两个数字 —— 空转 48% 里一半是这种情况，
+      // 得能一眼分清到底被哪道闸拦住的。
+      const inflightSkipped = Number(bs.sessionInflightSkipped || 0);
+      const inflightSeen = Number(bs.sessionInflightSeen || 0);
+      const inflightSeenAt = Number(bs.sessionInflightSeenAt || 0);
+      if (inflightSkipped || inflightSeen) {
+        const when = inflightSeenAt ? `（最近 ${new Date(inflightSeenAt).toLocaleTimeString('zh-CN', { hour12: false })}）` : '';
+        lines.push(
+          `同会话在途：累计跳过 ${inflightSkipped} 条 · 最近认出 ${inflightSeen} 个会话${when} —— 判据是「该条目 autoSentAt 在 30 分钟内且代次未前进」或「同会话另一条刚派过」`,
+        );
+      }
     }
     // f-701：自动重载「上次尝试 / 上次跳过」—— 静默停摆时，靠这一行定位到底卡在哪道闸。
     // 06:40 实测：载入比磁盘旧 55 分钟、92 分钟没有 reload-auto，而六道闸账面全放行、哪里都没留痕。

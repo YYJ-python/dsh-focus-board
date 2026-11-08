@@ -5178,6 +5178,38 @@ function closeAction(board, args, now) {
         `没有这一句，人只能回来问「到底收没收尾」。`,
     };
   }
+  // f-769（望月 2026-11-08：「人类一开始的核心需求主线为什么要收尾？」）
+  //
+  // 病根：处理一条人提的需求时，经常会发现新问题、开成新条目（parentId / links kind=parent）。
+  // 但收尾只校验「本条目自己」，从不看它派生出去的子项 —— 于是主线 close 了、子项全开着。
+  // 人看到「已收尾」，以为做完了；过几天发现没做，只能自己一条条去找、去催。
+  // 规则：**子项未收尾，主线不许沉默收尾**。要么把它们收完；要么在 conclusion 里逐个点名
+  // （写明 id + 还没做什么 + 谁接），点不全就拒绝 —— 逼着把人话写清楚，而不是让人去猜。
+  const derivedOpen = (board.items || []).filter((row) => {
+    if (!row || row.id === item.id) return false;
+    if (!['open', 'doing', 'blocked', 'pending'].includes(textOf(row.status))) return false;
+    if (textOf(row.parentId) === item.id) return true;
+    return (Array.isArray(row.links) ? row.links : []).some(
+      (link) => textOf(link && link.kind) === 'parent' && textOf(link && link.to) === item.id,
+    );
+  });
+  if (derivedOpen.length) {
+    const named = derivedOpen.filter((row) => `${conclusion}\n${textOf(args.note)}`.includes(textOf(row.id)));
+    if (named.length < derivedOpen.length) {
+      const missing = derivedOpen.filter((row) => !named.includes(row));
+      return {
+        ok: false,
+        id: item.id,
+        text:
+          `${item.id} 还有 ${derivedOpen.length} 条派生项没收尾：` +
+          `${derivedOpen.slice(0, 6).map((row) => `${row.id}(${textOf(row.status)})`).join(' / ')}。\n` +
+          `主线不能这样收尾 —— 人看到「已收尾」会以为全做完了。二选一：\n` +
+          `  ① 先把它们收完（focus close <子项>）；\n` +
+          `  ② 在 conclusion 里逐个点名还没做完的：${missing.map((row) => row.id).join(' / ')}，` +
+          `写清「还没做什么 / 由谁接 / 怎么验」。`,
+      };
+    }
+  }
   // f-748 第二刀：把下一阶段工作移交出去，必须在结论里点名**接收的那条焦点编号**。
   // 2026-11-08 望月：「如果收尾是把下一阶段转移了，那下阶段工作的编号是什么也要指出来」——
   // 否则人看到「残留：财务预测需重跑」却不知道该跟哪一条，等于把线头扔了。
@@ -7404,15 +7436,62 @@ function panelPayload() {
         lastTick: Number(raw.lastTick || 0),
       };
     })(),
-    graph: {
-      nodes: open.slice(0, 60).map((item) => ({
-        id: item.id,
-        title: item.title.slice(0, 40),
-        status: item.status,
-        progress: planProgress(item.plan),
-      })),
-      edges: graph.edges,
-    },
+    // f-770：因果链要能同时看到「执行中」和「已收尾」—— 旧 payload 只放 open，链一跨到已收尾就断。
+    // 现在：open 节点 + 与它们有 parent/links 关系的节点（含已收尾），边除了 linkGraph 的，
+    // 再补一条「子项 → 主焦点」的 parent 边（parentId 是最常用、也最不容易断的那种关系）。
+    graph: (() => {
+      const edges = (Array.isArray(graph.edges) ? graph.edges : []).map((edge) => ({ ...edge }));
+      const items = Array.isArray(board.items) ? board.items : [];
+      const byId = new Map(items.map((item) => [item.id, item]));
+      // f-770：open 只含「人车道」的条目；机机条目在 board.machine 里，不是另一个宇宙 ——
+      // 因果链要按「整本账还在跑的」来算，否则机机那条链永远进不来。
+      const liveIds = new Set(
+        items.filter((item) => ['open', 'doing', 'blocked', 'pending'].includes(textOf(item.status))).map((item) => item.id),
+      );
+      const openIds = liveIds;
+      // f-771（望月 2026-11-08）：因果链的第一条往往就是人发起的需求。
+      // 所以 parent 边不只从 open 条目上取 —— 整条链全收尾时也要留下来，
+      // 否则「人发起的主线」会在收尾之后从链里消失，人就再也拎不住它。
+      for (const item of items) {
+        const parentId = textOf(item.parentId);
+        if (!parentId || !byId.has(parentId)) continue;
+        if (edges.some((edge) => edge.from === parentId && edge.to === item.id)) continue;
+        edges.push({ from: parentId, to: item.id, kind: 'parent' });
+      }
+      const keep = new Set(openIds);
+      for (const edge of edges) {
+        if (openIds.has(edge.from) || openIds.has(edge.to)) {
+          keep.add(edge.from);
+          keep.add(edge.to);
+        }
+      }
+      // 人发起的链：把它的整条 lineage 一起带上，哪怕全收尾 —— 机器不许把它藏掉。
+      for (const id of [...keep]) {
+        const item = byId.get(id);
+        if (!item || textOf(item.origin) !== 'human') continue;
+        for (const edge of edges) {
+          if (edge.from === id || edge.to === id) {
+            keep.add(edge.from);
+            keep.add(edge.to);
+          }
+        }
+      }
+      const nodes = [...keep]
+        .map((id) => byId.get(id))
+        .filter(Boolean)
+        .map((item) => ({
+          id: item.id,
+          title: String(item.title || '').slice(0, 40),
+          status: item.status,
+          lane: item.lane || 'human',
+          origin: textOf(item.origin) || '',
+          progress: planProgress(item.plan),
+        }))
+        .slice(0, 160);
+      // 人手动隐藏的链（只有面板上那个按钮会写它；机器永远不写）。
+      const hiddenChains = Array.isArray(board.hiddenChains) ? board.hiddenChains.map((row) => textOf(row)).filter(Boolean) : [];
+      return { nodes, edges, hiddenChains };
+    })(),
     // 连发终点画像：eligible 是还能自动跑的；其余按「卡在哪种人身上」分组。
     loop: (() => {
       const buckets = loopSummary(open, now);
@@ -11407,6 +11486,43 @@ function reviveReloadBlocked(board, bootAt, now = Date.now()) {
   return revived;
 }
 
+/**
+ * f-769：同会话在途判据（纯函数，便于单测直接调）。
+ *
+ * 为什么：实测 15:02 当前口径空转 48%，归因里 11/20 是「机机会话还在跑上一轮」——
+ * 派进去时那个会话本来就在跑，这一轮注定只能写 note。派发前没有这条闸，
+ * 只有「文件目标串行」与「方向宿主忙」两条。
+ *
+ * 返回 ''（可以派）或 'self'（自己上一轮还没回）/ 'other:&lt;id&gt;'（同会话的另一条刚派过）。
+ * 判据只用账本事实：
+ *   · self：该条目 autoSentAt 在窗口内，且 autoGeneration 没有前进（上一轮还没产生新代次）；
+ *   · other：同会话的别的条目 autoSentAt 在窗口内（两条共用一条会话，后到的只能排队）。
+ * generation 前进后 self 自动放行 —— 闸不会永久锁死。
+ */
+function sessionInflightReason(opts = {}) {
+  const itemId = textOf(opts.itemId);
+  const sessionId = textOf(opts.sessionId);
+  if (!itemId || !sessionId) return '';
+  const runs = opts.runs && typeof opts.runs === 'object' ? opts.runs : {};
+  const items = Array.isArray(opts.items) ? opts.items : [];
+  const now = Number(opts.now || 0);
+  const windowMs = Number(opts.windowMs || 0);
+  if (!windowMs) return '';
+  const generation = Number(opts.generation || 0);
+  const selfRun = runs[itemId] || {};
+  const prevSentAt = Number(selfRun.autoSentAt || 0);
+  const prevGen = Number(selfRun.autoGeneration || 0);
+  if (prevSentAt > 0 && now - prevSentAt < windowMs && prevGen >= generation) return 'self';
+  for (const other of items) {
+    if (!other || textOf(other.id) === itemId) continue;
+    const sid = textOf(other.sessionId) || textOf(other.sendSessionId);
+    if (sid !== sessionId) continue;
+    const sentAt = Number(((runs || {})[textOf(other.id)] || {}).autoSentAt || 0);
+    if (sentAt > 0 && now - sentAt < windowMs) return `other:${textOf(other.id)}`;
+  }
+  return '';
+}
+
 function rearmMachineRun(board, item, now = Date.now(), opts = {}) {
   if (!item || item.lane !== 'auto') return false;
   const sched = board.sched && typeof board.sched === "object" ? board.sched : {};
@@ -15255,6 +15371,11 @@ function schedTick(now = Date.now()) {
   // undefined，护栏一次都没拦过（载入的 06:54 版已含 f-696）。改成机机循环前现算（见 busyTargets 之后）。
   let directionBusySessions = new Set();
   let skippedDirectionBusy = 0;
+  // f-769：同会话在途闸的计数与常量（判据只用账本事实：autoSentAt 窗口 + generation 未前进）。
+  const SESSION_INFLIGHT_MS = 30 * 60 * 1000;
+  let skippedSessionInflight = 0;
+  const sessionInflightSeen = new Set();
+  const allItemsForInflight = Array.isArray(board.items) ? board.items : [];
   const runs = { ...cfg.runs };
   const enqueued = [];
 
@@ -15775,6 +15896,32 @@ function schedTick(now = Date.now()) {
       skippedDirectionBusy += 1;
       continue;
     }
+    // f-769：同会话在途闸。实测 15:02 当前口径空转 48%，其中 11/20 归因是「机机会话还在跑上一轮」——
+    // 也就是派进去时那个会话本来就还在跑，这一轮注定只能写 note。
+    // 判据只用账本事实：同会话里已有 autoSentAt 在窗口内的派发，且 generation 没前进（上一轮还没回）。
+    {
+      const sidNow = textOf(item.sessionId) || textOf(item.sendSessionId);
+      if (sidNow) {
+        const whyInflight = sessionInflightReason({
+          itemId: item.id,
+          sessionId: sidNow,
+          runs,
+          generation,
+          items: allItemsForInflight,
+          now,
+          windowMs: SESSION_INFLIGHT_MS,
+        });
+        if (whyInflight) {
+          skippedSessionInflight += 1;
+          sessionInflightSeen.add(sidNow);
+          if (run.autoStuck !== `session-inflight:${whyInflight}`) {
+            runs[item.id] = { ...run, autoStuck: `session-inflight:${whyInflight}` };
+            logAction(board, 'scheduler', 'auto-session-inflight', { itemId: item.id, reason: whyInflight });
+          }
+          continue;
+        }
+      }
+    }
     // 人提的条目可能还没有会话归属：先落到它那条大方向自己的会话（机器车道，不是人的对话）。
     if (!textOf(item.sessionId) && textOf(item.directionId)) {
       const ownerDir = normalizeDirections(board.directions).find((entry) => entry.id === textOf(item.directionId));
@@ -15875,6 +16022,19 @@ function schedTick(now = Date.now()) {
     board.sched.directionBusySkipped = Number((board.sched.directionBusySkipped || 0) + skippedDirectionBusy);
     board.sched.directionBusyAt = now;
     machineDirty = true;
+  }
+  // f-769：本 tick 因「该会话还有上一轮在跑」而没派的条数（报告里与「方向忙」分开看）。
+  if (board.sched && typeof board.sched === 'object') {
+    if (skippedSessionInflight) {
+      board.sched.sessionInflightSkipped = Number((board.sched.sessionInflightSkipped || 0) + skippedSessionInflight);
+      board.sched.sessionInflightAt = now;
+      machineDirty = true;
+    }
+    if (sessionInflightSeen.size) {
+      board.sched.sessionInflightSeen = sessionInflightSeen.size;
+      board.sched.sessionInflightSeenAt = now;
+      machineDirty = true;
+    }
   }
   // f-483：本 tick 因「同目标正在被改」跳过的条数（报告里能看到，不算空转）。
   if (serializedOut && board.sched && typeof board.sched === 'object') {
@@ -16321,6 +16481,34 @@ async function setNativePaused(paused) {
   });
   saveBoard(board);
   return { ok: results.every((row) => row.ok), count: results.length, results };
+}
+
+/**
+ * f-771：因果链的「人工隐藏」入口。
+ *
+ * 望月 2026-11-08：「由人类直接发起的因果链，其不允许被机器隐藏，需要人类去手动隐藏」。
+ * 所以隐藏只有这一个写字口，且只由面板按钮（人点）调用；机器的任何自动清理/缩减都不碰它。
+ * 存的是**链根 id**（board.hiddenChains），恢复也就是把 id 摘掉。
+ */
+async function chainHideRoute(req, res) {
+  if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
+  if (req.method !== 'POST') return sendJson(res, 405, { error: 'method not allowed' });
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return sendJson(res, 400, { error: error && error.message ? error.message : 'bad body' });
+  }
+  const root = textOf(body && body.root);
+  if (!root) return sendJson(res, 400, { error: 'root 必填（链根条目 id）' });
+  const hide = body.hide !== false;
+  const board = loadBoard();
+  const cur = Array.isArray(board.hiddenChains) ? board.hiddenChains.map((row) => textOf(row)).filter(Boolean) : [];
+  board.hiddenChains = hide ? [...new Set([...cur, root])] : cur.filter((id) => id !== root);
+  saveBoard(board);
+  logAction(board, 'human', hide ? 'chain-hidden' : 'chain-shown', { root });
+  saveBoard(board);
+  return sendJson(res, 200, { ok: true, hiddenChains: board.hiddenChains });
 }
 
 async function schedRoute(req, res) {
@@ -16813,6 +17001,8 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/gitee-auto`, handler: giteeAutoRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/rejudge`, handler: rejudgeRoute }));
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/sched`, handler: schedRoute }));
+    // f-771：因果链的人工隐藏（只有人点才会写；机器永不隐藏人发起的链）。
+    ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/chain-hide`, handler: chainHideRoute }));
     // f-278：提示词预算只读镜像（固定注入各段 + 各方向派活 prompt 的实际/期望）。
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/budget`, handler: budgetRoute }));
     // 大方向：人类留档的目标 + 运作时间（到点自动发起一轮调查 → 计划 → 落焦点）。
