@@ -2468,7 +2468,11 @@ function qualitySnapshot(board, now = Date.now()) {
         (note) => !textOf(note && note.text).startsWith('（还差第三样：'),
       );
       const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
-      return !['同类', '举一反三', '还有几处', '无需沉淀'].some((word) => blob.includes(word));
+      // f-803：按人 2026-11-08 给的判据原话 ——「改口的条目必须补『错在哪 / 怎么不重犯』」，
+      // 「怎么不重犯」可以说成同类/举一反三，也可以直接说「已沉淀成 lesson / 机制 / 单测 / 规则」。
+      return !['同类', '举一反三', '还有几处', '无需沉淀', 'lesson', '机制', '单测', '规则'].some((word) =>
+        blob.includes(word),
+      );
     };
     const recentCorrected = corrected.filter((item) => correctedAtOf(item) >= now - RECENT_MS);
     const legacyCorrected = corrected.filter((item) => correctedAtOf(item) < now - RECENT_MS);
@@ -2771,7 +2775,8 @@ function doctorScan(board, now = Date.now()) {
   // ⑥ f-499：知错就改的第三样（同类还有没有）—— 改口留痕有了，但没有「举一反三」的判断。
   // 第 6 条的判据是「说错了之后账本里能找到三样：错在哪 / 改成什么 / 同类还有没有」，
   // 现在 recordCorrection 只保证前两样，第三样没人问也没人查。
-  const CORRECTION_SAID = ['同类', '举一反三', '还有几处', '无需沉淀'];
+  // f-803：与 qualitySnapshot 的 self-correct 用同一份词表（人给的判据是「怎么不重犯」，不止「同类」）。
+  const CORRECTION_SAID = ['同类', '举一反三', '还有几处', '无需沉淀', 'lesson', '机制', '单测', '规则'];
   const correctedIds = new Set();
   for (const act of Array.isArray(board.actions) ? board.actions : []) {
     if (act && textOf(act.type) === 'conclusion-corrected' && textOf(act.itemId)) correctedIds.add(textOf(act.itemId));
