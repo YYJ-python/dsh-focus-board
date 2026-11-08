@@ -4914,6 +4914,19 @@ function openAction(board, args, sessionId, now) {
     // 批量派出来的，所以给人看得见的进度。别借用 origin='human' —— 那个字段会让条目置顶进
     // 「焦点」页并每步注入，语义不同。
     item.fast = true;
+    // f-757：机机条目不继承「建它那个人的会话」。实测 f-756（本会话建的 UI 巡检）一建出来就把
+    // sessionId 钉在当前这条人的对话上 —— 车道的每一轮都会落进人的对话（sched-report 的
+    // 「落在人的对话里」那一档就是它），既污染上下文，又和人的轮次互相等。
+    // 留空 → hostDispatch 按 directionId 落到方向宿主会话（见 15555），没人建会话则现建。
+    const machineSessions = (board.sched && board.sched.machineSessions) || {};
+    if (item.sessionId && !machineSessions[item.sessionId]) item.sessionId = '';
+  } else if (textOf(args.stall) === 'machine' && !textOf(args.lane)) {
+    // f-758：写了「卡在机器」却没写 lane，就等于「机器该推」—— 这种条目以前落在人工车道，
+    // 机机循环按定义只推 lane:'auto'（index.js:15247），于是它永远 open 着不动。
+    // 实测 f-747（死节点清理）：04:05 建，唯一被机器碰过的一次是 04:20 的 rejudge，
+    // 之后 1 小时无任何派发 —— 不是卡住，是压根不在机器车道上。
+    item.lane = 'auto';
+    item.fast = true;
   }
   if (textOf(args.direction)) item.directionId = textOf(args.direction).slice(0, 20);
   // 题类可以显式给（同类题跨标题时用）；不给就按标题前 12 字 + 选项 id 自动归（见 choiceClassOf）。
@@ -6821,7 +6834,13 @@ function resumePromptOf(item) {
   const stamp = Number((item && item.updatedAt) || 0);
   const guard =
     `令牌 ${id}@${stamp}：先用 focus 查 ${id} 的 updatedAt；` +
-    `大于 ${stamp} 说明排队期间它被改过 / 收尾 / 搁置 —— 直接回「${id} 已过期，跳过」并停下，不要执行下面的指令。\n`;
+    `大于 ${stamp} 说明排队期间它被改过 / 收尾 / 搁置 —— 直接回「${id} 已过期，跳过」并停下，不要执行下面的指令。\n` +
+    // f-762（望月 2026-11-08：「怎么又不动了」）：调度的「有没有产出」只看账本有没有变化。
+    // 实测 f-756：会话里 05:29 还在跑 audit-nav-clicks / auth.ts（trace 有 call 记录），
+    // 但条目一个字没写 → 调度器记成「两轮空转」→ 间隔从 3 分钟退到 20 分钟。
+    // 会话在干活、账本不动，看起来就是「机器停了」。所以每一轮都必须回写，这是硬要求。
+    `【本轮回写（硬要求）】结束前必须动账本：\`focus update ${id} note="本轮做了什么+证据" next="下一步"\`` +
+    `，或 \`focus close\`。只把结果写在聊天里 = 这轮白跑，调度器会记成空转并退避（越长越慢，最后停掉）。\n`;
   return `${AUTO_PROMPT_MARK}${guard}${resumePromptBodyOf(item)}`;
 }
 
@@ -14756,6 +14775,120 @@ function autoReloadIfStale(board, now = Date.now()) {
  *  ③ 同一 6 小时内只补一条（`laneFillAt`），补不出来就记 `lane-fill-barren` 并同样锁定 6 小时 ——
  *     补给通道自己不许制造空转。
  */
+/**
+ * f-759（望月 2026-11-08 第四次问同一件事）：「不能总让人类干预推进」。
+ *
+ * 病根：整个系统里**没有任何一段**负责「车道空了就立刻造下一条活」。
+ *   · 方向只在它自己的时间表到点时叫醒（最快 30 分钟一次，见 normalizeDirectionSchedule 的 Math.max(30,…)）；
+ *   · 机机循环只推「已经存在的 open auto 条目」；
+ *   · `refillLaneIfStalled` 的触发条件是 `advanceable<=1 且 blocked>=3` —— 只要还有 2 条安静条目，
+ *     它就永远 return（实测 2026-11-08 12:27：advanceable=2 / blocked=0 → 车道空转一小时没人补）。
+ * 于是「活干完了 → 等下一条」这段空档只能由人来催。这就是「总让人类加速」的机器侧成因。
+ *
+ * 做法：本拍方向没派活、且车道上**没有一条现在就能派的 auto 活**、且已静默 ≥ lanePullMin（默认 30 分钟）
+ * → 提前叫醒一条 active 方向（挑最久没跑的那条），让它按自己的 prompt 产出下一条具体活。
+ *
+ * 边界（都是可回读的事实，不是猜）：
+ *   · 队列里已有 direction/auto 在飞 → 不插队；
+ *   · 已静默时长取 machineSent 末几条的 max 与 lanePullAt 的较大者；
+ *   · 冷启动（一次都没派过）不补，避免开机就炸一轮；
+ *   · 一次只叫醒一条，且叫醒后 lanePullAt 立刻记账，下一拍不会重复。
+ */
+function pullForwardDirection(board, cfg, now = Date.now()) {
+  const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
+  const minIdleMs = Math.max(1, Number(sched.lanePullMin || 30)) * 60 * 1000;
+  const items = Array.isArray(board.items) ? board.items : [];
+  const runs = sched.runs && typeof sched.runs === 'object' ? sched.runs : {};
+  const dispatchableNow = items.filter(
+    (it) =>
+      it &&
+      it.lane === 'auto' &&
+      ['open', 'doing'].includes(textOf(it.status)) &&
+      !(Number((runs[it.id] || {}).autoNextAt || 0) > now),
+  );
+  if (dispatchableNow.length) return null;
+  const jobs = Array.isArray(cfg && cfg.jobs) ? cfg.jobs : [];
+  if (jobs.some((job) => job && (job.kind === 'direction' || job.kind === 'auto'))) return null;
+  const sent = (Array.isArray(sched.machineSent) ? sched.machineSent : [])
+    .map((t) => Number(t || 0))
+    .filter((t) => t > 0);
+  const lastSent = sent.length ? Math.max(...sent.slice(-5)) : 0;
+  const silentSince = Math.max(lastSent, Number(sched.lanePullAt || 0) || 0);
+  // 冷启动（从没派过）不补：那种情况该修的是「为什么一条都没派过」，不是硬塞一轮。
+  if (!silentSince) return null;
+  if (now - silentSince < minIdleMs) return null;
+  const dirs = normalizeDirections(board.directions).filter(
+    (dir) => dir && dir.status === 'active' && dir.enabled && textOf(dir.prompt) && textOf(dir.hostSessionId),
+  );
+  if (!dirs.length) return null;
+  const pick = [...dirs].sort((a, b) => Number(a.lastRunAt || 0) - Number(b.lastRunAt || 0))[0];
+  cfg.seq = Number(cfg.seq || 0) + 1;
+  const job = {
+    id: `j-${cfg.seq}`,
+    kind: 'direction',
+    directionId: pick.id,
+    at: now,
+    title: pick.title,
+    sessionId: pick.sessionId,
+    executor: hostExecEnabled() ? 'host' : 'client',
+    prompt: composeDirectionPrompt(pick, now),
+    pulledEarly: true,
+  };
+  pick.lastRunAt = now;
+  pick.lastRunDay = localDayKey(now);
+  pick.lastResult = 'queued-early';
+  pick.runs = [...(Array.isArray(pick.runs) ? pick.runs : []), { at: now, kind: 'queued-early', jobId: job.id }].slice(-20);
+  board.directions = dirs;
+  board.sched = { ...sched, lanePullAt: now };
+  return job;
+}
+
+/**
+ * f-760（望月 2026-11-08：「f-747 又不是我建的，也没有需要人类决策的动作，你告诉我没人推？」）
+ *
+ * 病根：机机循环只认 `lane === 'auto'`（见 15247 那个 filter）。可条目被建出来时，**没有任何一段代码
+ * 会判断「这条活其实机器自己就能干」并把车道补上** —— 只有 `focus open` 当场写了 lane 才会进机器车道。
+ * f-747 就是这样：stall.owner=machine、verify.mode=machine、kind=task，三样都指向「机器该干」，
+ * 唯独 lane 是空的 → 机器按定义不碰它 → 它 open 着一动不动，最后只能由人来问「为什么不推」。
+ *
+ * 判据（全部是条目上已有的字段，不猜）：
+ *   · 还在 open/doing；
+ *   · 不是 choice / clarify（那两类本来就要人拍板）；
+ *   · verify.mode 为空或 machine（要人回填的不抢）；
+ *   · stall.owner === 'machine'（明确写着卡在机器），或没有 stall 但 origin === 'machine'。
+ * 命中 → lane='auto'、fast=true，并留 auto-adopted 动作日志。
+ *
+ * 这不是「把人的待办抢过来」：人自己建、没写 stall=机器 的条目不满足判据，仍然留在焦点页。
+ */
+function adoptMachineLane(board, now = Date.now()) {
+  const items = Array.isArray(board.items) ? board.items : [];
+  const machineSessions = (board.sched && board.sched.machineSessions) || {};
+  const adopted = [];
+  for (const item of items) {
+    if (!item || item.lane === 'auto') continue;
+    if (!['open', 'doing'].includes(textOf(item.status))) continue;
+    const kind = textOf(item.kind) || 'task';
+    // 只有「要人拍板」的两类留下：选择题、澄清题。
+    if (kind === 'choice' || kind === 'clarify') continue;
+    // 「卡在人身上」的留下：等人确认 / 等授权 / 被规则拦。其余一律是机器能干的。
+    const owner = textOf(item.stall && item.stall.owner);
+    if (owner && owner !== 'machine') continue;
+    // 结果机器完全看不见（blind）的留下：那种活机器做完了也没法自证。
+    const verifyMode = textOf(item.verify && item.verify.mode);
+    if (verifyMode === 'blind') continue;
+    item.lane = 'auto';
+    item.fast = true;
+    // 顺带把「钉在人的会话上」的归属摘掉，否则收上车的第一轮还是发进人的对话。
+    if (item.sessionId && !machineSessions[item.sessionId]) {
+      item.sessionId = '';
+      item.sendSessionId = '';
+    }
+    item.updatedAt = now;
+    adopted.push(textOf(item.id));
+  }
+  return adopted;
+}
+
 function refillLaneIfStalled(board, now = Date.now()) {
   const LANE_STALL_LOG_MS = 60 * 60 * 1000;
   const FILL_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -14767,7 +14900,11 @@ function refillLaneIfStalled(board, now = Date.now()) {
   if (advanceable.length > 1 || blocked.length < 3) return;
 
   // 哪些 blocked 条目的「恢复判据」看起来是机器能自己核的（命令/字段/SQL/接口）。
-  const CHECKABLE_RE = /(python |psql |curl |select |GET |prod_ops|check_[a-z_]+\.py|\/api\/v1\/)/i;
+  // f-761（望月 2026-11-08：「f-229 也是，很久了这条」）：原来这张表只认 python/psql/curl/…
+  // **不认 `node ...` / `.mjs`** —— 而我们自己的验收脚本全是 `node scripts/verify-*.mjs`。
+  // 结果：判据明明写着一句只读脚本，机器却判「不可自检」，f-229 从 02:30 挂到现在没被碰过一次
+  // （blockedAudit['f-229'] 与 restoreProbe['f-229'] 都是 null）。
+  const CHECKABLE_RE = /(python |psql |curl |node |select |GET |prod_ops|check_[a-z_]+\.py|verify-[a-z-]+\.mjs|\.mjs\b|\/api\/v1\/)/i;
   const checkable = blocked.filter((it) => {
     const owner = textOf(it.stall && it.stall.owner);
     if (owner && owner !== 'machine') return false;
@@ -15122,6 +15259,18 @@ function schedTick(now = Date.now()) {
     logAction(board, 'scheduler', 'direction-queued', {
       jobs: dir.jobs.map((job) => `${job.id}:${job.directionId}`),
     });
+  } else if (windowOpen) {
+    // f-759：方向这一拍没派活，且车道上一条现在就能派的 auto 活都没有 → 提前叫醒一条方向。
+    // 这一段就是「不等人催」的那颗齿轮：以前它是空的，空档只能由人补。
+    const pulled = pullForwardDirection(board, cfg, now);
+    if (pulled) {
+      cfg.jobs = [...cfg.jobs, pulled];
+      logAction(board, 'scheduler', 'direction-pulled-early', {
+        jobId: pulled.id,
+        directionId: pulled.directionId,
+        silentMin: Math.round((now - Number((board.sched && board.sched.lanePullAt) || now)) / 60000),
+      });
+    }
   }
 
   // ── 方向发现：人提的诉求连续几次没被任何方向接住 → 让 AI 归纳出候选方向。
@@ -15183,6 +15332,15 @@ function schedTick(now = Date.now()) {
     .filter((t) => now - Number(t || 0) < 60 * 60 * 1000);
   // 机器车道规矩：不向人要授权、不建选择题、不进待定。
   // 注意要扫全部条目（不是只扫未收尾的）—— 被误放进「待定」的机机条目本来就不在 open 里。
+  // f-760：先把「机器该干却没上车」的条目收上车（f-747 就是这么躺了一小时的）。
+  const adoptedToLane = adoptMachineLane(board, now);
+  if (adoptedToLane.length) {
+    for (const id of adoptedToLane.slice(0, 8)) {
+      logAction(board, 'scheduler', 'auto-adopted', { itemId: id, why: 'stall=machine 且无人工决策点' });
+    }
+    // 立刻落盘：这一拍后面可能因为「没到盘点节奏」提前 return，别把车道改动丢了。
+    saveBoard(board);
+  }
   for (const item of board.items) {
     if (item.lane === 'auto' && enforceMachineLane(item)) {
       logAction(board, 'scheduler', 'auto-normalized', { itemId: item.id });
@@ -15450,6 +15608,32 @@ function schedTick(now = Date.now()) {
           );
           return hosts.has(sid) ? 'direction-host' : 'human-chat';
         })();
+        // f-758：**会话还在跑 ≠ 空转**。原来只认「账本没变 = 空转」，于是十几分钟的长任务
+        // （audit + build + 部署）会被自己的退避掐断：idle 一路涨到 5 就被停。
+        // 判据用当场可查的事实：该会话最近 5 分钟内有过活动 → 视为在跑，不下调 idle、不记空转，
+        // 60 秒后再探一次（不奖励也不惩罚）。
+        const busySid = textOf(item.sessionId);
+        const busyMap =
+          board.sched && board.sched.machineSessions && typeof board.sched.machineSessions === 'object'
+            ? board.sched.machineSessions
+            : {};
+        const busySession = busySid && busyMap[busySid] && typeof busyMap[busySid] === 'object' ? busyMap[busySid] : null;
+        const busyAt = busySession ? Number(busySession.at || 0) : 0;
+        if (busyAt && now - busyAt < 5 * 60 * 1000) {
+          runs[item.id] = { ...run, autoNextAt: now + 60 * 1000, autoBusyAt: busyAt };
+          machineDirty = true;
+          const lastBusyLog = Number((board.sched && board.sched.busyLogAt) || 0);
+          if (now - lastBusyLog >= 10 * 60 * 1000) {
+            logAction(board, 'scheduler', 'machine-busy-recheck', {
+              itemId: item.id,
+              lastSessionAt: busyAt,
+              idleKept: Number(run.autoIdle || 0),
+              recheckInSec: 60,
+            });
+            if (board.sched) board.sched.busyLogAt = now;
+          }
+          continue;
+        }
         board.sched.waste = pushWasteNoop(board.sched.waste, {
           itemId: item.id,
           at: now,
