@@ -14392,23 +14392,39 @@ function autoReloadIfStale(board, now = Date.now()) {
   if (thisPair === reloadPair && now - Number(sched.autoReloadAt || 0) < PAIR_INTERVAL_MS) {
     return reloadSkip(board, now, 'same-pair', { pair: thisPair, waitedMin: Math.round((now - Number(sched.autoReloadAt || 0)) / 60000) });
   }
-  // 小时熔断：窗口内已试 3 次就停手，并把「需要人跑 reload-plugin.mjs --apply」写进报告。
-  const hourBase = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? 0 : Number(sched.autoReloadCount || 0);
-  if (hourBase >= 3) {
-    if (Number(sched.autoReloadBlockedAt || 0) < now - HOUR_MS) {
-      sched.autoReloadBlockedAt = now;
-      board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadBlockedAt: now };
-      logAction(board, 'scheduler', 'reload-blocked', {
-        attemptsInHour: hourBase,
-        diskMtime: Math.round(diskMtime),
-        loadedMtime: Math.round(loadedMtime),
-        staleMin: Math.round((diskMtime - loadedMtime) / 60000),
-        hint: '自动重载已熔断：请手工 node scripts/reload-plugin.mjs --apply',
-      });
-      saveBoard(board);
+  // 小时熔断（f-632 引入，f-716 改写）：原来的「窗口内试满 3 次就停手」在并行会话密集提交时
+  // 会误伤 —— 磁盘每变一次本来就是一次合法重载；09:39 实测 3 次用尽后磁盘旧 8 分钟没人管，
+  // 报告还喊「请手工跑」，等于把机器能自干的活推给人（违反机不找人）。
+  // 现在分两层：
+  //  ① **同一 (磁盘, 载入) 组合**每小时最多 2 次（防同版本抖动：重载失败时 pair 不变）；
+  //  ② **不同磁盘版本不共用配额** —— 并行会话每次提交都是新版本，各自都应该能重载一次。
+  //  ③ 陈旧 > 20 分钟时，即使配额用尽也 override 一次（陈旧比抖动更贵），留痕 reload-override。
+  const HOUR_CAP_PER_PAIR = 2;
+  const OVERRIDE_STALE_MS = 20 * 60 * 1000;
+  const staleMin = Math.round((diskMtime - loadedMtime) / 60000);
+  // f-716：用「显式 pair 键 + 本组合试了几次」来计配额，不依赖别处的 reloadPair 推导。
+  const pairKey = `${Math.round(diskMtime)}@${Math.round(loadedMtime)}`;
+  const prevPairKey = textOf(sched.autoReloadPairKey);
+  const pairCount = prevPairKey === pairKey ? Number(sched.autoReloadPairTries || 0) : 0;
+  const overOverride = diskMtime - loadedMtime > OVERRIDE_STALE_MS;
+  if (pairCount >= HOUR_CAP_PER_PAIR) {
+    if (!overOverride) {
+      if (Number(sched.autoReloadBlockedAt || 0) < now - HOUR_MS) {
+        sched.autoReloadBlockedAt = now;
+        board.sched = { ...(board.sched && typeof board.sched === 'object' ? board.sched : {}), autoReloadBlockedAt: now };
+        logAction(board, 'scheduler', 'reload-blocked', {
+          attemptsForPair: pairCount,
+          pair: thisPair,
+          staleMin,
+          note: '同一磁盘版本已试满，等下一次代码变更会自动重试（不需要人）',
+        });
+        saveBoard(board);
+      }
+      return reloadSkip(board, now, 'pair-cap', { attemptsForPair: pairCount, staleMin, pairKey });
     }
-    return reloadSkip(board, now, 'hour-cap', { attemptsInHour: hourBase });
+    logAction(board, 'scheduler', 'reload-override', { pair: thisPair, staleMin, attemptsForPair: pairCount });
   }
+  const hourBase = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? 0 : Number(sched.autoReloadCount || 0);
 
   // 到这一步才动手：先落盘「要重载了」，再 spawn（失败也能看出是它触发的）。
   AUTO_RELOAD_ATTEMPT_AT = now;
@@ -14417,7 +14433,10 @@ function autoReloadIfStale(board, now = Date.now()) {
   sched.autoReloadPairDisk = Math.round(diskMtime);
   sched.autoReloadPairLoaded = Math.round(loadedMtime);
   sched.autoReloadHourAt = now - Number(sched.autoReloadHourAt || 0) > HOUR_MS ? now : Number(sched.autoReloadHourAt || now);
-  sched.autoReloadCount = hourBase + 1;
+  // f-716：计数改成「本组合试了几次」——换磁盘版本就从 1 开始（不同版本不共用配额）。
+  sched.autoReloadPairKey = pairKey;
+  sched.autoReloadPairTries = pairCount + 1;
+  sched.autoReloadCount = pairCount + 1;
   board.sched = {
     ...(board.sched && typeof board.sched === 'object' ? board.sched : {}),
     autoReloadAt: now,
@@ -14425,6 +14444,8 @@ function autoReloadIfStale(board, now = Date.now()) {
     autoReloadPairLoaded: Math.round(loadedMtime),
     autoReloadHourAt: sched.autoReloadHourAt,
     autoReloadCount: sched.autoReloadCount,
+    autoReloadPairKey: pairKey,
+    autoReloadPairTries: pairCount + 1,
   };
   logAction(board, 'scheduler', 'reload-auto', {
     diskMtime,
