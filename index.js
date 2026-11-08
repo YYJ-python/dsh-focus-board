@@ -3476,6 +3476,30 @@ async function ensureDirectionSession(controller, board, dir, probe = sessionSan
  * 所以这里给超级焦点留一条**专用会话**（第一次用时创建，之后复用）：它不和任何人抢队列，
  * 进来的提示词几乎立刻被执行。会话 id 记在 `board.sched.superSessionId`，人/机都能看见这条会话。
  */
+/**
+ * f-772：机机会话用哪个 agent preset —— 一条统一口径（条目 > 方向 > 空）。
+ *
+ * 为什么要有它：2026-11-06 望月就点过「针对焦点台的优化应该在有更强自省能力的模式里跑」，
+ * 当天加了 `dir.agentPreset` 机制，但它只在 `ensureDirectionSession` 这一条建会话路径生效；
+ * 另外三处（超焦专用会话 / 活方向会话重建 / 条目兜底建会话 / nudge 兜底）都静默回落标准模式。
+ * 于是「焦点台自己优化自己」的活大多仍跑在标准模式里 —— 2026-11-08 望月又问了一次
+ * 「会不会因为默认标准模式而非创造模式，导致一直实现困难」。
+ *
+ * 返回 '' 表示沿用 profile 默认（不传 agentPreset）。
+ */
+function machinePresetOf(board, item, dir) {
+  const fromItem = textOf(item && item.agentPreset);
+  if (fromItem) return fromItem;
+  const fromDirArg = textOf(dir && dir.agentPreset);
+  if (fromDirArg) return fromDirArg;
+  const dirId = textOf(item && item.directionId);
+  if (dirId) {
+    const hit = normalizeDirections(board && board.directions).find((entry) => entry.id === dirId);
+    if (hit && textOf(hit.agentPreset)) return textOf(hit.agentPreset);
+  }
+  return '';
+}
+
 async function ensureSuperSession(controller, board, item, deps = {}) {
   if (!controller || typeof controller.create !== 'function') throw new Error('宿主没有 sessionController.create');
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : {};
@@ -3495,7 +3519,9 @@ async function ensureSuperSession(controller, board, item, deps = {}) {
   const dirCwd = dir ? directionWorkspace(dir) : '';
   const wanted = itemCwd || dirCwd || process.cwd();
   const workspaceFrom = itemCwd ? 'item.cwd' : dirCwd ? 'direction' : 'process.cwd';
-  const created = await controller.create({ cwd: wanted });
+  // f-772：超焦会话也要带 preset —— 它是「焦点台自己优化自己」最常走的那条路。
+  const superPreset = machinePresetOf(board, item, dir);
+  const created = await controller.create(superPreset ? { cwd: wanted, agentPreset: superPreset } : { cwd: wanted });
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出超级焦点会话');
   markMachineSession(sessionId, { origin: 'super', directionId: textOf(item && item.directionId) });
@@ -3655,7 +3681,9 @@ async function ensureLiveDirectionSession(controller, board, dir, now = Date.now
   const existing = textOf(dir.hostSessionId);
   if (existing && sessionFresh(existing, now).ok) return existing;
   const wanted = directionWorkspace(dir);
-  const created = await controller.create({ cwd: wanted });
+  // f-772：活方向会话重建也要带 preset（原来只有 ensureDirectionSession 带）。
+  const livePreset = machinePresetOf(board, null, dir);
+  const created = await controller.create(livePreset ? { cwd: wanted, agentPreset: livePreset } : { cwd: wanted });
   const sessionId = textOf(created && created.sessionId);
   if (!sessionId) throw new Error('宿主没能建出会话');
   markMachineSession(sessionId, { origin: 'direction', directionId: dir.id });
@@ -3880,7 +3908,9 @@ async function ensureNativeDirection(dirId) {
   if (!sessionId) {
     const controller = pluginCtx && typeof pluginCtx.get === 'function' ? pluginCtx.get('sessionController') : null;
     if (!controller || typeof controller.create !== 'function') return { ok: false, reason: 'no-controller' };
-    const created = await controller.create({ cwd: check.path });
+    // f-772：方向会话的探针建会话也带 preset（与另三条建会话路径同口径）。
+    const probePreset = machinePresetOf(board, null, dir);
+    const created = await controller.create(probePreset ? { cwd: check.path, agentPreset: probePreset } : { cwd: check.path });
     sessionId = textOf(created && created.sessionId);
     if (!sessionId) return { ok: false, reason: 'create-failed' };
   }
@@ -7673,7 +7703,8 @@ async function itemRoute(req, res) {
       const cwd = (ws && ws.path) || configText('arrayRoot') || process.cwd();
       let sessionId = '';
       try {
-        const created = await controller.create({ cwd });
+        const ensurePreset = machinePresetOf(board, item, null);
+        const created = await controller.create(ensurePreset ? { cwd, agentPreset: ensurePreset } : { cwd });
         sessionId = textOf(created && created.sessionId);
       } catch (error) {
         return sendJson(res, 400, { error: `新起会话失败：${String((error && error.message) || error)}` });
@@ -7700,7 +7731,9 @@ async function itemRoute(req, res) {
         sid = dir0 ? await ensureDirectionSession(controller, board, dir0) : '';
         if (!sid && typeof controller.create === 'function') {
           const ws = candidateWorkspaces()[0];
-          const created = await controller.create({ cwd: (ws && ws.path) || configText('arrayRoot') || process.cwd() });
+          const nudgeCwd = (ws && ws.path) || configText('arrayRoot') || process.cwd();
+          const nudgePreset = machinePresetOf(board, item, dir0);
+          const created = await controller.create(nudgePreset ? { cwd: nudgeCwd, agentPreset: nudgePreset } : { cwd: nudgeCwd });
           sid = textOf(created && created.sessionId);
         }
       } catch (error) {
@@ -13586,7 +13619,8 @@ async function directionRoute(req, res) {
     if (!check.ok) return sendJson(res, 400, { error: `先修好工作空间：${check.reason}` });
     let probeSessionId = '';
     try {
-      const created = await controller.create({ cwd: check.path });
+      const wsProbePreset = machinePresetOf(board, null, dir);
+      const created = await controller.create(wsProbePreset ? { cwd: check.path, agentPreset: wsProbePreset } : { cwd: check.path });
       probeSessionId = textOf(created && created.sessionId);
       if (!probeSessionId) throw new Error('宿主没建出会话');
       const accepted = await controller.prompt(
