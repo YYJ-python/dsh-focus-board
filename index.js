@@ -2498,6 +2498,9 @@ function doctorScan(board, now = Date.now()) {
   for (const act of Array.isArray(board.actions) ? board.actions : []) {
     if (act && textOf(act.type) === 'conclusion-corrected' && textOf(act.itemId)) correctedIds.add(textOf(act.itemId));
   }
+  // f-726：这一类缺口**聚合成一条**，不再逐条开单。
+  // 现场：9 条改口缺第三样 → doctor 开 9 张单 → 9 轮上下文/9 次收尾，只为 9 句话（d-19 判据①最典型的浪费）。
+  const legacyThird = [];
   for (const item of items) {
     const notes = Array.isArray(item.notes) ? item.notes : [];
     const correctionNotes = notes.filter((note) => /^改口留痕：/.test(textOf(note && note.text)));
@@ -2509,12 +2512,14 @@ function doctorScan(board, now = Date.now()) {
     });
     const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
     if (CORRECTION_SAID.some((word) => blob.includes(word))) continue;
-    pushItem('correction-half-done', 'item', {
-      id: item.id,
-      itemId: item.id,
-      directionId: textOf(item.directionId) || '',
-      detail: `${item.id}「${textOf(item.title).slice(0, 30)}」改过口，但没说「同类还有没有」`,
-      next: `给 ${item.id} 补一句：同类问题还有几处 / 是否需要沉淀 lesson（不需要就写「无需沉淀：原因」）。第 6 条要的三样是「错在哪 / 改成什么 / 同类还有没有」，只做前两样等于救完火没查火源。`,
+    legacyThird.push(item);
+  }
+  if (legacyThird.length) {
+    const ids = legacyThird.map((x) => textOf(x.id));
+    pushItem('correction-half-done-batch', 'board', {
+      id: 'correction-half-done',
+      detail: `${ids.length} 条改口缺「同类还有没有」：${ids.slice(0, 8).join('、')}${ids.length > 8 ? '…' : ''}`,
+      next: `一条活处理全部 ${ids.length} 条（不要逐条开单）：${ids.join('、')}。逐条按族归并（sched 白名单 / close 丢 plan / 自检噪声 / 真业务缺陷），给每条 conclusion 补一句「同类：……（已收尾 N 处）」或「无需沉淀：原因」，然后 close 本条。`,
     });
   }
 
