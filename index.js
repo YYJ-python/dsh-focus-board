@@ -11210,6 +11210,10 @@ function recoveryDueAt(text, now = Date.now()) {
  * 判据只读、可回滚：解错了最坏是多派一轮，条目会按 idle 规则自己再停下。
  */
 const RESTORE_PROBE_MS = 30 * 60 * 1000;
+// f-710：恢复判据脚本约定「3 = 未判，稍后再跑」（如 check_morning_chain.py 的「需 08:20 再跑」）。
+// 以前 exit≠0 一律当失败，于是「过会儿再来」这条指令在机制里不存在。
+const RESTORE_RETRY_CODE = 3;
+const RESTORE_RETRY_MS = 20 * 60 * 1000;
 const RESTORE_CMD_RE = /(?:python3?|node)\s+([^\s`'"()，。；]+\.(?:py|mjs))/g;
 const RESTORE_DIRS = ['superassets/tools/', 'plugins/dsh-focus-board/scripts/'];
 const RESTORE_BASENAME_RE = /^(check|probe|verify|audit)[-_][A-Za-z0-9_.-]+\.(?:py|mjs)$/;
@@ -11236,7 +11240,11 @@ function restoreScriptOf(text) {
 function restoreProbeTick(board, now = Date.now(), opts = {}) {
   const sched = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
   const last = Number(sched.restoreProbeAt || 0);
-  if (last && now - last < RESTORE_PROBE_MS) return null;
+  const retryMap = sched.restoreRetry && typeof sched.restoreRetry === 'object' ? sched.restoreRetry : {};
+  // f-710：有「已到期该重跑」的条目时，不受 30 分钟节流限制 —— 否则「20 分钟后再跑」
+  // 实际只能等下一个 30 分钟窗口，与判据里写的时点对不上。
+  const dueRetryIds = Object.keys(retryMap).filter((id) => Number((retryMap[id] || {}).dueAt || 0) <= now);
+  if (!dueRetryIds.length && last && now - last < RESTORE_PROBE_MS) return null;
   const items = Array.isArray(board.items) ? board.items : [];
   const targets = [];
   for (const item of items) {
@@ -11276,10 +11284,21 @@ function restoreProbeTick(board, now = Date.now(), opts = {}) {
     });
   const ran = [];
   const unlocked = [];
+  const retry = [];
+  const retryNext = { ...retryMap };
   for (const { item, script } of targets.slice(0, 2)) {
     const result = run(script) || { code: -1, detail: '' };
-    ran.push({ id: item.id, script, code: Number(result.code), detail: textOf(result.detail).slice(0, 160) });
-    if (Number(result.code) !== 0) continue;
+    const code = Number(result.code);
+    // f-710：三分档 —— pass / retry（未判，稍后再跑）/ fail。
+    const state = code === 0 ? 'pass' : code === RESTORE_RETRY_CODE ? 'retry' : 'fail';
+    ran.push({ id: item.id, script, code, state, detail: textOf(result.detail).slice(0, 160) });
+    if (state === 'retry') {
+      retryNext[item.id] = { at: now, dueAt: now + RESTORE_RETRY_MS, script };
+      retry.push(item.id);
+      continue;
+    }
+    if (state !== 'pass') continue;
+    delete retryNext[item.id];
     const prevNext = textOf(item.next).slice(0, 160);
     item.status = 'open';
     item.stall = null;
@@ -11290,6 +11309,10 @@ function restoreProbeTick(board, now = Date.now(), opts = {}) {
   }
   const liveNow = board.sched && typeof board.sched === 'object' ? board.sched : (board.sched = {});
   liveNow.restoreProbeAt = now;
+  // 只保留「还在 blocked 且仍需重跑」的条目，避免 map 无限长。
+  const stillBlocked = new Set(items.filter((i) => i && i.status === 'blocked').map((i) => i.id));
+  for (const id of Object.keys(retryNext)) if (!stillBlocked.has(id)) delete retryNext[id];
+  liveNow.restoreRetry = retryNext;
   liveNow.restoreProbe = { at: now, ran };
   if (unlocked.length) {
     logAction(board, 'scheduler', 'restore-passed', {

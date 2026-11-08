@@ -872,15 +872,38 @@ function main() {
       );
       if (rp && rp.at) {
         const ran = Array.isArray(rp.ran) ? rp.ran : [];
-        const passed = ran.filter((row) => Number(row && row.code) === 0).length;
+        // f-710：三分档 —— 通过 / 未判（待再跑）/ 失败，别把 exit 3 的「未判」算成失败。
+        const stateOf = (row) => {
+          const code = Number(row && row.code);
+          if (row && (row.state === 'pass' || row.state === 'retry' || row.state === 'fail')) return row.state;
+          return code === 0 ? 'pass' : code === 3 ? 'retry' : 'fail'; // 旧记录没有 state 字段
+        };
+        const passed = ran.filter((row) => stateOf(row) === 'pass').length;
+        const retrying = ran.filter((row) => stateOf(row) === 'retry');
+        const failed = ran.filter((row) => stateOf(row) === 'fail').length;
         const at = new Date(Number(rp.at)).toLocaleTimeString('zh-CN', { hour12: false });
+        const retryMap = (board.sched && board.sched.restoreRetry) || {};
+        const retryNote = retrying
+          .map((row) => {
+            const due = Number((retryMap[row.id] || {}).dueAt || 0);
+            const when = due
+              ? new Date(due).toLocaleTimeString('zh-CN', { hour12: false })
+              : '未记录重跑时刻';
+            return `${row.id} 未判（${when} 再跑）`;
+          })
+          .join(' / ');
         const head = ran.length
           ? ran
               .slice(0, 3)
-              .map((row) => `${row.id} exit ${row.code}`)
+              .map((row) => `${row.id} exit ${row.code}${stateOf(row) === 'retry' ? '(未判)' : ''}`)
               .join(' / ')
           : rp.note || '没有可自动核验的只读审计脚本';
-        lines.push(`可自动解封（${at} 那一轮）：跑了 ${ran.length} 条，通过 ${passed} 条 —— ${head}`);
+        lines.push(
+          `可自动解封（${at} 那一轮）：跑了 ${ran.length} 条，通过 ${passed} 条` +
+            (retrying.length ? ` / 未判待再跑 ${retrying.length} 条（${retryNote}）` : '') +
+            (failed ? ` / 失败 ${failed} 条` : '') +
+            ` —— ${head}`,
+        );
       } else if (blockedAuto.length) {
         lines.push(`可自动解封：机器车道有 ${blockedAuto.length} 条 blocked，探针还没跑过`);
       }
