@@ -151,7 +151,25 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
   const safe = snap.find((row) => row.id === 'safe');
   ok(safe.state === 'gap', '真实高风险 1 缺 rollback / 2 → 仍判 gap（不被自检条目稀释成通过）', safe.detail);
   ok(/真实缺 rollback 1\/2/.test(safe.detail), '分母只剩真实高风险（2 条）', safe.detail);
-  ok(/已排除自检条目 2 条/.test(safe.detail), 'detail 写明排除了几条自检条目', safe.detail);
+  // f-776：高风险判定收紧为「标题以动作词开头」后，自检条目（标题以「自检：」开头）
+  // 压根不会进分子分母，所以 detail 里不会再出现「已排除自检条目」——这比事后排除更干净。
+  ok(!/已排除自检条目/.test(safe.detail), '自检条目根本没进分母（不再需要「已排除」兜底）', safe.detail);
+}
+
+// ⑤b f-776：描述性句子里的「上线/部署」不算高风险动作（真误报：f-766 标题里的「口径上线前」）
+{
+  const DAY = 24 * 3600 * 1000;
+  const board = {
+    items: [
+      // 误报源：只是描述「口径上线前」，不是一次部署
+      { id: 'f-x', title: '知错就改被 3 条口径上线前的改口老账压着', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY },
+      // 真动作：标题以动作词开头
+      { id: 'f-y', title: '部署 superportal 到生产', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY },
+    ],
+    lessons: [], actions: [], choiceLog: [], sched: {},
+  };
+  const safe = __q(board, NOW).find((row) => row.id === 'safe');
+  ok(/真实缺 rollback 1\/1/.test(safe.detail), '只有「部署…」进分母，描述句不进（分母 1）', safe.detail);
 }
 // ⑥ f-731：老 choiceLog 没有 choiceClass 时，探针必须按 itemId 回算题类（不能一律 no-data）
 {

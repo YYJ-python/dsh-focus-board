@@ -2374,7 +2374,10 @@ function qualitySnapshot(board, now = Date.now()) {
 
 // f-535：高风险动作的判据要能被 qualitySnapshot 复用 —— 常量放在模块级，别藏在 doctorScan 里。
 const HIGH_RISK_GRANTS = new Set(['deploy', 'db-write-prod', 'db-migrate-prod', 'merge', 'release-tag', 'git-push']);
-const HIGH_RISK_TEXT = /部署|生产库写|生产写|迁移|合并|打\s*tag|发版|上线/;
+// f-776：只认「标题以动作词开头」或 grantCategory 命中 —— 纯文本包含会误伤描述性句子。
+// 实测误报：f-766「知错就改被 3 条**口径上线**前的改口老账压着」只是描述，「口径上线前」不是一次部署；
+// 这类句子被判成高风险收尾，然后被 doctor 追着要 rollback。
+const HIGH_RISK_TEXT = /^(部署|上线|迁移|合并|发版|打\s*tag|生产库写|生产写)/;
 
 function doctorScan(board, now = Date.now()) {
   const items = Array.isArray(board.items) ? board.items : [];
