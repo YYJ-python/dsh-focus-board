@@ -2010,6 +2010,15 @@ function scanInstalledPlugins() {
  */
 const DOCTOR_DEDUP_MS = 3 * 86400000;
 const DOCTOR_TITLE_PREFIX = '自检：';
+
+/**
+ * f-711：这条是「自检/doctor 自己开的条目」吗？—— 判定只写一份，别到处复制条件。
+ * 为什么重要：自检条目常常在标题里带「部署/迁移/上线」字样（因为它在检查那些动作），
+ * 于是会被「高风险」正则误算进分母，把覆盖率指标长期压红（实测 52 条里 19 条是自检）。
+ */
+function isSelfCheckItem(item) {
+  return String((item && item.source) || '') === 'doctor' || textOf(item && item.title).startsWith(DOCTOR_TITLE_PREFIX);
+}
 const DOCTOR_MAX_PER_KIND = 5;
 // f-686：`DOCTOR_MAX_PER_KIND` 是**每个判据类别**各 5 条，类别一多就会一轮灌进来十几条模板活
 // （实测 03:58 一轮补了 13 条「自检：…」，车道从可推进 0 跳到 14，每条都是「核一下/补一句」）。
@@ -2145,19 +2154,25 @@ function qualitySnapshot(board, now = Date.now()) {
         item.status === 'done' &&
         (HIGH_RISK_GRANTS.has(textOf(item.grantCategory)) || HIGH_RISK_TEXT.test(textOf(item.title))),
     );
+    // f-711：**自检条目不算高风险动作** —— 它们的标题里常带「部署/迁移/上线」（因为检查的就是这些），
+    // 被正则命中后一直充在分母里，把覆盖率长期压红（实测全量 52 = 自检 19 + 真实 33）。
+    const riskyReal = riskyAll.filter((item) => !isSelfCheckItem(item));
+    const excludedSelf = riskyAll.length - riskyReal.length;
     if (!riskyAll.length) add('safe', '不怕犯错', 'no-data', '没有高风险收尾条目');
+    else if (!riskyReal.length) add('safe', '不怕犯错', 'no-data', `只有自检条目被认成高风险（${excludedSelf} 条），没有真实的高风险收尾动作`);
     else {
-      const recent = riskyAll.filter((item) => Number(item.updatedAt || 0) >= now - RECENT_MS);
-      const scope = recent.length >= 10 ? recent : riskyAll;
+      const recent = riskyReal.filter((item) => Number(item.updatedAt || 0) >= now - RECENT_MS);
+      const scope = recent.length >= 10 ? recent : riskyReal;
       const scopeName = scope === recent ? '近 7 天' : '全场（近 7 天样本不足 10）';
       const covered = scope.filter((item) => textOf(item.rollback)).length;
-      const debt = riskyAll.filter((item) => !textOf(item.rollback)).length;
+      const debt = riskyReal.filter((item) => !textOf(item.rollback)).length;
       const rate = covered / scope.length;
       add(
         'safe',
         '不怕犯错',
         rate >= 0.8 ? 'ok' : 'gap',
-        `${scopeName} rollback 覆盖 ${covered}/${scope.length}（${Math.round(rate * 100)}%，下限 80%）· 存量债 ${debt}/${riskyAll.length}`,
+        `${scopeName} rollback 覆盖 ${covered}/${scope.length}（${Math.round(rate * 100)}%，下限 80%）· 真实缺 rollback ${debt}/${riskyReal.length}` +
+          (excludedSelf ? ` · 已排除自检条目 ${excludedSelf} 条` : ''),
       );
     }
   }
@@ -2386,7 +2401,7 @@ function doctorScan(board, now = Date.now()) {
     if (textOf(item.rollback)) continue;
     // 自检条目本身不是生产动作：它们的标题里常带「上线/迁移/发版」（抄的是被抓的那条），
     // 不排除会永远在「补 rollback」上打转（2026-11-07 实测 f-428/f-440/f-443 连成一条链）。
-    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
+    if (isSelfCheckItem(item)) continue;
     if (now - Number(item.updatedAt || 0) > 14 * 86400000) continue;
     // 只认「显式高风险」：grantCategory 命中，或标题里就写了部署/迁移/上线/合并/发版。
     // 不拿 conclusion 正文匹配 —— 那会把「结论文里提了一句部署」的普通条目也当成高风险（实测会刷出 f-370 这类）。
@@ -2412,7 +2427,7 @@ function doctorScan(board, now = Date.now()) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
     // f-487：自检条目不是生产动作，它的「产物」就是它对主体条目做了什么（改动/结论/回填）。
     // 不排除会变成「给自检条目补 artifact → 又生成自检条目」的套娃链（实测 24 条未收尾里约 20 条）。
-    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
+    if (isSelfCheckItem(item)) continue;
     if ((Array.isArray(item.artifacts) && item.artifacts.length > 0) || textOf(item.artifact)) continue;
     if (now - Number(item.updatedAt || 0) > 7 * 86400000) continue;
     // f-380：结论里带了 commit / 文件 / 明确「无需产物」的，算有证据，不再开自检条目。
@@ -2432,7 +2447,7 @@ function doctorScan(board, now = Date.now()) {
     if (item.status !== 'done' || item.lane !== 'auto') continue;
     // f-487：同 done-no-artifact —— 自检条目的 plan 是「怎么去验」，不是「还没干完的活」，
     // 不该反过来给它自己再开一条「把 plan 收干净」的条目。
-    if (String(item.source || '') === 'doctor' || textOf(item.title).startsWith(DOCTOR_TITLE_PREFIX)) continue;
+    if (isSelfCheckItem(item)) continue;
     const plan = Array.isArray(item.plan) ? item.plan : [];
     const open = plan.filter((step) => step && (step.state === 'todo' || step.state === 'doing'));
     if (!open.length) continue;

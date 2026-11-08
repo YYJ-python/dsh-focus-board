@@ -130,6 +130,27 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
   ok(trace.state === 'ok', '近 7 天都带产物 → 留痕判 ok（不被 30 天前的老账拖红）', trace.detail);
   ok(/存量债 1\/21/.test(trace.detail), '存量债照样报出来（1/21）', trace.detail);
 }
+// ⑤ f-711：自检条目不算高风险动作 —— 别让它们充在分母里把覆盖率压红
+{
+  const DAY = 24 * 3600 * 1000;
+  const board = {
+    items: [
+      // 真实高风险、有 rollback
+      { id: 'f-a', title: '部署到生产并回读', status: 'done', artifacts: ['x'], rollback: 'git revert abc', updatedAt: NOW - DAY },
+      // 真实高风险、没有 rollback
+      { id: 'f-b', title: '生产库写迁移', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY },
+      // 自检条目：标题里带「部署/迁移」，但它本身不是高风险动作（不该进分母）
+      { id: 'f-c', title: '自检：f-x「部署窗口」已收尾', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY },
+      { id: 'f-d', title: '自检：f-y「迁移」是高风', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY },
+    ],
+    lessons: [], actions: [], sched: {},
+  };
+  const snap = __q(board, NOW);
+  const safe = snap.find((row) => row.id === 'safe');
+  ok(safe.state === 'gap', '真实高风险 1 缺 rollback / 2 → 仍判 gap（不被自检条目稀释成通过）', safe.detail);
+  ok(/真实缺 rollback 1\/2/.test(safe.detail), '分母只剩真实高风险（2 条）', safe.detail);
+  ok(/已排除自检条目 2 条/.test(safe.detail), 'detail 写明排除了几条自检条目', safe.detail);
+}
 console.log(`\n${pass} passed`);
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });
