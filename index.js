@@ -13354,6 +13354,9 @@ function schedCfg(board) {
     restoreProbeAt: Number(raw.restoreProbeAt || 0),
     restoreProbe: raw.restoreProbe && typeof raw.restoreProbe === 'object' ? raw.restoreProbe : null,
     laneWakeAt: Number(raw.laneWakeAt || 0),
+    // f-709：defer 去重键/时间（同族白名单 —— 不进来就会被旧快照抹掉，于是又变成每 tick 一条）
+    laneDeferKey: textOf(raw.laneDeferKey),
+    laneDeferredAt: Number(raw.laneDeferredAt || 0),
     // f-687：doctor 的七品质结果也是「tick 写的度量」—— 不在这份白名单里，一次快照重建 /
     // POST /sched 就把它抹掉，报告于是永远看到「尝试过但没结果」（03:57 实测 qualityAt 缺失）。
     doctorErr: textOf(raw.doctorErr),
@@ -13411,6 +13414,8 @@ function mergeSchedFromDisk(local) {
     restoreProbe: local.restoreProbe && typeof local.restoreProbe === 'object' ? local.restoreProbe : null,
     // f-671：补给通道的「到点才补」时刻（同族白名单坑 —— 不进来就被 tick 旧快照抹掉）
     laneWakeAt: Number(local.laneWakeAt || 0),
+    laneDeferKey: textOf(local.laneDeferKey),
+    laneDeferredAt: Number(local.laneDeferredAt || 0),
     // f-687：doctor 度量（同族白名单坑第 8 次 —— doctorAt/doctorTriedAt 早就在保护名单里，
     // 唯独结果本身 quality/qualityAt/doctorErr 没有，于是「心跳在、结果永远缺」）。
     doctorErr: textOf(local.doctorErr),
@@ -14492,9 +14497,14 @@ function refillLaneIfStalled(board, now = Date.now()) {
       laneWakeAt: wakeAt,
       laneWakeAtAt: now,
     };
-    // f-704：wake 重算后可能每次 tick 都变（候选集合在动），但日志不能每 10 秒刷一条 ——
-    // 只在「时刻变了」或「距上次记录满 1 小时」时写，既留痕又不吃动作环。
-    if (wakeAt !== prevWake || now - Number(sched.laneDeferredAt || 0) >= LANE_STALL_LOG_MS) {
+    // f-704：wake 重算后可能每次 tick 都变（候选集合在动），但日志不能每 10 秒刷一条。
+    // f-709：只比 wakeAt 还不够 —— 实测 6 分钟 4 条 f-636（门都是 08:40），因为候选集合抖动
+    // 让 wakeAt 变了。真正该去重的是「同一个目标 + 同一个门」这个事实（deferKey）。
+    const deferKey = `${first ? textOf(first.it.id) : ''}@${first && first.gate ? Math.round(first.gate.dueAt) : 0}`;
+    const deferLogged = deferKey === textOf(sched.laneDeferKey)
+      && now - Number(sched.laneDeferredAt || 0) < LANE_STALL_LOG_MS;
+    if (!deferLogged) {
+      board.sched.laneDeferKey = deferKey;
       board.sched.laneDeferredAt = now;
       logAction(board, 'scheduler', 'lane-fill-deferred', {
         for: first ? textOf(first.it.id) : '',
@@ -14503,7 +14513,8 @@ function refillLaneIfStalled(board, now = Date.now()) {
         wakeAtNext: wakeAt ? new Date(wakeAt).toLocaleTimeString('zh-CN', { hour12: false }) : '',
       });
     }
-    saveBoard(board);
+    // 没记新东西就别整份重写账本（3.7MB / 次，10 秒一跳）。
+    if (!deferLogged || wakeAt !== prevWake) saveBoard(board);
     return;
   }
   if (now - Number(sched.laneFillAt || 0) < FILL_INTERVAL_MS) return;
