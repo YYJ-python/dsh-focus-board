@@ -155,11 +155,21 @@ if (CHECK) {
   const syntax = spawnSync(process.execPath, ['--check', indexFile], { encoding: 'utf8', timeout: 60000 });
   step(syntax.status === 0, 'index.js 语法检查', (syntax.stderr || '').slice(0, 200));
   // machine-readonly（f-617）：机机页只读 —— 每次重载都顺手确认没长回「给人类派活」的按钮。
-  for (const t of ['native-prompt', 'injection-size', 'machine-prompt', 'machine-readonly']) {
+  // item-refs（f-785）：注释里引用的 f-N 要么在账本里且同题、要么是淘汰的历史号 ——
+  // 这条只有对着真账本才判得准，所以放这里跑（每次重载一次，成本 <1s）。
+  for (const t of ['native-prompt', 'injection-size', 'machine-prompt', 'machine-readonly', 'item-refs']) {
     const testFile = path.join(here, '..', 'test', `${t}.mjs`);
     if (!fs.existsSync(testFile)) continue;
     const run = spawnSync(process.execPath, [testFile], { encoding: 'utf8', timeout: 180000 });
     step(run.status === 0, `测试 test/${t}.mjs`, run.status === 0 ? '通过' : String(run.stderr || run.stdout || '').slice(0, 200));
+  }
+  // 引用对账（f-785）：真扫本仓 index.js / client.js / docs，引用的 f-N 要么在账本里且同题、
+  // 要么是已淘汰的历史号。单测只验判据逻辑，这一步才验「此刻这棵树里有没有错号」。
+  const refsFile = path.join(here, 'check-item-refs.mjs');
+  if (fs.existsSync(refsFile)) {
+    const refsRun = spawnSync(process.execPath, [refsFile], { encoding: 'utf8', timeout: 120000 });
+    const firstLine = String(refsRun.stdout || refsRun.stderr || '').trim().split('\n')[0] || '';
+    step(refsRun.status === 0, '引用对账 check-item-refs', firstLine.slice(0, 200));
   }
 }
 
