@@ -5115,11 +5115,73 @@ function recordCorrection(board, item, nextConclusion, now = Date.now()) {
 function closeAction(board, args, now) {
   const item = findItem(board, args.id);
   if (!item) return { ok: false, text: `找不到条目 ${textOf(args.id) || '（空）'}。` };
-  item.status = 'done';
+  // f-748：人提的条目收尾，必须写清「人怎么验」。
+  // 2026-11-08 望月：他从「已收尾」点『去对话』回到**提问那条会话**，那里只有一句「下一步我会做」，
+  // 而结论（SQL/审计号）写在干活那条会话里 —— 人对着干不了。要求两件事同时成立：
+  //   ① 结论里有「做完了」的明确特征（本来就是 conclusion 的职责，这里不重复校验）；
+  //   ② 有一段「怎么验：打开 <界面> → 看 <哪一列> 应为 <期望值>」，或给了 verify.checklist。
+  // 只卡 origin==='human'：机机条目没人会去点「去对话」，别让车道全卡住。
   const conclusion = textOf(args.conclusion) || textOf(args.note);
+  const guideText = `${conclusion}\n${textOf(args.note)}`;
+  const checklist = Array.isArray(args.checklist) ? args.checklist.filter((row) => textOf(row)) : [];
+  const itemVerifyMode = typeof item.verify === 'string' ? item.verify : textOf(item.verify && item.verify.mode);
+  const itemChecklist = Array.isArray(item.verify && item.verify.checklist) ? item.verify.checklist : [];
+  const hasGuide =
+    /(怎么验|人怎么验|如何验证|验证步骤|在哪看|哪里能看|怎么自己看|人看哪)/.test(guideText) ||
+    checklist.length > 0 ||
+    itemVerifyMode === 'human' ||
+    itemChecklist.length > 0;
+  if (textOf(item.origin) === 'human' && !hasGuide) {
+    return {
+      ok: false,
+      id: item.id,
+      text:
+        `${item.id} 是人提的，收尾还差「人怎么验」—— 结论里补一段：\n` +
+        `『怎么验：打开 <界面/URL> → 看 <哪一列/哪个数> 应为 <期望值>』\n` +
+        `（或传 verify:'human' + checklist:['…','…']）。\n` +
+        `为什么卡这一步：人是从「已收尾」点『去对话』回到**提问那条会话**的，那里没有干活会话里的 SQL 与审计号；` +
+        `没有这一句，人只能回来问「到底收没收尾」。`,
+    };
+  }
+  // f-748 第二刀：把下一阶段工作移交出去，必须在结论里点名**接收的那条焦点编号**。
+  // 2026-11-08 望月：「如果收尾是把下一阶段转移了，那下阶段工作的编号是什么也要指出来」——
+  // 否则人看到「残留：财务预测需重跑」却不知道该跟哪一条，等于把线头扔了。
+  // 判据：结论出现移交语义 → 必须有一个真实存在且未收尾的 f-N；写「无需移交」可放行（避免硬凑）。
+  const handoffRe = /(下一步|接棒|转交|移交|留给|后续|下一阶段|交接|接着做|残留|留待|待办|还没做|未完成)/;
+  const noHandoff = /(无需移交|无移交|没有移交)/.test(guideText);
+  if (textOf(item.origin) === 'human' && handoffRe.test(guideText) && !noHandoff) {
+    const named = Array.from(guideText.matchAll(/\bf-(\d{1,5})\b/g)).map((row) => `f-${row[1]}`);
+    const live = named.filter((id) => {
+      const target = (Array.isArray(board.items) ? board.items : []).find((row) => row.id === id);
+      return target && OPEN_STATUSES.has(target.status) && target.id !== item.id;
+    });
+    if (!live.length) {
+      return {
+        ok: false,
+        id: item.id,
+        text:
+          `${item.id} 的结论里写了「下一步 / 接棒 / 后续 / 有残留」，但没点名接收它的焦点编号。\n` +
+          `要么补上真实存在且未收尾的编号（如『下一步：f-742 继续冲刷财务预测』），` +
+          `要么明确写『无需移交』。\n` +
+          `为什么卡这一步：编号是人和机器之间唯一不会走样的指针 —— 只写「残留：财务预测需重跑」，` +
+          `人得自己翻账本找那条，多半就不找了。`,
+      };
+    }
+  }
+  item.status = 'done';
   if (conclusion) {
     recordCorrection(board, item, conclusion, now);
     item.conclusion = conclusion.slice(0, 800);
+  }
+  // f-748：close 收 verify / checklist —— 以前只有 updateAction 收，close 传进来会被静默丢掉
+  // （和 f-404 的 plan 同一个坑）。
+  if (args.verify !== undefined || checklist.length) {
+    const base = item.verify && typeof item.verify === 'object' ? item.verify : {};
+    item.verify = {
+      ...base,
+      ...(args.verify !== undefined ? { mode: textOf(args.verify) || 'machine' } : {}),
+      ...(checklist.length ? { checklist: checklist.map((row) => textOf(row)).slice(0, 6) } : {}),
+    };
   }
   item.next = '';
   const artifact = textOf(args.artifact);
