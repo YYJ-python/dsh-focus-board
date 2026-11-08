@@ -194,6 +194,30 @@ const byId = (snap, id) => snap.find((row) => row.id === id) || {};
   ok(/兑现 \$\{quality\.length - noData\.length\}\/\$\{quality\.length\}/.test(report), '报告按「兑现 X/Y」措辞（不再一律「全部兑现」）');
   ok(/没证据 ≠ 达标/.test(report), '报告显式说明「没证据 ≠ 达标」');
 }
+// ⑧ f-766：改口判据只看近 7 天，7 天以前的记存量债（不回填、不判红）
+{
+  const DAY = 24 * 3600 * 1000;
+  const legacy = {
+    items: [{ id: 'f-old', title: '老条目', status: 'done', artifacts: ['x'], updatedAt: NOW - 30 * DAY }],
+    lessons: [{ id: 'l-1', title: '一条经验', createdAt: NOW - 1000, updatedAt: NOW }],
+    actions: [{ type: 'conclusion-corrected', itemId: 'f-old', at: NOW - 30 * DAY }],
+    choiceLog: [], sched: {},
+  };
+  const oldSnap = __q(legacy, NOW).find((row) => row.id === 'self-correct');
+  ok(oldSnap.state === 'no-data', '只有 7 天前的改口 → no-data（不拿老账判红）', oldSnap.detail);
+  ok(/存量债 1\/1/.test(oldSnap.detail), 'detail 把存量债单列出来', oldSnap.detail);
+  ok(/不回填/.test(oldSnap.detail), 'detail 明写不回填（不事后编造第三样）', oldSnap.detail);
+
+  const recent = {
+    items: [{ id: 'f-new', title: '新条目', status: 'done', artifacts: ['x'], updatedAt: NOW - DAY }],
+    lessons: [{ id: 'l-1', title: '一条经验', createdAt: NOW - 1000, updatedAt: NOW }],
+    actions: [{ type: 'conclusion-corrected', itemId: 'f-new', at: NOW - DAY }],
+    choiceLog: [], sched: {},
+  };
+  const newSnap = __q(recent, NOW).find((row) => row.id === 'self-correct');
+  ok(newSnap.state === 'gap', '近 7 天改口缺第三样 → 仍判 gap', newSnap.detail);
+  ok(/近 7 天改口 1 条、缺第三样 1 条/.test(newSnap.detail), 'detail 给出近 7 天的分子分母', newSnap.detail);
+}
 console.log(`\n${pass} passed`);
 fs.rmSync(tmp, { recursive: true, force: true });
 fs.rmSync(home, { recursive: true, force: true });

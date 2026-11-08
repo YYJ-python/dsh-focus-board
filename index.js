@@ -2312,28 +2312,50 @@ function qualitySnapshot(board, now = Date.now()) {
   }
 
   // 6 知错就改：改过口的条目都得写「同类还有没有」
+  // f-766：判据要量的是「改口那一刻的三样」，不是「条目最后被谁碰过」——
+  // 用 updatedAt 当年龄会把 11-05 的改口算成今天（实测 f-61 的 updatedAt 是 11-08 03:57，
+  // 而它的改口在 11-05）。所以年龄取「改口事件本身」的时间，7 天以前的记存量债、不回填。
   {
-    const correctedIds = new Set(
-      (Array.isArray(board.actions) ? board.actions : [])
-        .filter((act) => act && textOf(act.type) === 'conclusion-corrected')
-        .map((act) => textOf(act.itemId)),
-    );
+    const correctedAtOf = (item) => {
+      const fromActions = (Array.isArray(board.actions) ? board.actions : [])
+        .filter((act) => act && textOf(act.type) === 'conclusion-corrected' && textOf(act.itemId) === textOf(item.id))
+        .map((act) => Number(act.at || 0));
+      const fromNotes = (Array.isArray(item.notes) ? item.notes : [])
+        .filter((note) => /^改口留痕：/.test(textOf(note && note.text)))
+        .map((note) => Number((note && note.at) || 0));
+      return Math.max(0, ...fromActions, ...fromNotes);
+    };
     const corrected = items.filter(
       (item) =>
         item &&
-        (correctedIds.has(textOf(item.id)) ||
+        (correctedAtOf(item) > 0 ||
           (Array.isArray(item.notes) && item.notes.some((note) => /^改口留痕：/.test(textOf(note && note.text))))),
     );
+    const RECENT_MS = 7 * 24 * 60 * 60 * 1000;
+    const lacksThird = (item) => {
+      const says = (Array.isArray(item.notes) ? item.notes : []).filter(
+        (note) => !textOf(note && note.text).startsWith('（还差第三样：'),
+      );
+      const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
+      return !['同类', '举一反三', '还有几处', '无需沉淀'].some((word) => blob.includes(word));
+    };
+    const recentCorrected = corrected.filter((item) => correctedAtOf(item) >= now - RECENT_MS);
+    const legacyCorrected = corrected.filter((item) => correctedAtOf(item) < now - RECENT_MS);
+    const recentMissing = recentCorrected.filter(lacksThird).length;
+    const legacyMissing = legacyCorrected.filter(lacksThird).length;
+    const debtText = legacyCorrected.length
+      ? ` · 存量债 ${legacyMissing}/${legacyCorrected.length}（7 天以前的改口，口径上线前写的，不回填）`
+      : '';
     if (!corrected.length) add('self-correct', '知错就改', 'no-data', '还没有改口记录');
-    else {
-      const half = corrected.filter((item) => {
-        const says = (Array.isArray(item.notes) ? item.notes : []).filter(
-          (note) => !textOf(note && note.text).startsWith('（还差第三样：'),
-        );
-        const blob = `${says.map((note) => textOf(note && note.text)).join(' ')} ${textOf(item.conclusion)} ${textOf(item.next)}`;
-        return !['同类', '举一反三', '还有几处', '无需沉淀'].some((word) => blob.includes(word));
-      });
-      add('self-correct', '知错就改', half.length === 0 ? 'ok' : 'gap', `改口 ${corrected.length} 条，缺第三样 ${half.length} 条`);
+    else if (!recentCorrected.length) {
+      add('self-correct', '知错就改', 'no-data', `近 7 天没有改口记录${debtText}`);
+    } else {
+      add(
+        'self-correct',
+        '知错就改',
+        recentMissing === 0 ? 'ok' : 'gap',
+        `近 7 天改口 ${recentCorrected.length} 条、缺第三样 ${recentMissing} 条${debtText}`,
+      );
     }
   }
 
