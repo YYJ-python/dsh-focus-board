@@ -1009,13 +1009,24 @@ function main() {
       }
       // f-769：与「方向宿主忙」并列给出「同会话在途」的两个数字 —— 空转 48% 里一半是这种情况，
       // 得能一眼分清到底被哪道闸拦住的。
+      // f-774：外加「本 tick 评估几条」—— 零跳过时也能看出闸跑没跑到（f-703 的老坑）。
       const inflightSkipped = Number(bs.sessionInflightSkipped || 0);
       const inflightSeen = Number(bs.sessionInflightSeen || 0);
       const inflightSeenAt = Number(bs.sessionInflightSeenAt || 0);
-      if (inflightSkipped || inflightSeen) {
-        const when = inflightSeenAt ? `（最近 ${new Date(inflightSeenAt).toLocaleTimeString('zh-CN', { hour12: false })}）` : '';
+      const inflightChecked = Number(bs.sessionInflightChecked || 0);
+      const inflightCheckedAt = Number(bs.sessionInflightCheckedAt || 0);
+      if (inflightChecked || inflightSkipped || inflightSeen) {
+        const stamp = inflightCheckedAt || inflightSeenAt;
+        const when = stamp ? `（最近 ${new Date(stamp).toLocaleTimeString('zh-CN', { hour12: false })}）` : '';
         lines.push(
-          `同会话在途：累计跳过 ${inflightSkipped} 条 · 最近认出 ${inflightSeen} 个会话${when} —— 判据是「该条目 autoSentAt 在 30 分钟内且代次未前进」或「同会话另一条刚派过」`,
+          `同会话在途：最近一轮评估 ${inflightChecked} 条 · 累计跳过 ${inflightSkipped} 条 · 最近认出 ${inflightSeen} 个会话${when}` +
+            ' —— 评估 0 条＝本轮没有带会话的候选，跳过 0 条＝评估过但都不在途',
+        );
+      } else if (machine.filter((it) => ['open', 'doing'].includes(String(it.status || ''))).length > 0) {
+        // 用本函数作用域里的 machine 自己数（advanceable 只在上面那个块里可见）。
+        const adv = machine.filter((it) => ['open', 'doing'].includes(String(it.status || ''))).length;
+        lines.push(
+          `同会话在途：闸没跑到 —— 可推进 ${adv} 条但没有一条带 sessionId（看会话待创建那几行，或闸被更早的 continue 拦住了）`,
         );
       }
     }

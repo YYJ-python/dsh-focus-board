@@ -15420,6 +15420,7 @@ function schedTick(now = Date.now()) {
   // f-769：同会话在途闸的计数与常量（判据只用账本事实：autoSentAt 窗口 + generation 未前进）。
   const SESSION_INFLIGHT_MS = 30 * 60 * 1000;
   let skippedSessionInflight = 0;
+  let sessionInflightChecked = 0;
   const sessionInflightSeen = new Set();
   const allItemsForInflight = Array.isArray(board.items) ? board.items : [];
   const runs = { ...cfg.runs };
@@ -15948,6 +15949,8 @@ function schedTick(now = Date.now()) {
     {
       const sidNow = textOf(item.sessionId) || textOf(item.sendSessionId);
       if (sidNow) {
+        // f-774：先记「评估过」——否则「闸没跑到」与「闸跑了但没对象」在面板上一样（f-703 的老坑）。
+        sessionInflightChecked += 1;
         const whyInflight = sessionInflightReason({
           itemId: item.id,
           sessionId: sidNow,
@@ -16079,6 +16082,12 @@ function schedTick(now = Date.now()) {
     if (sessionInflightSeen.size) {
       board.sched.sessionInflightSeen = sessionInflightSeen.size;
       board.sched.sessionInflightSeenAt = now;
+      machineDirty = true;
+    }
+    // f-774：本 tick 评估了几条带会话的候选 —— 让「零跳过」可解释。
+    if (sessionInflightChecked) {
+      board.sched.sessionInflightChecked = sessionInflightChecked;
+      board.sched.sessionInflightCheckedAt = now;
       machineDirty = true;
     }
   }
