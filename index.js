@@ -2162,8 +2162,13 @@ function qualitySnapshot(board, now = Date.now()) {
   const out = [];
   const add = (id, name, state, detail) => out.push({ id, name, state, detail });
 
-  // 1 懂人类：同类题按题类计票，且已有类达到「≥3 票」才算判据活着
+  // 1 懂人类：同类题按题类计票（≥3 票）**且**「改口径只改一处」成立
   {
+    // f-746：四条守则摘要的唯一出处是插件自带的 `docs/守则-摘要.md`（不是人的 outline.md）。
+    // 这里把它当懂人类的子判据：「改口径只改一处」只有在摘要真有出处时才算成立。
+    const missingRules = compactRuleLines()
+      .filter((line) => /⚠/.test(line))
+      .map((line) => line.slice(0, 2));
     const log = Array.isArray(board.choiceLog) ? board.choiceLog : [];
     // f-731：老记录里没有 choiceClass，但 `choiceClassOfEntry` 能按 itemId 回算 ——
     // 以前探针直接按 row.choiceClass 过滤，把 3 条老记录全丢了，于是永远 no-data。
@@ -2172,7 +2177,14 @@ function qualitySnapshot(board, now = Date.now()) {
       .map((row) => ({ row, cls: choiceClassOfEntry(board, row) }))
       .filter((entry) => textOf(entry.cls));
     const recentAuto = log.filter((row) => row && row.auto === true && now - Number(row.at || 0) <= 86400000);
-    if (!log.length) add('know-human', '懂人类', 'no-data', 'choiceLog 还是空的（没有同类选择题样本）');
+    if (missingRules.length) {
+      add(
+        'know-human',
+        '懂人类',
+        'gap',
+        `注入摘要里有 ${missingRules.length} 条守则在 outline.md 找不到出处：${missingRules.join('、')}（违反「改口径只改一处」）`,
+      );
+    } else if (!log.length) add('know-human', '懂人类', 'no-data', 'choiceLog 还是空的（没有同类选择题样本）');
     else if (!withClass.length) add('know-human', '懂人类', 'no-data', `${log.length} 条记录回算不出题类（题目已被删/无 itemId）`);
     else {
       const tally = new Map();
@@ -5859,6 +5871,49 @@ function driftNoteOf(outline) {
   return `\n[大纲漂移] ${parts.join('；')}。改大纲请走 focus action=outline sub=append 或面板「追加一句」。`;
 }
 
+/**
+ * f-746：四条守则摘要的**唯一出处** = `docs/守则-摘要.md`（插件自带，不改人的 outline.md）。
+ * 以前这四句硬编码在 creedBlock 里，而抬头写着「全文见 outline.md」—— 实测那四条根本不在 outline 里，
+ * 于是「改口径只改一处」永远不成立。现在：正文只在文档里，代码只留 ①②③④ 的顺序。
+ * 文档缺失/缺条 → 打出 ⚠ 行，让漂移立刻可见，而不是拿旧文案顶上。
+ */
+function compactRuleLines() {
+  const order = ['①', '②', '③', '④'];
+  // 从模块目录向上找 `docs/守则-摘要.md`：生产时 index.js 在插件根（一层命中），
+  // 单测把 index.js 复制到 test/.tmp/（两层）也照样能读到，不用每个测试各自拼路径。
+  let docPath = '';
+  try {
+    let dir = path.dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 4 && dir; i += 1) {
+      const candidate = path.join(dir, 'docs', '守则-摘要.md');
+      if (fs.existsSync(candidate)) {
+        docPath = candidate;
+        break;
+      }
+      const up = path.dirname(dir);
+      if (up === dir) break;
+      dir = up;
+    }
+  } catch {
+    docPath = '';
+  }
+  let raw = '';
+  try {
+    if (docPath) raw = fs.readFileSync(docPath, 'utf8');
+  } catch {
+    raw = '';
+  }
+  const byMark = new Map();
+  const lines = String(raw || '').split(String.fromCharCode(10));
+  for (const line of lines) {
+    const text = line.trim();
+    for (const mark of order) {
+      if (text.startsWith(mark)) byMark.set(mark, text);
+    }
+  }
+  return order.map((mark) => byMark.get(mark) || `${mark} ⚠ 缺守则摘要（看 docs/守则-摘要.md，别在代码里写死）`);
+}
+
 /** 灵魂段：贴进每一份机器提示词的开头，让它们真的驱动判断，而不是留在面板里。 */
 function creedBlock(sections, opts = {}) {
   const entries = sections || outlineSectionEntries();
@@ -5870,7 +5925,8 @@ function creedBlock(sections, opts = {}) {
   const all = [];
   for (const entry of [
     ...entries.creed.map((row) => ({ name: row.name, line: row.line, judge: row.judge })),
-    ...entries.maxims.map((row) => ({ name: row.name, line: row.line, judge: '' })),
+    // 格言条目的正文在 body 里（不是 line）；漏掉它会让 compact 守则只剩名字、没有正文。
+    ...entries.maxims.map((row) => ({ name: row.name, line: row.line || row.body, judge: '' })),
   ]) {
     const key = outlineNameKey(entry.name);
     if (!key || seen.has(key)) continue;
@@ -5890,11 +5946,8 @@ function creedBlock(sections, opts = {}) {
   // 一轮、每条都带一遍，成本高而边际收益低；但授权现状与「机不找人」必须每轮可见。
   if (opts && opts.compact) {
     return [
-      `【焦点台守则（共 ${all.length} 条，全文见 ~/.dsh/focus-board/outline.md）】本轮只需守这几条：`,
-      '① 机不找人：不请示、不建选择题、不把「等人回话」当推进条件；',
-      '② 不猜凭据值、不回显密钥、不把密钥写进任何文件；',
-      '③ 写操作走有审计的通道；生产库写 / push·tag / 花钱按授权台账，能绕就绕；',
-      '④ 交付必须带证据（文件:行 / 命令输出 / SQL 结果）；同一个坑第二次出现要沉淀成机制。',
+      `【焦点台守则（共 ${all.length} 条 · 四条摘要的正文见 plugins/dsh-focus-board/docs/守则-摘要.md）】本轮只需守这几条：`,
+      ...compactRuleLines(),
       ...auth,
     ].join('\n');
   }
