@@ -838,12 +838,37 @@ function main() {
       for (const item of summary.values()) {
         for (const kind of item.kindRows.keys()) flat.push({ id: item.id, kind, count: item.countOf(kind) });
       }
-      const top = flat
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 3)
-        .map((row) => `${row.id}(${row.kind})×${row.count}`);
+      // f-753：明细行也要按「在办 / 历史」拆 —— f-668 只拆了 Top 行，于是同一份报告里
+      // Top 说「f-742×4、f-739×1」，明细却列着 f-736/f-735/f-732（实测三条全是 done）。
+      // 判据用条目**当前** status，与 Top 行同一个 isRunning。
+      const statusOf = new Map(items.map((it) => [String(it.id), String(it.status || '')]));
+      const isLiveId = (id) => ['open', 'doing'].includes(statusOf.get(String(id)) || '');
+      // 同一个条目可能在不同轮次落进不同 kind —— 按 id 合并一次，别让 f-742 占掉两个名额。
+      const byId = new Map();
+      for (const row of flat) {
+        const cur = byId.get(row.id) || { id: row.id, count: 0, kinds: new Map() };
+        cur.count += row.count;
+        cur.kinds.set(row.kind, (cur.kinds.get(row.kind) || 0) + row.count);
+        byId.set(row.id, cur);
+      }
+      const merged = [...byId.values()].map((row) => ({
+        ...row,
+        kindText: [...row.kinds.entries()].sort((a, b) => b[1] - a[1]).map(([k, n]) => (row.kinds.size > 1 ? `${k}×${n}` : k)).join('/'),
+      }));
+      const liveRows = merged.filter((row) => isLiveId(row.id)).sort((a, b) => b.count - a.count);
+      const historyRows = merged.filter((row) => !isLiveId(row.id)).sort((a, b) => b.count - a.count);
+      const fmtRows = (rows) => rows.slice(0, 3).map((row) => `${row.id}(${row.kindText})×${row.count}`).join('、');
       const lastAt = recent[recent.length - 1] && Number(recent[recent.length - 1].at || 0);
-      lines.push(`空转明细 最近 ${recent.length} 条里前 3：${top.join('、')}${lastAt ? `（最近 ${fmtAgo(lastAt)}）` : ''}`);
+      const ago = lastAt ? `（最近 ${fmtAgo(lastAt)}）` : '';
+      const parts = [];
+      parts.push(liveRows.length ? `空转明细·在办：${fmtRows(liveRows)}` : '空转明细·在办：当前没有在办条目在记空转');
+      if (historyRows.length) {
+        const closedIds = new Set(historyRows.map((row) => String(row.id)));
+        parts.push(
+          `空转明细·历史样本：${closedIds.size} 个条目已收尾/已停，近 3 条是 ${fmtRows(historyRows)}（均已收尾，不构成当前节奏）`,
+        );
+      }
+      lines.push(`最近 ${recent.length} 条样本 —— ${parts.join('；')}${ago}`);
     }
   }
   const skippedNote = staleSkipped ? `；另有 ${staleSkipped} 条已收尾/已停，不计` : '';
