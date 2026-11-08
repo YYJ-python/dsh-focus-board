@@ -69,9 +69,9 @@ ok(bare.includes('收口（本轮结束前必须做到，三选一）'), '极简
 // f-263：机机每一轮都用紧凑守则（不再首轮铺信条全文）—— 全文在 outline.md 与 `focus brief`。
 const first = __machinePrompt({ ...item, rounds: 0 });
 ok(!first.includes('【焦点台信条（共'), '首轮也不再铺信条全文');
-ok(first.includes('【焦点台守则（共 15 条，全文见 ~/.dsh/focus-board/outline.md）】'), '首轮就是紧凑守则');
+ok(first.includes('【焦点台守则（共') && first.includes('· 四条摘要的正文见'), '首轮就是紧凑守则');
 const later = __machinePrompt({ ...item, rounds: 3 });
-ok(later.includes('【焦点台守则（共 15 条，全文见 ~/.dsh/focus-board/outline.md）】'), '第 2 轮起同样用紧凑守则');
+ok(later.includes('【焦点台守则（共') && later.includes('· 四条摘要的正文见'), '第 2 轮起同样用紧凑守则');
 ok(later.includes('机不找人') && later.includes('不猜凭据值'), '紧凑版保留「机不找人 / 不猜凭据」');
 ok(later.includes('生产库写 / push·tag / 花钱 仍然只按授权台账走'), '紧凑版保留授权现状');
 ok(Math.abs(first.length - later.length) < 200, `首轮与后续轮一样长（${first.length} / ${later.length}）`);
