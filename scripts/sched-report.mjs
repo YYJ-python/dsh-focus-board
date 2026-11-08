@@ -22,6 +22,8 @@ import { codeFreshness, freshnessLine } from './freshness.mjs';
 import { classifyRecovery } from './blocked-audit.mjs';
 // f-698：派发归属只算一份（写方 index.js，读方本报告），别在报告里再写一遍聚合（l-702）。
 import { dispatchAttributionWithinHour, dispatchAttributionLine } from './dispatch-attribution.mjs';
+// f-730：「是不是机机车厢」的唯一口径（见该文件头注释：不拿 stall.owner 兜底）。
+import { isMachineLane } from './machine-lane.mjs';
 
 const args = process.argv.slice(2);
 const wantJson = args.includes('--json');
@@ -155,7 +157,7 @@ export function effectiveRate(board, waste) {
     else buckets.missing += row.total;
   }
   const advanceable = items.filter(
-    (it) => it && it.lane === 'auto' && (it.status === 'open' || it.status === 'doing'),
+    (it) => isMachineLane(it) && (it.status === 'open' || it.status === 'doing'),
   ).length;
   const total =
     buckets.included + buckets.excludedDone + buckets.excludedBlocked + buckets.excludedDropped + buckets.missing;
@@ -255,13 +257,17 @@ function main() {
     });
   }
 
-  // 机机车道
-  const machine = items.filter((entry) => entry && entry.lane === 'auto');
+  // 机机车道（f-730：口径统一走 isMachineLane，不再各写各的表达式）
+  const machine = items.filter((entry) => isMachineLane(entry));
   const machineByStatus = {};
   for (const entry of machine) {
     const key = String(entry.status || '?');
     machineByStatus[key] = (machineByStatus[key] || 0) + 1;
   }
+  // 全账本 blocked（含 lane 缺省的老条目）—— 只用于在「车道健康度」那行标注口径，
+  // 免得「机机 blocked 0 条」与「blocked 复查 2 条」看起来自相矛盾。
+  const blockedAll = items.filter((entry) => entry && String(entry.status || '') === 'blocked');
+  const blockedUnlabeled = blockedAll.filter((entry) => !String(entry.lane || '').trim());
 
   // 队列：谁在排、最老多久
   const jobs = Array.isArray(sched.jobs) ? sched.jobs : [];
@@ -601,7 +607,13 @@ function main() {
           ? '车道偏瘦（可推进 ≤5 条）：留意 blocked 累积'
           : '车道正常';
     lines.push(
-      `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条 · 近 1 小时派发 ${dispatchedLastHour} 轮（${dispatchAttributionLine(dispatchAttr)}） · ${verdict}`,
+      // f-730：blocked 只数机机车厢，但必须**标出口径**，否则「机机 blocked 0 条」与下面
+      // 「blocked 复查 N 条」（数全账本）同屏看起来像打架。全账本数与本行不同时补一句。
+      `车道健康度：可推进 ${advanceable} 条 · blocked ${blockedCount} 条` +
+        (blockedAll.length !== blockedCount
+          ? `（机机口径；全账本 blocked ${blockedAll.length} 条${blockedUnlabeled.length ? `，其中 ${blockedUnlabeled.length} 条老条目未标 lane` : ''} → 明细见下面「blocked 复查」行）`
+          : '') +
+        ` · 近 1 小时派发 ${dispatchedLastHour} 轮（${dispatchAttributionLine(dispatchAttr)}） · ${verdict}`,
     );
   }
   // f-640：blocked 条目的恢复判据没人复查 —— 车道会静默停摆（实测 open 1 / blocked 10）。
@@ -876,7 +888,9 @@ function main() {
     {
       const rp = (board.sched && typeof board.sched === 'object' ? board.sched.restoreProbe : null) || null;
       const blockedAuto = (Array.isArray(board.items) ? board.items : []).filter(
-        (item) => item && item.status === 'blocked' && item.lane === 'auto' && item.stall && item.stall.owner === 'machine',
+        // 这里问的是「可自动解封」：机机车道 **且** 卡点归属机器。车道口径走 isMachineLane（f-730），
+        // `stall.owner==='machine'` 只作为「能不能自动解」的附加条件，不当车道判据。
+        (item) => item && item.status === 'blocked' && isMachineLane(item) && item.stall && item.stall.owner === 'machine',
       );
       if (rp && rp.at) {
         const ran = Array.isArray(rp.ran) ? rp.ran : [];

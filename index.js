@@ -635,7 +635,29 @@ function humanOpen(board) {
 }
 
 function machineOpen(board) {
-  return openItems(board).filter((item) => item.lane === 'auto' && item.origin !== 'human');
+  return openItems(board).filter((item) => isMachineLane(item) && item.origin !== 'human');
+}
+
+/**
+ * f-730：「这条是不是机机车厢的活」的唯一口径（与 scripts/machine-lane.mjs 逐字同规则）。
+ *
+ * 为什么 index.js 里要自己留一份、而不是 import 那个文件：98 个单测把 index.js 复制到
+ * test/.tmp/ 再 import，相对子模块会解析失败（f-720 实测过）。所以两边各一份，由
+ * test/machine-lane-parity.mjs 用同一张用例表钉住一致。
+ *
+ * 规则：`lane==='auto'` → 是；`lane==='human'` → 否（显式标注优先，不回落）；
+ * lane 缺省才按事实回落 `origin==='machine' || source==='doctor'`。
+ * **刻意不看 `stall.owner`**：f-229 的 owner 写着 machine，正文却是「等一次宿主重载」，
+ * 归属自检已把它标成矛盾；用 owner 兜底会把这种条目算进机机车道。
+ */
+export function isMachineLane(item) {
+  if (!item || typeof item !== 'object') return false;
+  const lane = String(item.lane || '').trim();
+  if (lane === 'auto') return true;
+  if (lane === 'human') return false;
+  if (String(item.origin || '') === 'machine') return true;
+  if (String(item.source || '') === 'doctor') return true;
+  return false;
 }
 
 function shortList(values) {
@@ -2137,7 +2159,7 @@ function qualitySnapshot(board, now = Date.now()) {
       else if (st === 'done' || st === 'blocked' || st === 'dropped') excludedClosed += count;
     }
     const total = included + excludedClosed;
-    const advanceable = itemsAll.filter((it) => it && it.lane === 'auto' && (it.status === 'open' || it.status === 'doing')).length;
+    const advanceable = itemsAll.filter((it) => isMachineLane(it) && (it.status === 'open' || it.status === 'doing')).length;
     const rate = advanceable > 0 && total > 0 ? included / total : null;
     const cumRate = rounds > 0 ? noop / rounds : 0;
     const cumText = `${Math.round(cumRate * 100)}%（${noop}/${rounds}，累计含历史，仅供参考）`;
