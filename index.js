@@ -479,6 +479,92 @@ function autoProgressOf(item, run) {
   return { rewritten, substantive, noteOnly: rewritten && !substantive, sigNow };
 }
 
+/**
+ * f-786：机机开新条目时，默认把它挂到「当前正在跑的那条」下面。
+ *
+ * 望月 2026-11-08：「人类提出了一个需求 / 你发现了多个问题还不处理 / 你竟然将原需求收尾了 /
+ * 让人类各种不明不白」。账本里 461 条机机活只有 5 条带 parent，因果链断成孤点；而
+ * closeAction 的「子项没收尾、主线不许沉默收尾」闸（index.js:5211）只认 parentId/links ——
+ * 不挂父，闸就永远不触发。
+ *
+ * 判据（纯函数，便于单测）：
+ *   - 同一会话在窗口内被派过且条目仍在办（open/doing）→ 取最近一次派发的那条；
+ *   - 窗口外 / 条目已收尾 / 条目不存在 → 不推断（宁可没链，也不挂错父）；
+ *   - 人机会话不会命中 runs 里的 autoSessionId，自然不会推断。
+ */
+function inferParentFromRuns(board, sessionId, now = Date.now(), windowMs = 30 * 60 * 1000) {
+  const sid = textOf(sessionId);
+  if (!sid) return '';
+  const sched = board && typeof board.sched === 'object' ? board.sched : {};
+  const runs = sched.runs && typeof sched.runs === 'object' ? sched.runs : {};
+  const items = Array.isArray(board.items) ? board.items : [];
+  let best = null;
+  for (const [id, run] of Object.entries(runs)) {
+    if (!run || typeof run !== 'object') continue;
+    if (textOf(run.autoSessionId) !== sid) continue;
+    const at = Number(run.autoSentAt || 0);
+    if (!at || at > now + 60 * 1000 || now - at > windowMs) continue;
+    const row = items.find((item) => textOf(item && item.id) === textOf(id));
+    if (!row) continue;
+    if (!['open', 'doing'].includes(textOf(row.status))) continue;
+    if (!best || at > best.at) best = { id: textOf(id), at };
+  }
+  return best ? best.id : '';
+}
+
+/**
+ * f-786：结论点名了未收尾的 f-N，图里到底有没有那条边？
+ * 边算数（任一）：本条 links → 子项 / 子项 parentId 指向本条 / 子项 links → 本条。
+ * 返回**缺边**的 id 列表；空数组 = 都连上了。抽成纯函数便于单测。
+ */
+function missingChainLinks(board, item, ids) {
+  const owner = item && typeof item === 'object' ? item : {};
+  const items = board && Array.isArray(board.items) ? board.items : [];
+  return (Array.isArray(ids) ? ids : []).filter((id) => {
+    const key = textOf(id);
+    if (!key) return false;
+    const target = items.find((row) => textOf(row && row.id) === key);
+    if (!target) return false;
+    const forward = (Array.isArray(owner.links) ? owner.links : []).some((link) => textOf(link && link.to) === key);
+    const backward =
+      textOf(target.parentId) === textOf(owner.id) ||
+      (Array.isArray(target.links) ? target.links : []).some((link) => textOf(link && link.to) === textOf(owner.id));
+    return !(forward || backward);
+  });
+}
+
+/**
+ * f-786：因果链的边必须从**整本账**来，不能只从「人车道 open」来。
+ *
+ * 旧实现：`linkGraph(open)` 只喂人车道 open 条目，机机条目的 links 全被丢掉；
+ * payload 里又只补 `parentId` 那种边。实测 f-742（机机）→ f-760 的 parent 链接
+ * 补进去后图里仍看不到，节点里也没有 f-760。
+ *
+ * 这里把两种写法都认下来并去重：
+ *   · `item.links` 里的每一条（to 必须真实存在）；
+ *   · `item.parentId` → 子项（方向是 parent → child，与图里 parent 边一致）。
+ */
+function chainEdges(board, baseEdges) {
+  const items = board && Array.isArray(board.items) ? board.items : [];
+  const byId = new Map(items.map((item) => [textOf(item && item.id), item]));
+  const edges = (Array.isArray(baseEdges) ? baseEdges : []).map((edge) => ({ ...edge }));
+  const has = (from, to) => edges.some((edge) => edge.from === from && edge.to === to);
+  for (const item of items) {
+    const from = textOf(item && item.id);
+    if (!from) continue;
+    for (const link of Array.isArray(item.links) ? item.links : []) {
+      const to = textOf(link && link.to);
+      if (!to || !byId.has(to) || has(from, to)) continue;
+      edges.push({ from, to, kind: textOf(link && link.kind) || 'relates' });
+    }
+    const parentId = textOf(item.parentId);
+    if (parentId && byId.has(parentId) && !has(parentId, from)) {
+      edges.push({ from: parentId, to: from, kind: 'parent' });
+    }
+  }
+  return edges;
+}
+
 /** 往 waste 里记一条空转明细（返回新的 waste 对象，不改入参）。 */
 function pushWasteNoop(waste, entry) {
   const base = waste && typeof waste === 'object' ? waste : {};
@@ -4988,6 +5074,15 @@ function openAction(board, args, sessionId, now) {
   if (textOf(args.choiceClass)) item.choiceClass = textOf(args.choiceClass).slice(0, 48);
   // 机机条目一建出来就按机器车道的规矩收敛（否则一个 choice 就能把整条路堵死）。
   enforceMachineLane(item);
+  // f-786：机机开新条目默认挂父 —— 当前会话正在跑哪条，新条目就是它的派生项。
+  // 只在「没显式给 parent」、「lane=auto」时推断；推断必留痕，能按 note 反向清理。
+  if (!item.parentId && !textOf(args.parent) && item.lane === 'auto' && sessionId) {
+    const inferred = inferParentFromRuns(board, sessionId, now);
+    if (inferred) {
+      item.parentId = inferred;
+      item.notes = [{ at: now, text: `自动挂父 ${inferred}：本会话正在跑的条目（f-786 推断；不对可 focus update parent=- 清掉）` }];
+    }
+  }
   board.items.push(item);
   markDirectionProduced(board, item.directionId, now);
   saveBoard(board);
@@ -5265,6 +5360,22 @@ function closeAction(board, args, now) {
           `要么明确写『无需移交』。\n` +
           `为什么卡这一步：编号是人和机器之间唯一不会走样的指针 —— 只写「残留：财务预测需重跑」，` +
           `人得自己翻账本找那条，多半就不找了。`,
+      };
+    }
+    // f-786：点名了还不够 —— 图里必须有那条边，否则「后续」只活在文字里。
+    // 实测 f-760 结论写「后续只追 f-742」，而 f-760.links=[]、f-742.links=[]、f-742.parentId 不存在：
+    // 人从「已收尾」点进去看的是因果链图，看不到任何后续，只能回来问「到哪了」。
+    const unlinked = missingChainLinks(board, item, live);
+    if (unlinked.length) {
+      return {
+        ok: false,
+        id: item.id,
+        text:
+          `${item.id} 的结论点名了 ${unlinked.join(' / ')}，但账本里没有把它们连起来 —— 因果链会断成孤点。\n` +
+          `补一条边再收尾（任一即可）：\n` +
+          `  ① 本条 links 里加 {to:'<子项>', kind:'relates'}（focus update ${item.id} links=[…]）；\n` +
+          `  ② 子项 parentId 指向本条（focus update <子项> parent=${item.id}）。\n` +
+          `为什么卡这一步：人从「已收尾」点进去，看的是图不是结论散文；没有边就看不到后续在哪。`,
       };
     }
   }
@@ -6228,6 +6339,25 @@ function setDirectionRetired(board, dir, wantRetired, now, actor = 'machine') {
   };
 }
 
+/**
+ * f-783：方向没有 prompt 时，用 evidence 里的原话兜底。
+ *
+ * 来由（2026-11-08 实测）：d-18 / d-19 / d-26 / d-27 四条生效方向 promptlen=0，却都带
+ * nativeScheduleId —— 原生定时任务每小时唤醒一次，`composeDirectionPrompt` 拼出来的
+ * 「留档原话（YYYY-MM-DD）：」后面是空白，机器读不到人到底要什么（d-26 自己那一轮就是
+ * 这样醒的）。evidence 里有 8 条原话，一个都没进 prompt。
+ *
+ * 口径：原话照录，只加一句来源说明，不改写、不概括；最多 8 条 / 2000 字。
+ */
+function promptFromEvidence(lines) {
+  const rows = (Array.isArray(lines) ? lines : [])
+    .map((line) => textOf(line).trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  if (!rows.length) return '';
+  return `（自动从 evidence 原话合成，未改写）${rows.join('；')}`.slice(0, 2000);
+}
+
 function directionAction(board, args, sessionId, now) {
   const mode = textOf(args.mode) || 'list';
   const dirs = normalizeDirections(board.directions);
@@ -6256,9 +6386,11 @@ function directionAction(board, args, sessionId, now) {
   }
   if (mode === 'propose') {
     const title = textOf(args.title).slice(0, 120);
-    const prompt = textOf(args.prompt) || textOf(args.intent);
+    // f-783：prompt 缺省时先退回 intent，再用 evidence 原话兜底 —— 空 prompt 的方向会被
+    // 原生任务按点唤醒却读不到人的诉求（2026-11-08 实测 d-18/d-19/d-26/d-27 四条全空）。
+    const prompt = textOf(args.prompt) || textOf(args.intent) || promptFromEvidence(args.evidence);
     if (!title || !prompt) {
-      return { ok: false, text: 'propose 需要 title（一句话方向名）和 prompt（一句话目标，用你自己的话写）。' };
+      return { ok: false, text: 'propose 需要 title（一句话方向名），以及 prompt / intent / evidence 里至少一样（否则唤醒机器时「留档原话」是空白）。' };
     }
     // 去重：同一件事别开两条方向，否则机器会两路重复派活。
     const dup = dirs.find(
@@ -6312,8 +6444,14 @@ function directionAction(board, args, sessionId, now) {
     dirs.push(dir);
     board.directions = dirs;
     // 自动采纳默认开：置信度 >= 0.8 且工作空间真的可用才放行；否则留在候选区等人扫一眼。
+    // f-783：再加一道「提示词不能是空」—— 空 prompt 的方向采纳后，原生任务每小时唤醒、
+    // 「留档原话」却是空白，等于把机器叫醒又不告诉它要干什么。
     const autoAccept = !(board.sched && board.sched.dirAutoAccept === false);
-    const accepted = autoAccept && dir.confidence >= DIRECTION_CONFIDENCE_AUTO && workspaceCheck(cwd).ok;
+    const wantsAccept = autoAccept && dir.confidence >= DIRECTION_CONFIDENCE_AUTO && workspaceCheck(cwd).ok;
+    if (wantsAccept && !textOf(dir.prompt)) {
+      logAction(board, 'machine', 'direction-accept-blocked', { directionId: dir.id, reason: 'empty-prompt' });
+    }
+    const accepted = wantsAccept && Boolean(textOf(dir.prompt));
     if (accepted) {
       dir.status = 'active';
       dir.enabled = true;
@@ -7473,7 +7611,8 @@ function panelPayload() {
     // 现在：open 节点 + 与它们有 parent/links 关系的节点（含已收尾），边除了 linkGraph 的，
     // 再补一条「子项 → 主焦点」的 parent 边（parentId 是最常用、也最不容易断的那种关系）。
     graph: (() => {
-      const edges = (Array.isArray(graph.edges) ? graph.edges : []).map((edge) => ({ ...edge }));
+      // f-786：边从整本账来（links + parentId 两种写法），不只从「人车道 open」的 linkGraph 来。
+      const edges = chainEdges(board, graph.edges);
       const items = Array.isArray(board.items) ? board.items : [];
       const byId = new Map(items.map((item) => [item.id, item]));
       // f-770：open 只含「人车道」的条目；机机条目在 board.machine 里，不是另一个宇宙 ——
@@ -12829,6 +12968,10 @@ function directionReport(board, now = Date.now()) {
       cwd: dir.cwd,
       cwdOk: workspaceCheck(dir.cwd).ok,
       cwdReason: dir.cwd ? workspaceCheck(dir.cwd).reason : '还没有指定工作空间',
+      // f-783：空壳方向 —— 生效 + 却一条提示词都没有。原生定时任务照样按点唤醒机器，
+      // 但「留档原话」是空白，人关心的事一句都带不上（2026-11-08 实测 d-18/d-19/d-26/d-27）。
+      promptChars: textOf(dir.prompt).length,
+      shell: !textOf(dir.prompt),
       runsToday: todayRuns.length,
       sent,
       failed,
@@ -12868,11 +13011,23 @@ function directionReport(board, now = Date.now()) {
     if (row.createdToday === 0 && row.runsToday > 0) {
       contradictions.push(`${row.id} 跑了 ${row.runsToday} 轮，但没派出一条新活`);
     }
+    // f-783：空壳方向 —— 生效着、原生任务按点唤醒，但留档原话是空白。
+    if (row.enabled && row.shell) {
+      contradictions.push(`${row.id} 是空壳方向：提示词为空，原生任务却按点唤醒（机器读不到人到底要什么）`);
+    }
   }
 
   // 建议：只针对算出来的障碍，每条都写清「做这件事能解开什么」。
   // 顺序按「解开它能救回多少条」排：环境 > 空转 > 授权 > 其它 —— 环境不通时后面都是次要的。
   const advice = [];
+  // f-783：空壳方向排第一 —— 它比环境/空转更根本：机器被叫醒，却不知道要干什么。
+  const shells = rows.filter((row) => row.enabled && row.shell);
+  if (shells.length) {
+    advice.push({
+      text: `给 ${shells.map((row) => row.id).join('、')} 补提示词（或者先停用），别让它们按点唤醒`,
+      why: `${shells.length} 条方向提示词为空：原生定时任务照旧唤醒机器，但「留档原话」是空白，人关心的事一句都带不上（2026-11-08 实测 d-18/d-19/d-26/d-27 四条全空）`,
+    });
+  }
   const rank = (reason) => (/环境：shell/.test(reason) ? 0 : /空转/.test(reason) ? 1 : /缺授权/.test(reason) ? 2 : 3);
   // 方向自己没指定工作空间（或目录没了）时，环境建议要指名道姓说哪一条。
   const badWorkspace = rows.filter((row) => !row.cwdOk);
@@ -13477,6 +13632,25 @@ function directionDue(board, cfg, now = Date.now()) {
   return { directions: dirs, jobs };
 }
 
+/**
+ * f-783：保存方向时 prompt 的取值口径（纯函数，便于单测）。
+ *
+ * 以前是 `dir.prompt = textOf(body.prompt)` 无条件覆盖：只改 agentPreset / 时间表的 save
+ * 会把留档原话抹成空串。实测 2026-11-08：给 d-18/d-19/d-26/d-27 写 cordis 之后四条
+ * promptlen 全变 0，而原生定时任务照旧每小时唤醒，「留档原话」永远是空白。
+ *
+ * 口径：① 这次没带 prompt 字段 → 沿用旧值；② 带了但是空白 → 沿用旧值并把 ignored 报给调用方
+ * （留痕用，不静默）；③ 带了有内容 → 覆盖（≤8000 字）。
+ */
+function promptAfterSave(current, body) {
+  const cur = textOf(current);
+  const has = Boolean(body) && Object.prototype.hasOwnProperty.call(body, 'prompt');
+  if (!has) return { prompt: cur, ignored: false };
+  const next = textOf(body.prompt).slice(0, 8000);
+  if (!next) return { prompt: cur, ignored: true };
+  return { prompt: next, ignored: false };
+}
+
 async function directionRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const board = loadBoard();
@@ -13509,9 +13683,13 @@ async function directionRoute(req, res) {
   if (action === 'save') {
     const id = textOf(body.id);
     const title = textOf(body.title).slice(0, 120);
-    const prompt = textOf(body.prompt).slice(0, 8000);
     if (!title) return sendJson(res, 400, { error: '大方向得有个标题' });
     let dir = id ? dirs.find((entry) => entry.id === id) : null;
+    // f-783：prompt 只在这次真的带了新值时才覆盖。
+    // 以前是 `dir.prompt = textOf(body.prompt)` 无条件写 —— 只改 agentPreset / 时间表的 save
+    // （2026-11-08 给 d-18/d-19/d-26/d-27 写 cordis 就是这么写的）会把留档原话抹成空串，
+    // 而原生定时任务照旧按点唤醒，「留档原话」永远是空白。
+    const promptPick = promptAfterSave(dir && dir.prompt, body);
     if (id && !dir) return sendJson(res, 404, { error: 'unknown direction' });
     // 工作空间必填：没有它就等于让机器在阵列根里干活 —— 那里 shell 起不来。
     // 编辑时留空则沿用原值，不然改个标题还得重填目录。
@@ -13539,7 +13717,13 @@ async function directionRoute(req, res) {
       dirs.push(dir);
     }
     dir.title = title;
-    dir.prompt = prompt;
+    dir.prompt = promptPick.prompt;
+    // 带了 prompt 但只有空白：沿用旧值并留痕 —— 别让人以为「我清空了」，也别静默把原话弄丢。
+    if (promptPick.ignored) {
+      logAction(board, 'human', 'direction-save-empty-prompt-ignored', { directionId: textOf(dir.id) });
+    } else if (created && !textOf(dir.prompt)) {
+      logAction(board, 'human', 'direction-save-empty-prompt', { directionId: textOf(dir.id) });
+    }
     dir.schedule = normalizeDirectionSchedule(body.schedule);
     // agentPreset：让「焦点台自身优化」这类方向跑在更有自省能力的模式里（如 cordis = 创造模式）。
     // 空字符串表示回到 profile 默认预设。
