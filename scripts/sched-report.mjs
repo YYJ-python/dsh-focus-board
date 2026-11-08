@@ -402,7 +402,18 @@ function main() {
         : noData.length
           ? ` · 兑现 ${quality.length - noData.length}/${quality.length}，无数据：${noData.join('、')}（没证据 ≠ 达标）`
           : ' · 全部兑现';
-      lines.push(`七品质：${marks}${verdict}`);
+      // f-765：这份分数是 doctorTick 落下的**缓存**，不标采样时刻就会被当成实时值 ——
+      // 实测 14:02：qualityAt 是 196 分钟前，行里写「干活利索 无数据」，而同屏下面的
+      // 实时口径已经是「仍在办 8/26（31%）」，两行看起来互相打脸。
+      const qAt = Number((board.sched || {}).qualityAt || 0);
+      let ageNote = '';
+      if (!qAt) ageNote = '（采样时刻未知）';
+      else {
+        const mins = Math.max(0, Math.round((Date.now() - qAt) / 60000));
+        ageNote = mins < 30 ? '（新：算于 ' + mins + ' 分钟前）' : `（算于 ${mins} 分钟前）`;
+        if (mins >= 6 * 60) ageNote += ' · 已过期，看实时口径请参考下面的空转归因/车道健康度';
+      }
+      lines.push(`七品质：${marks}${verdict}${ageNote}`);
     } else {
       // f-606：以前只会说「等一次自检 tick」，分不清「真没到 6 小时」与「每次都失败被吞掉」。
       // 三选一（按证据判读，不猜）：
