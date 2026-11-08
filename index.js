@@ -15195,6 +15195,22 @@ function schedTick(now = Date.now()) {
   // f-147：这里原来是写死的 0.5 分钟（30 秒），而设计/注释一直是「3 分钟一轮」（见下方 dependency-boost）。
   // 30 秒的后果是同一焦点 1 分钟被派两轮（2026-11-06 实测 f-138/f-139/f-140 各连派两轮）。
   const isFastAuto = (item) => Boolean(item && (item.origin === 'human' || item.fast === true));
+  // f-749：陈旧推进（stale nudge）—— 没有新回答时也给一次机会。
+  // 现场（望月原话「就是不行动、没有机器发提示词」）：可推进 4 条、blocked 0、jobs 0，一小时只派 9 轮。
+  // 机械原因：派发只由「有实质进展 / 新回答」触发；会话静默时条目永远落在空转分支，参数怎么调都没用。
+  // 这条通道允许在**静默超过 30 分钟**时主动推一轮，理由记 nudge；连续 3 次 nudge 无产出就退避。
+  const STALE_NUDGE_MS = 30 * 60 * 1000;
+  const STALE_NUDGE_MAX = 3;
+  const staleNudgeEligible = (item, run, now) => {
+    if (!item || !run) return false;
+    if (textOf(item.lane) !== 'auto') return false;
+    if (!['open', 'doing'].includes(textOf(item.status))) return false;
+    if (Number(run.nudges || 0) >= STALE_NUDGE_MAX) return false;
+    if (Number(run.autoIdle || 0) >= AUTO_IDLE_STOP) return false;
+    const lastTouch = Math.max(Number(run.autoSentAt || 0), Number(item.updatedAt || 0));
+    if (!lastTouch || now - lastTouch < STALE_NUDGE_MS) return false;
+    return true;
+  };
   const gapOf = (item) => (isFastAuto(item) ? AUTO_FAST_GAP_MIN : AUTO_GAP_MIN) * 60 * 1000;
   // f-538：空转必须退避 —— 判据①写的是「连续 3 轮无产出 → 下次间隔翻倍」，但这里过去直接
   // 用 gapOf(item)，等于把 idle 代次完全忽略。实测（waste.recent）：f-530 在 5 分钟里被判空转
@@ -15376,7 +15392,9 @@ function schedTick(now = Date.now()) {
     if (waitsOnOthers) continue;
     // 有实质进展 = 这一轮真的动了活 → 当成「有新回答」，走到下面正常派发；
     // 只有「没实质进展且没新回答」才进空转分支（含只写 note 的那类）。
-    if (rounds > 0 && !progress.substantive && generation <= lastGeneration) {
+    // f-749：陈旧推进（stale nudge）—— 静默够久时**不走空转分支**，直接去派发（理由记 nudge）。
+    const nudgeNow = rounds > 0 && !progress.substantive && generation <= lastGeneration && staleNudgeEligible(item, run, now);
+    if (rounds > 0 && !progress.substantive && generation <= lastGeneration && !nudgeNow) {
       // 上一轮没换来新回答（账本没变）：按条目自己的节奏再判一次，而不是一律等 25 分钟。
       // 25 分钟那条是给「夜里批量方向任务」留的，用在 fast 条目上体验极差（2026-11-05 望月指出）。
       // f-558：闸门对超焦也生效 —— 原来这里的 `!isSuperItem` 让超焦不看自己排的下一轮时间，
@@ -15600,7 +15618,8 @@ function schedTick(now = Date.now()) {
       priority: isFastAuto(item),
       // f-409：排序依据（d-19 判据④）—— rank 越小越先；why 给 sched-report 直接打印，可核对。
       rank: priority.rank,
-      why: priority.why,
+      // f-749：陈旧推进出来的这一轮，理由直接写 nudge（报告里一眼看出它不是「有新回答」）。
+      why: nudgeNow ? `nudge（静默 ${Math.round((now - Math.max(Number(run.autoSentAt || 0), Number(item.updatedAt || 0))) / 60000)} 分钟，已 nudge ${Number(run.nudges || 0)} 次）` : priority.why,
       stallMin: Math.round(priority.stallMs / 60000),
       // f-483：这条 job 占住的目标键，供本 tick 与下一轮在途判断用。
       targets,
@@ -15629,6 +15648,8 @@ function schedTick(now = Date.now()) {
       // f-605：但「可派」不只一种原因 —— 扫描代次前进（会话又说了话）也会走到这里，那不算实质进展。
       // 只在 substantive 时清零，否则保留，否则 f-576 那种 idle 3→1→2→1 打转永远升不到 4。
       autoIdle: progress.substantive || rounds === 0 ? 0 : Number(run.autoIdle || 0),
+      // f-749：nudge 计数 —— 连续 3 次 nudge 仍无产出就回退到正常退避（staleNudgeEligible 里判）。
+      nudges: progress.substantive ? 0 : Number(run.nudges || 0) + (nudgeNow ? 1 : 0),
       // 超级焦点零等待：下一轮就在下一次 tick（10 秒后探），别的条目按自己的节奏。
       autoNextAt: now + (isSuperItem ? SUPER_TICK_GAP_MS : gapOf(item)),
       autoUpdatedAt: Number(item.updatedAt || 0),
