@@ -491,8 +491,13 @@ function autoProgressOf(item, run) {
  *   - 同一会话在窗口内被派过且条目仍在办（open/doing）→ 取最近一次派发的那条；
  *   - 窗口外 / 条目已收尾 / 条目不存在 → 不推断（宁可没链，也不挂错父）；
  *   - 人机会话不会命中 runs 里的 autoSessionId，自然不会推断。
+ *
+ * 窗口取 3 小时（首版 30 分钟，实测不够）：f-792 由 session-314f6037 在 16:25 那轮
+ * 被派去跑 f-742，agent 干了约 1 小时才在 17:26 开新条目 —— 30 分钟窗口让它挂不上父。
+ * 机机会话是串行的（同会话在途闸保证同一时刻只有一条在跑），所以「该会话最近一次
+ * 派发、且条目仍 open/doing」就是当前这条，放宽窗口不会指向已收尾的旧活。
  */
-function inferParentFromRuns(board, sessionId, now = Date.now(), windowMs = 30 * 60 * 1000) {
+function inferParentFromRuns(board, sessionId, now = Date.now(), windowMs = 3 * 60 * 60 * 1000) {
   const sid = textOf(sessionId);
   if (!sid) return '';
   const sched = board && typeof board.sched === 'object' ? board.sched : {};

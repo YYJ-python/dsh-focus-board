@@ -82,8 +82,12 @@ ok(
 ok(__inferParent(machineBoard, 'sess-2', now) === 'f-b', '同会话多条时取最近派发的那条');
 ok(__inferParent(machineBoard, 'sess-3', now) === '', '没被派过的会话（人机的）不推断');
 ok(
-  __inferParent({ items: [{ id: 'f-x', status: 'open' }], sched: { runs: { 'f-x': { autoSessionId: 'sess-9', autoSentAt: now - 50 * MIN } } } }, 'sess-9', now) === '',
-  '超过 30 分钟窗口不推断（宁可没链，不挂错父）',
+  __inferParent({ items: [{ id: 'f-x', status: 'open' }], sched: { runs: { 'f-x': { autoSessionId: 'sess-9', autoSentAt: now - 240 * MIN } } } }, 'sess-9', now) === '',
+  '超过 3 小时窗口不推断（宁可没链，不挂错父）',
+);
+ok(
+  __inferParent({ items: [{ id: 'f-x', status: 'open' }], sched: { runs: { 'f-x': { autoSessionId: 'sess-9', autoSentAt: now - 60 * MIN } } } }, 'sess-9', now) === 'f-x',
+  '长任务跑 1 小时再开条目也要挂上父（f-792 实测：首版 30 分钟窗口漏掉）',
 );
 ok(__inferParent({ items: [], sched: {} }, 'sess-1', now) === '', '空账本不炸');
 
