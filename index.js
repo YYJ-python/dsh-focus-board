@@ -2110,12 +2110,41 @@ function qualitySnapshot(board, now = Date.now()) {
   }
 
   // 3 干活利索：空转率 ≤ 50%
-  if (!waste || !Number(waste.rounds)) add('efficient', '干活利索', 'no-data', '还没有空转统计');
-  else {
-    const rounds = Number(waste.rounds);
-    const noop = Number(waste.noop || 0);
-    const rate = noop / rounds;
-    add('efficient', '干活利索', rate <= 0.5 ? 'ok' : 'gap', `空转 ${noop}/${rounds}（${Math.round(rate * 100)}%，上限 50%）`);
+  // f-720：以前探针用累计计数器（86%，含全部历史），报告用 effectiveRate（近样本 + 状态分桶）；
+  // 同一时刻两个相反结论。现在探针**照抄 effectiveRate 的口径**（同分桶、同 rate=null 规则），
+  // 由 `test/waste-metric-parity.mjs` 在两份实现上逐字段比对，分叉即红。
+  // （不能直接 import：98 个单测会把 index.js 复制到 test/.tmp/ 再 import，相对子模块解析失败。）
+  {
+    const w = (board.sched && board.sched.waste) || {};
+    const rounds = Number(w.rounds || 0);
+    const noop = Number(w.noop || 0);
+    const itemsAll = Array.isArray(board.items) ? board.items : [];
+    const statusOf = new Map(itemsAll.filter((it) => it && it.id).map((it) => [String(it.id), String(it.status || '')]));
+    const perItem = new Map();
+    for (const row of Array.isArray(w.recent) ? w.recent : []) {
+      const id = String((row && row.itemId) || '');
+      if (!id) continue;
+      perItem.set(id, (perItem.get(id) || 0) + 1);
+    }
+    let included = 0;
+    let excludedClosed = 0;
+    for (const [id, count] of perItem) {
+      const st = statusOf.get(id);
+      if (st === 'open' || st === 'doing') included += count;
+      else if (st === 'done' || st === 'blocked' || st === 'dropped') excludedClosed += count;
+    }
+    const total = included + excludedClosed;
+    const advanceable = itemsAll.filter((it) => it && it.lane === 'auto' && (it.status === 'open' || it.status === 'doing')).length;
+    const rate = advanceable > 0 && total > 0 ? included / total : null;
+    const cumRate = rounds > 0 ? noop / rounds : 0;
+    const cumText = `${Math.round(cumRate * 100)}%（${noop}/${rounds}，累计含历史，仅供参考）`;
+    if (!rounds) add('efficient', '干活利索', 'no-data', '还没有空转统计');
+    else if (rate === null || included === 0) {
+      // 近样本全落在已收尾/已停条目上时不能判 ok —— 那等于「没有证据也说好」。
+      add('efficient', '干活利索', 'no-data', `当前效率 N/A（近 ${total} 条空转样本全在已收尾/已停条目上，可推进 ${advanceable} 条） · ${cumText}`);
+    } else {
+      add('efficient', '干活利索', rate <= 0.5 ? 'ok' : 'gap', `当前口径 ${Math.round(rate * 100)}%（近 ${total} 条样本里仍在办 ${included} 条，已收尾/已停 ${excludedClosed} 条不计，上限 50%） · ${cumText}`);
+    }
   }
 
   // 4 留痕：**近 7 天**新增的 done 条目里「没 artifact 也没证据结论」的比例 ≤ 5%
