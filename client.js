@@ -308,6 +308,39 @@ function useBoard() {
     }
 
     /**
+     * f-748：「去对话」要跳到**干活的地方**，不是提出这个需求的地方。
+     * 已收尾/已搁置的条目，结论写 `sessionId`（真干活的那条会话），而 `sendSessionId`
+     * 只表示「这条需求从哪句话来」——以前统一用 sendSessionId，于是点「去对话」落到了提问会话，
+     * 那里只有需求、没有结论。这里把两者分开：干活处优先，拿不到才退回 sendSessionId。
+     */
+    function workSessionOf(item) {
+      if (!item) return '';
+      // 干活处 = 条目自己的 sessionId（结论就是在那儿写下的）；提问处 = fromSessionId。
+      const doneish = item.status === 'done' || item.status === 'dropped';
+      if (doneish) return item.sessionId || item.sendSessionId || '';
+      return sessionOf(item);
+    }
+
+    /** 提问处：这条人话最早从哪个会话来的（f-748：给人第二个入口，别让两个会话混成一个）。 */
+    function askSessionOf(item) {
+      if (!item) return '';
+      const ask = item.fromSessionId || '';
+      return ask && ask !== workSessionOf(item) ? ask : '';
+    }
+
+    /** 干活处与提问处不是一个会话时，给按钮加一句说明（让人点之前就知道会去哪）。 */
+    function sessionHintOf(item) {
+      if (!item) return '';
+      const work = workSessionOf(item);
+      const ask = item.sendSessionId || '';
+      if (!work) return '这条没有记录会话';
+      if (ask && ask !== work && (item.status === 'done' || item.status === 'dropped')) {
+        return '跳到干活的那条会话（结论在那里；需求是在另一条会话里提的）';
+      }
+      return '';
+    }
+
+    /**
      * 单张卡片爆炸不该带走整块面板：包一层边界，只把那一条显示成错误行。
      * （上一版少了一个函数定义，整个「焦点台」页就整块消失，这个问题不该再出现。）
      */
@@ -5287,6 +5320,19 @@ function TraceBlock(props) {
       // 否决权：默认收起，不进日常路径（同大方向的 ⚙，f-528）。
       const [vetoOf, setVetoOf] = React.useState('');
       const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
+      // f-750：机器的「下一次什么时候动」必须是可见事实。
+      // 主机早已算好 board.open[].sched.nextRoundInSec（index.js:7199-7203），面板却从没渲染它 ——
+      // 望月看到的是一页静止的卡片，于是合理地问「等啥啊」。没有下一轮时间，就没有「在等」的证据。
+      const nextRoundText = (item) => {
+        const s = item && item.sched;
+        if (!s) return '';
+        if (s.queued) return `排队中 ${Number(s.waitedSec || 0)}s`;
+        const sec = Number(s.nextRoundInSec || 0);
+        if (sec <= 0) return '下一轮随时';
+        if (sec < 60) return `下一轮 ${sec}s 后`;
+        const min = Math.round(sec / 60);
+        return min >= 120 ? `下一轮 ${Math.round(min / 60)}h 后` : `下一轮 ${min} 分钟后`;
+      };
 
       const labelOf = (id) => {
         const dir = dirs.find((entry) => entry && entry.id === id);
@@ -5629,7 +5675,7 @@ function TraceBlock(props) {
                         h(
                           'span',
                           { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                          `${item.status}${item.progress && item.progress.total ? ` · ${item.progress.done}/${item.progress.total}` : ''}${item.rounds ? ` · 第 ${item.rounds} 轮` : ''}`,
+                          `${item.status}${item.progress && item.progress.total ? ` · ${item.progress.done}/${item.progress.total}` : ''}${item.rounds ? ` · 第 ${item.rounds} 轮` : ''}${nextRoundText(item) ? ` · ${nextRoundText(item)}` : ''}`,
                         ),
                         h(
                           'span',
@@ -7869,7 +7915,8 @@ function TraceBlock(props) {
        */
       const openAtTurn = async (entry) => {
         const workspace = openWorkspaceService(props);
-        const target = sessionOf(entry);
+        // f-748：已收尾条目跳「干活处」而不是「提问处」，否则看到的是需求、不是结论。
+        const target = workSessionOf(entry);
         if (!workspace || !target) {
           say(`无法跳转（${target ? 'uiWorkspace.openSession 不可用' : '这条没有记录会话'}）`);
           return;
@@ -9432,8 +9479,10 @@ function TraceBlock(props) {
                             h('span', null, entry.artifacts ? `${entry.artifacts} 个产出` : '无产出登记'),
                             h('span', null, `· ${entry.kind === 'clarify' ? '待澄清' : '执行'}`),
                             (() => {
-                              const noSession = !sessionOf(entry);
-                              return h(
+                              // f-748：判断「能不能跳」要用干活处的会话，不是提问处的。
+                              const noSession = !workSessionOf(entry);
+                              const hint = sessionHintOf(entry);
+                              const button = h(
                                 'button',
                                 {
                                   type: 'button',
@@ -9441,7 +9490,7 @@ function TraceBlock(props) {
                                   onClick: () => openAtTurn(entry),
                                   title: noSession
                                     ? '这条没有记录会话（比如是从 git 盘查生成的），跳不过去'
-                                    : '回到它所在的那段对话，并滚动/高亮它自己那一轮',
+                                    : hint || '回到它所在的那段对话，并滚动/高亮它自己那一轮',
                                   style: {
                                     ...BUTTON_STYLE,
                                     marginLeft: 'auto',
@@ -9451,6 +9500,23 @@ function TraceBlock(props) {
                                 },
                                 '去对话',
                               );
+                              // f-748：干活处与提问处不是一个会话时给第二个入口 ——
+                              // 结论在「去对话」那边，需求原文在「提问处」那边，别让人自己猜。
+                              const askSid = askSessionOf(entry);
+                              if (!askSid) return button;
+                              return h('span', { style: { display: 'inline-flex', gap: 4, marginLeft: 'auto' } }, [
+                                button,
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    onClick: () => openAtTurn({ ...entry, sessionId: askSid, sendSessionId: askSid, status: 'open' }),
+                                    title: '跳到提出这条需求的那段对话（结论不在那边，在「去对话」里）',
+                                    style: { ...BUTTON_STYLE, opacity: 0.85 },
+                                  },
+                                  '提问处',
+                                ),
+                              ]);
                             })(),
                             (() => {
                               const closedOp = cardOpOf(entry.id);
