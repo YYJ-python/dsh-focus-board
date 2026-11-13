@@ -8862,15 +8862,24 @@ async function deployRun(project, part, tag, force) {
   push('重启服务', state === 'active', target.systemd + ' → ' + (state || restart.err || '未知'));
   if (state !== 'active') return fail('服务未能启动（' + (state || '无输出') + '），看 journalctl -u ' + target.systemd);
 
+  // f-929：先探 /health 再退到 /。supergate 的根路径是 404（只有 /health 是 200），
+  // 只探 / 会把「服务已经起来」误判成失败 —— 今天 supergate 就是这么被误报的。
   let code = '';
-  for (let i = 0; i < 30; i += 1) {
-    const probe = await sshRun("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:" + target.port + '/ || echo 000', 20000);
-    code = (probe.out || '').trim().slice(-3);
-    if (code.startsWith('2') || code.startsWith('3')) break;
-    await new Promise((done) => setTimeout(done, 2000));
+  let usedPath = '';
+  let healthy = false;
+  for (let i = 0; i < 30 && !healthy; i += 1) {
+    for (const probePath of ['/health', '/']) {
+      const probe = await sshRun("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:" + target.port + probePath + ' || echo 000', 20000);
+      code = (probe.out || '').trim().slice(-3);
+      if (code.startsWith('2') || code.startsWith('3')) {
+        healthy = true;
+        usedPath = probePath;
+        break;
+      }
+    }
+    if (!healthy) await new Promise((done) => setTimeout(done, 2000));
   }
-  const healthy = code.startsWith('2') || code.startsWith('3');
-  push('健康检查', healthy, 'HTTP ' + (code || '---') + '（端口 ' + target.port + '）');
+  push('健康检查', healthy, 'HTTP ' + (code || '---') + '（端口 ' + target.port + (usedPath ? ' ' + usedPath : '') + '）');
   if (!healthy) return fail('健康检查未通过');
   return { success: true, steps };
 }
@@ -10305,10 +10314,12 @@ function giteeMerge(project, branch, sha) {
   const dir = repoDirOf(project);
   const steps = [];
   if (!dir) return { success: false, message: '本地没有这个仓库的 .git', steps };
-  const dirty = gitIn(dir, ['status', '--porcelain']);
+  const dirty = gitIn(dir, ['status', '--porcelain', '-uno']);
   const dirtyLines = String(dirty.out || '').split(/\r?\n/).filter(Boolean);
   if (dirtyLines.length) {
-    return { success: false, reason: 'dirty', message: `工作区有 ${dirtyLines.length} 处未提交改动，先提交或清理`, steps };
+    // f-929：自动合并前只把「已跟踪文件的改动」当拦路虎。未跟踪文件（截图/docs 产物）不参与 merge，
+    // 以前把它们也算 dirty，superassets/supergate 这种工作区常带 untracked 的仓库就永远合不进去。
+    return { success: false, reason: 'dirty', message: `工作区有 ${dirtyLines.length} 处已跟踪文件的未提交改动，先提交或清理`, steps };
   }
   const original = String(gitIn(dir, ['rev-parse', '--abbrev-ref', 'HEAD']).out || '').trim();
   const main = mainBranchOf(dir);
@@ -10318,7 +10329,18 @@ function giteeMerge(project, branch, sha) {
   const co = gitIn(dir, ['checkout', main]);
   if (!co.ok) return { success: false, message: `切到 ${main} 失败：${co.err}`, steps };
   const align = gitIn(dir, ['merge', '--ff-only', `origin/${main}`]);
-  steps.push(align.ok ? `本地 ${main} 已对齐 origin/${main}` : `对齐 origin/${main} 未成功：${align.err}`);
+  if (!align.ok) {
+    // f-929：落后远端时先不合并 —— 否则在旧 main 上做 merge commit，推送会被拒，
+    // 本地会堆出「永远推不上去」的合并提交。
+    const behind = Number(String(gitIn(dir, ['rev-list', '--count', `${main}..origin/${main}`]).out || '0').trim()) || 0;
+    if (behind > 0) {
+      gitIn(dir, ['checkout', original]);
+      return { success: false, message: `本地 ${main} 落后 origin/${main} ${behind} 个提交，先对齐再合并`, steps };
+    }
+    steps.push(`本地 ${main} 领先 origin/${main}（未推提交），继续合并`);
+  } else {
+    steps.push(`本地 ${main} 已对齐 origin/${main}`);
+  }
   const merged = gitIn(dir, ['merge', '--no-ff', '--no-edit', textOf(sha) || `origin/${branch}`], 180000);
   if (!merged.ok) {
     const conflicts = String(gitIn(dir, ['diff', '--name-only', '--diff-filter=U']).out || '')
@@ -10364,6 +10386,96 @@ function giteeMerge(project, branch, sha) {
     message: pushMain.ok && pushTag.ok ? '' : `推送失败：${(pushMain.err || '') || (pushTag.err || '')}`,
     pushed: { main: pushMain.ok, tag: pushTag.ok },
   };
+}
+
+/**
+ * f-929：合并成功后的部署闸 —— 先看注册表里有没有这个项目、再看授权台账。
+ * 纯函数（不 SSH），面板/单测都能先问「会部署到哪、授权过没有」。
+ */
+function deployPlanFor(project) {
+  const reg = deployTargets();
+  if (!reg.ok) return { ok: false, error: reg.error, targets: [] };
+  const targets = (reg.targets || []).filter((target) => target.project === project);
+  if (!targets.length) return { ok: false, skipped: 'no-target', targets: [] };
+  const decision = checkGrant(loadGrants(), { category: 'deploy', scope: [project] }, Date.now());
+  if (decision.decision !== 'allow') {
+    return { ok: false, skipped: `grant-${decision.decision}`, why: decision.why, targets };
+  }
+  return { ok: true, targets, why: decision.why };
+}
+
+/** 按 tag 部署一个项目（backend/frontend/files 依次）；任一部分失败就停，避免前后端版本错位。 */
+async function deployProject(project, tag) {
+  const plan = deployPlanFor(project);
+  if (!plan.ok) {
+    return { ok: false, skipped: plan.skipped || '', error: plan.error || plan.why || '', parts: [] };
+  }
+  const parts = [];
+  for (const target of plan.targets) {
+    const outcome = await deployRun(project, target.part, tag, false);
+    parts.push({
+      part: target.part,
+      ok: Boolean(outcome.success),
+      error: outcome.error || '',
+      needForce: Boolean(outcome.needForce),
+      detail: (outcome.steps || [])
+        .slice(-2)
+        .map((step) => `${step.ok ? '✓' : '✗'}${step.name}`)
+        .join(' '),
+    });
+    if (!outcome.success) break;
+  }
+  return { ok: parts.length > 0 && parts.every((part) => part.ok), parts, why: plan.why };
+}
+
+/** 部署失败值得一条焦点（同一项目只留一条 open 的，不按次数刷屏）。 */
+function ensureDeployAlert(project, branch, tag, result) {
+  const board = loadBoard();
+  const title = `Gitee 自动部署失败：${project}`.slice(0, 160);
+  const detail = `自动合并 ${branch} → main 成功并打了 tag ${tag}，但部署没通过：${
+    (result.parts || [])
+      .filter((part) => !part.ok)
+      .map((part) => `${part.part}（${part.error || '失败'}）`)
+      .join('；') || result.error || '未知原因'
+  }。恢复判据：修好后对这个 tag 重新部署，回读 /health 与 git describe。`;
+  const existing = board.items.find((item) => isOpen(item) && item.title === title);
+  if (existing) {
+    existing.updatedAt = Date.now();
+    existing.notes = [...(existing.notes || []), { at: Date.now(), text: detail }].slice(-10);
+    saveBoard(board);
+    return existing.id;
+  }
+  board.seq += 1;
+  const now = Date.now();
+  const item = {
+    id: `f-${board.seq}`,
+    title,
+    intent: `焦点台每天三次自动合并 + 部署：${project} 的 ${branch} 已合入 main 并打 tag ${tag}，但部署失败。`,
+    status: 'open',
+    sessionId: '',
+    createdAt: now,
+    updatedAt: now,
+    notes: [{ at: now, text: detail }],
+    next: '看部署步骤定位（依赖/构建/重启/健康检查），修好后重新部署该 tag 并回读。',
+    artifacts: [],
+    plan: [],
+    links: [],
+    kind: 'task',
+    options: [],
+    issues: [],
+    lane: 'auto',
+    directionId: '',
+    origin: 'machine',
+    stall: { owner: 'machine', note: '机器可自己重试；连续失败留在这里让人看见' },
+    verify: { mode: 'machine', checklist: [], result: null },
+    decision: null,
+    conclusion: '',
+    source: 'gitee',
+    gitee: { repo: project, branch, main: 'main', tag },
+  };
+  board.items.push(item);
+  saveBoard(board);
+  return item.id;
 }
 
 async function giteeRoute(req, res) {
@@ -10648,7 +10760,70 @@ async function secretsRoute(req, res) {
 /* 规则：分支有更新（领先>0 且有文件差异）时——无冲突直接合并到 main；有冲突则建一条
    「整合」焦点交给 DSH 读代码处理，整合出语义矛盾再由它留一条请示人的焦点。 */
 
-const GITEE_AUTO_DEFAULT = { autoMerge: true, intervalMin: 180, lastRun: 0, lastReason: '', log: [], whitelist: ['dev/*'] };
+/* f-929（2026-11-13 望月）：固定每天三次（11:30 / 15:00 / 18:00）合并分支到 main + 部署。
+   slots 为空数组 = 回到旧的「每 intervalMin 分钟盘查一次」；deploy=true 时合并推送成功后按 tag 部署。 */
+const GITEE_AUTO_DEFAULT = {
+  autoMerge: true,
+  intervalMin: 180,
+  slots: ['11:30', '15:00', '18:00'],
+  deploy: true,
+  lastRun: 0,
+  lastReason: '',
+  lastSlot: '',
+  slotLog: [],
+  log: [],
+  whitelist: ['dev/*', 'hotfix/*', 'fix/*'],
+};
+
+/** 「11:30」→ 690（当天第几分钟）；非法返回 -1。 */
+function slotMinutes(label) {
+  const match = textOf(label).match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return -1;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return -1;
+  return hours * 60 + minutes;
+}
+
+/** 接受数组或 "11:30,15:00,18:00" 文本：去非法、去重、按时间升序。空数组是合法值（=关掉固定时刻）。 */
+function normalizeSlots(raw) {
+  const list = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(/[,，\s]+/) : [];
+  const out = [];
+  for (const entry of list) {
+    const minutes = slotMinutes(entry);
+    if (minutes < 0) continue;
+    const label = `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+    if (!out.includes(label)) out.push(label);
+  }
+  out.sort((a, b) => slotMinutes(a) - slotMinutes(b));
+  return out;
+}
+
+function dayKeyOf(now) {
+  const date = new Date(now);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * 到点判定（本地时区，服务器就是 +08）：
+ * - 已过最近一个时刻、且今天还没为它跑过 → 返回 due；
+ * - 进程睡过头（比如 15:20 才启动）只补跑一次，把更早漏掉的时刻记进 missed，不连跑三次；
+ * - 每个时刻一天只跑一次：lastSlot 形如 "2026-11-13 15:00"。
+ */
+function giteeSlotDue(cfg, now = Date.now()) {
+  const slots = Array.isArray(cfg && cfg.slots) ? cfg.slots : [];
+  if (!slots.length) return null;
+  const date = new Date(now);
+  const minutes = date.getHours() * 60 + date.getMinutes();
+  const day = dayKeyOf(now);
+  const passed = slots.filter((slot) => slotMinutes(slot) <= minutes);
+  if (!passed.length) return null;
+  const latest = passed[passed.length - 1];
+  const last = textOf(cfg && cfg.lastSlot);
+  if (last === `${day} ${latest}`) return null;
+  const missed = passed.filter((slot) => last !== `${day} ${slot}`);
+  return { at: now, day, slot: latest, missed, catchUp: missed.length > 1 };
+}
 
 function branchAllowed(patterns, branch) {
   const name = textOf(branch);
@@ -10669,67 +10844,109 @@ function giteeCfg(board) {
   return {
     autoMerge: raw.autoMerge !== false,
     intervalMin: Math.max(1, Math.min(720, Number(raw.intervalMin) || 180)),
+    // slots 缺省 = 默认三次；显式 [] = 关掉固定时刻、回到 intervalMin 盘查。
+    slots: raw.slots === undefined ? GITEE_AUTO_DEFAULT.slots.slice() : normalizeSlots(raw.slots),
+    deploy: raw.deploy !== false,
     lastRun: Number(raw.lastRun || 0),
     lastReason: textOf(raw.lastReason),
-    whitelist: Array.isArray(raw.whitelist) && raw.whitelist.length ? raw.whitelist.map((entry) => textOf(entry)).filter(Boolean) : ['dev/*'],
+    lastSlot: textOf(raw.lastSlot),
+    slotLog: Array.isArray(raw.slotLog) ? raw.slotLog.slice(0, 30) : [],
+    whitelist: Array.isArray(raw.whitelist) && raw.whitelist.length ? raw.whitelist.map((entry) => textOf(entry)).filter(Boolean) : GITEE_AUTO_DEFAULT.whitelist.slice(),
     log: Array.isArray(raw.log) ? raw.log.slice(0, 60) : [],
   };
 }
 
 let giteeTickBusy = false;
 
-/** 盘查一轮：返回逐条动作，并写进账本 gitee.log。 */
-async function giteeAutoTick(reason) {
+/** 盘查一轮（合并 → 推送 → 部署）：返回逐条动作，并写进账本 gitee.log / slotLog。 */
+async function giteeAutoTick(reason, opts = {}) {
   if (giteeTickBusy) return { skipped: '上一轮还没跑完' };
   const board = loadBoard();
   const cfg = giteeCfg(board);
   if (!cfg.autoMerge) return { skipped: '自动合并已关闭' };
+  const deployEnabled = opts.deploy === undefined ? cfg.deploy : Boolean(opts.deploy);
+  const slot = opts.slot && opts.slot.slot ? opts.slot : null;
   giteeTickBusy = true;
   const actions = [];
+  const deploys = [];
   try {
     const projects = ((await withBusy('Gitee 盘查', () => giteeStatus(false))).rows || [])
       .filter((row) => row.status === 'ok')
       .map((row) => row.project);
     for (const project of projects) {
-      if (!repoDirOf(project)) continue;
       const dirPath = repoDirOf(project);
-      const dirtyCount = dirPath
-        ? String(gitIn(dirPath, ['status', '--porcelain']).out || '').split(/\r?\n/).filter(Boolean).length
-        : 0;
+      if (!dirPath) continue;
+      // 只数已跟踪文件的改动：untracked 产物不该挡住合并（f-929）。
+      const dirtyCount = String(gitIn(dirPath, ['status', '--porcelain', '-uno']).out || '')
+        .split(/\r?\n/)
+        .filter(Boolean).length;
       const snap = giteeBranches(project, { fetch: true });
       if (snap.error) {
         actions.push({ at: Date.now(), project, action: 'skip', detail: snap.error });
         continue;
       }
-      for (const row of snap.rows) {
-        if (row.is_main || row.missing) continue;
-        if (row.ahead === 0 || row.files === 0) continue; // 没有真实改动
-        if (!branchAllowed(cfg.whitelist, row.branch)) {
+      // 同一项目内按分支最后提交从旧到新合并：先合老的，后面的分支更容易顺着合上。
+      const rows = (snap.rows || [])
+        .filter((row) => !row.is_main && !row.missing && row.ahead > 0 && row.files > 0) // 没有真实改动
+        .filter((row) => {
+          if (branchAllowed(cfg.whitelist, row.branch)) return true;
           actions.push({ at: Date.now(), project, branch: row.branch, action: 'outside-whitelist', files: row.files });
-          continue;
-        }
+          return false;
+        })
+        .sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0) || a.branch.localeCompare(b.branch));
+      for (const row of rows) {
         if (row.conflict === true) {
           const created = createGiteeJudgeItem(project, snap.main || 'main', row, '');
           actions.push({ at: Date.now(), project, branch: row.branch, action: 'judge', id: created.id, reused: Boolean(created.reused), files: row.conflicts.length });
           continue;
         }
-        if (row.conflict === false) {
-          const merged = giteeMerge(project, row.branch, row.sha);
-          if (!merged.success && merged.reason === 'dirty') {
-            const dirty = ensureDirtyItem(project, dirtyCount, snap.main);
-            actions.push({ at: Date.now(), project, action: 'dirty', id: dirty.id, detail: merged.message });
-            continue;
-          }
-          actions.push({
-            at: Date.now(),
-            project,
-            branch: row.branch,
-            action: 'merge',
-            ok: Boolean(merged.success),
-            tag: merged.tag || '',
-            detail: merged.message || (merged.steps || []).join('；').slice(0, 300),
-          });
+        if (row.conflict !== false) {
+          actions.push({ at: Date.now(), project, branch: row.branch, action: 'skip', detail: 'merge-tree 没给出冲突判定' });
+          continue;
         }
+        // f-929：自动合并会 push main + tag，先按授权台账核 git-push；没授权就只登记不动手。
+        const push = checkGrant(loadGrants(), { category: 'git-push', scope: [project] }, Date.now());
+        if (push.decision !== 'allow') {
+          actions.push({ at: Date.now(), project, branch: row.branch, action: 'push-hold', detail: `推送未授权：${push.why}` });
+          continue;
+        }
+        const merged = giteeMerge(project, row.branch, row.sha);
+        if (!merged.success && merged.reason === 'dirty') {
+          const dirty = ensureDirtyItem(project, dirtyCount, snap.main);
+          actions.push({ at: Date.now(), project, action: 'dirty', id: dirty.id, detail: merged.message });
+          continue;
+        }
+        const action = {
+          at: Date.now(),
+          project,
+          branch: row.branch,
+          action: 'merge',
+          ok: Boolean(merged.success),
+          tag: merged.tag || '',
+          detail: merged.message || (merged.steps || []).join('；').slice(0, 300),
+        };
+        if (merged.success && deployEnabled) {
+          const deployed = await deployProject(project, merged.tag);
+          action.deploy = {
+            ok: Boolean(deployed.ok),
+            skipped: deployed.skipped || '',
+            error: deployed.error || '',
+            parts: (deployed.parts || []).map((part) => ({
+              part: part.part,
+              ok: Boolean(part.ok),
+              error: part.error || '',
+              detail: part.detail || '',
+            })),
+          };
+          deploys.push({ at: Date.now(), project, branch: row.branch, tag: merged.tag, ...deployed });
+          if (!deployed.ok && !deployed.skipped) {
+            action.alert = ensureDeployAlert(project, row.branch, merged.tag, deployed);
+            // 部署失败就停在这个项目：再合下去只会把更多分支堆到没起来的服务上。
+            actions.push(action);
+            break;
+          }
+        }
+        actions.push(action);
       }
     }
   } finally {
@@ -10737,15 +10954,47 @@ async function giteeAutoTick(reason) {
   }
   const fresh = loadBoard();
   const now = Date.now();
-  logAction(fresh, 'scheduler', 'gitee-audit', { reason: textOf(reason) || 'timer', actions: actions.length });
+  const cfgNow = giteeCfg(fresh);
+  const mergedCount = actions.filter((action) => action.action === 'merge' && action.ok).length;
+  const judgeCount = actions.filter((action) => action.action === 'judge').length;
+  const deployOk = deploys.filter((entry) => entry.ok).length;
+  const deployFailed = deploys.filter((entry) => !entry.ok && !entry.skipped).length;
+  const deploySkipped = deploys.filter((entry) => entry.skipped).length;
+  logAction(fresh, 'scheduler', slot ? 'gitee-slot' : 'gitee-audit', {
+    reason: textOf(reason) || 'timer',
+    slot: slot ? slot.slot : '',
+    actions: actions.length,
+    merged: mergedCount,
+    deploys: deploys.length,
+    deployOk,
+  });
+  const slotLog = slot
+    ? [
+        {
+          at: now,
+          day: slot.day,
+          slot: slot.slot,
+          missed: slot.missed || [],
+          merged: mergedCount,
+          judged: judgeCount,
+          held: actions.filter((action) => action.action === 'push-hold').length,
+          deployOk,
+          deployFailed,
+          deploySkipped,
+        },
+        ...cfgNow.slotLog,
+      ].slice(0, 30)
+    : cfgNow.slotLog;
   fresh.gitee = {
-    ...giteeCfg(fresh),
+    ...cfgNow,
     lastRun: now,
     lastReason: textOf(reason) || 'timer',
-    log: [...actions.map((action) => ({ ...action, at: action.at || now })), ...giteeCfg(fresh).log].slice(0, 60),
+    ...(slot ? { lastSlot: `${slot.day} ${slot.slot}` } : {}),
+    slotLog,
+    log: [...actions.map((action) => ({ ...action, at: action.at || now })), ...cfgNow.log].slice(0, 60),
   };
   saveBoard(fresh);
-  return { at: now, actions };
+  return { at: now, actions, deploys, slot: slot ? { day: slot.day, slot: slot.slot, missed: slot.missed } : null };
 }
 
 async function giteeAutoRoute(req, res) {
@@ -10760,12 +11009,32 @@ async function giteeAutoRoute(req, res) {
   }
   const board = loadBoard();
   const cfg = giteeCfg(board);
+  let changed = false;
   if (body && body.enabled !== undefined) {
     board.gitee = { ...cfg, autoMerge: Boolean(body.enabled) };
-    saveBoard(board);
+    changed = true;
   }
+  if (body && body.deploy !== undefined) {
+    board.gitee = { ...(board.gitee || cfg), deploy: Boolean(body.deploy) };
+    changed = true;
+  }
+  if (body && body.slots !== undefined) {
+    board.gitee = { ...(board.gitee || cfg), slots: normalizeSlots(body.slots) };
+    changed = true;
+  }
+  if (body && body.whitelist !== undefined) {
+    const list = (Array.isArray(body.whitelist) ? body.whitelist : String(body.whitelist).split(/[,，\s]+/))
+      .map((entry) => textOf(entry))
+      .filter(Boolean);
+    if (list.length) {
+      board.gitee = { ...(board.gitee || cfg), whitelist: list };
+      changed = true;
+    }
+  }
+  if (changed) saveBoard(board);
   if (body && body.run === true) {
-    const result = await giteeAutoTick('manual');
+    // 手动「立即盘查」与定时同口径：配置里开了部署就一起部署。
+    const result = await giteeAutoTick('manual', { deploy: giteeCfg(loadBoard()).deploy });
     return sendJson(res, 200, { cfg: giteeCfg(loadBoard()), result });
   }
   return sendJson(res, 200, { cfg: giteeCfg(loadBoard()) });
@@ -17340,16 +17609,29 @@ export function apply(ctx) {
       if (typeof timer.unref === 'function') timer.unref();
       return () => clearInterval(timer);
     });
-    // 每 N 分钟盘查一次 Gitee 分支：无冲突直接合并到 main，有冲突建「整合」焦点。
+    // f-929：Gitee 分支「每天三次合并到 main + 部署」。每 60s 醒一次只为对表：
+    //  - 配了 slots（默认 11:30 / 15:00 / 18:00）→ 到点才跑，一天每个时刻一次；
+    //  - slots 为空 → 回到旧的「每 intervalMin 分钟盘查一次」。
     ctx.effect(() => {
-      const tick = () => {
+      const tick = async () => {
         try {
-          giteeAutoTick('timer').catch(() => {});
+          const cfg = giteeCfg(loadBoard());
+          if (cfg.slots.length) {
+            const due = giteeSlotDue(cfg, Date.now());
+            if (!due) return;
+            await giteeAutoTick(`slot:${due.slot}`, { deploy: cfg.deploy, slot: due });
+            return;
+          }
+          if (!cfg.autoMerge) return;
+          if (Date.now() - cfg.lastRun < cfg.intervalMin * 60000) return;
+          await giteeAutoTick('timer', { deploy: false });
         } catch {
-          /* 单轮失败不拖垮插件 */
+          /* 单轮失败不拖垮插件，下一分钟会再对表 */
         }
       };
-      const timer = setInterval(tick, Math.max(1, giteeCfg(loadBoard()).intervalMin) * 60 * 1000);
+      const timer = setInterval(() => {
+        tick().catch(() => {});
+      }, 60 * 1000);
       if (typeof timer.unref === 'function') timer.unref();
       return () => clearInterval(timer);
     });

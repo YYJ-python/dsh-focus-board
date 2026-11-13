@@ -397,6 +397,34 @@ function useBoard() {
       return Number.isInteger(hours) ? `${hours} 小时` : `${hours.toFixed(1)} 小时`;
     }
 
+    /** 盘查节奏：有固定时刻就说「每天 11:30 / 15:00 / 18:00」，没有才回到间隔。 */
+    function slotsLabel(cfg) {
+      const slots = cfg && Array.isArray(cfg.slots) ? cfg.slots : [];
+      if (slots.length) return `每天 ${slots.join(' / ')}`;
+      return `每 ${intervalLabel(cfg && cfg.intervalMin)}`;
+    }
+
+    /** Gitee 自动合并日志的一句话（面板看着用，排错也读它）。 */
+    function giteeLogLine(entry) {
+      const head = `${entry.project || ''}${entry.branch ? ` ${entry.branch}` : ''}`;
+      if (entry.action === 'merge') {
+        if (!entry.ok) return `${head} · 合并失败：${String(entry.detail || '').slice(0, 80)}`;
+        let line = `${head} · 已合并（tag ${entry.tag || '?'}）`;
+        const deploy = entry.deploy;
+        if (deploy) {
+          if (deploy.ok) line += ` · 部署 ✓ ${(deploy.parts || []).map((part) => part.part).join('/')}`;
+          else if (deploy.skipped) line += ` · 部署跳过（${deploy.skipped}）`;
+          else line += ` · 部署失败：${String(deploy.error || '').slice(0, 60)}`;
+        }
+        return line;
+      }
+      if (entry.action === 'judge') return `${head} · 建整合焦点 ${entry.id || ''}${entry.reused ? '（复用）' : ''}`;
+      if (entry.action === 'push-hold') return `${head} · 推送待授权：${String(entry.detail || '').slice(0, 80)}`;
+      if (entry.action === 'dirty') return `${head} · 有未提交改动：${String(entry.detail || '').slice(0, 60)}`;
+      if (entry.action === 'outside-whitelist') return `${head} · 不在白名单（${entry.files || 0} 个文件改动）`;
+      return `${head} · 跳过：${String(entry.detail || '').slice(0, 80)}`;
+    }
+
     function dot(status) {
       const meta = STATUS_META[status] || STATUS_META.open;
       return h('span', {
@@ -3539,6 +3567,7 @@ function useBoard() {
       const [onlyActive, setOnlyActive] = React.useState(false);
       const [auto, setAuto] = React.useState(null);
       const [autoBusy, setAutoBusy] = React.useState(false);
+      const [slotText, setSlotText] = React.useState('');
       const timerRef = React.useRef(null);
 
       const say = (text) => {
@@ -3566,11 +3595,33 @@ function useBoard() {
         })();
         return () => { alive = false; };
       }, []);
+      // 自动合并时刻由服务端算（slots 去重/升序），输入框只做镜像。
+      const slotKey = auto && Array.isArray(auto.slots) ? auto.slots.join(',') : '';
+      React.useEffect(() => {
+        if (slotKey) setSlotText(slotKey);
+      }, [slotKey]);
 
       const toggleAuto = async (enabled) => {
         const data = await postGiteeAuto({ enabled });
-        if (data) { setAuto(data.cfg); say(enabled ? '自动盘查已开启（每 5 分钟）' : '自动盘查已关闭'); }
-        else say('改自动盘查开关失败');
+        if (data) { setAuto(data.cfg); say(enabled ? `自动合并已开启（${slotsLabel(data.cfg)}）` : '自动合并已关闭'); }
+        else say('改自动合并开关失败');
+      };
+
+      const saveSlots = async () => {
+        setAutoBusy(true);
+        const data = await postGiteeAuto({ slots: slotText });
+        setAutoBusy(false);
+        if (data) {
+          setAuto(data.cfg);
+          say(data.cfg.slots.length ? `自动合并时刻已改为：${data.cfg.slots.join(' / ')}` : '时刻已清空：回到按间隔盘查');
+        } else say('保存自动合并时刻失败');
+      };
+
+      const toggleDeploy = async () => {
+        const next = !(auto && auto.deploy);
+        const data = await postGiteeAuto({ deploy: next });
+        if (data) { setAuto(data.cfg); say(next ? '合并成功后自动部署：开' : '合并成功后自动部署：关'); }
+        else say('改自动部署开关失败');
       };
 
       const runAuto = async () => {
@@ -3580,12 +3631,19 @@ function useBoard() {
         if (!data) { say('盘查请求失败'); return; }
         setAuto(data.cfg);
         const actions = (data.result && data.result.actions) || [];
+        const deploys = (data.result && data.result.deploys) || [];
         if (!actions.length) { say('盘查完成：没有需要处理的分支'); }
         else {
           const merges = actions.filter((a) => a.action === 'merge');
           const judges = actions.filter((a) => a.action === 'judge');
+          const held = actions.filter((a) => a.action === 'push-hold');
           const okMerges = merges.filter((a) => a.ok).length;
-          say(`盘查完成：合并 ${okMerges}/${merges.length} 条，建冲突整合焦点 ${judges.map((j) => j.id).join('、') || 0} 条`);
+          const okDeploys = deploys.filter((d) => d.ok).length;
+          say(
+            `盘查完成：合并 ${okMerges}/${merges.length} 条，部署 ${okDeploys}/${deploys.length} 个${
+              judges.length ? `，建冲突整合焦点 ${judges.map((j) => j.id).join('、')}` : ''
+            }${held.length ? `，推送待授权 ${held.map((h) => h.project).join('、')}` : ''}`,
+          );
         }
         loadStatus(false);
         setBranches({});
@@ -3687,34 +3745,63 @@ function useBoard() {
           h(
             'span',
             { style: { fontWeight: 600, color: auto && auto.autoMerge ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)' } },
-            `自动盘查：${auto && auto.autoMerge ? '开' : '关'}（每 ${intervalLabel(auto && auto.intervalMin)}）`,
+            `自动合并：${auto && auto.autoMerge ? '开' : '关'}（${auto ? slotsLabel(auto) : '…'}）· 部署${auto && auto.deploy ? '开' : '关'}`,
           ),
           h('button', { type: 'button', onClick: () => toggleAuto(!(auto && auto.autoMerge)), style: BUTTON_STYLE }, auto && auto.autoMerge ? '关掉' : '开启'),
-          h('button', { type: 'button', onClick: runAuto, style: { ...BUTTON_STYLE, border: '1px solid var(--dsw-alias-border-l2)' } }, autoBusy ? '盘查中…' : '立即盘查一次'),
+          h('button', { type: 'button', onClick: runAuto, style: { ...BUTTON_STYLE, border: '1px solid var(--dsw-alias-border-l2)' } }, autoBusy ? '执行中…' : '立即执行一次'),
           h(
             'span',
             { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
-            `无冲突 → 直接合并到 main（打 tag 并推）；有冲突 → 建「整合」焦点交给 DSH${auto && auto.lastRun ? ` · 上次 ${agoText(auto.lastRun)}` : ''}`,
+            `无冲突 → 合并到 main（打 tag 并推）${auto && auto.deploy ? ' + 按 tag 部署' : ''}；有冲突 → 建「整合」焦点交给 DSH${auto && auto.lastRun ? ` · 上次 ${agoText(auto.lastRun)}` : ''}`,
           ),
         ),
+        auto
+          ? h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 } },
+              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '每天的执行时刻：'),
+              h('input', {
+                type: 'text',
+                value: slotText,
+                onChange: (event) => setSlotText(event.target.value),
+                placeholder: '11:30, 15:00, 18:00（留空 = 按间隔盘查）',
+                style: {
+                  width: 220,
+                  padding: '4px 8px',
+                  border: '1px solid var(--dsw-alias-border-l1)',
+                  borderRadius: 6,
+                  background: 'var(--dsw-alias-bg-base)',
+                  color: 'var(--dsw-alias-label-primary)',
+                  fontFamily: 'inherit',
+                  fontSize: 12,
+                },
+              }),
+              h('button', { type: 'button', onClick: saveSlots, style: BUTTON_STYLE }, autoBusy ? '保存中…' : '保存时刻'),
+              h('button', { type: 'button', onClick: toggleDeploy, style: BUTTON_STYLE }, `合并后部署：${auto.deploy ? '开' : '关'}`),
+              auto.lastSlot ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `上次到点：${auto.lastSlot}`) : null,
+            )
+          : null,
+        auto && Array.isArray(auto.slotLog) && auto.slotLog.length
+          ? h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+              ...auto.slotLog.slice(0, 5).map((entry, index) =>
+                h(
+                  'div',
+                  { key: `${entry.at}-${index}` },
+                  `${entry.day || ''} ${entry.slot || ''} · 合并 ${entry.merged || 0} · 冲突任务 ${entry.judged || 0} · 待授权 ${entry.held || 0} · 部署成功 ${entry.deployOk || 0} / 失败 ${entry.deployFailed || 0} / 跳过 ${entry.deploySkipped || 0}${
+                    entry.missed && entry.missed.length > 1 ? `（补跑，漏掉的时刻：${entry.missed.join('、')}）` : ''
+                  }`,
+                ),
+              ),
+            )
+          : null,
         auto && Array.isArray(auto.log) && auto.log.length
           ? h(
               'div',
               { style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
               ...auto.log.slice(0, 5).map((entry, index) =>
-                h(
-                  'div',
-                  { key: `${entry.at}-${index}` },
-                  `${agoText(entry.at)} · ${entry.project}${entry.branch ? ` ${entry.branch}` : ''} · ${
-                    entry.action === 'merge'
-                      ? entry.ok
-                        ? `已合并（tag ${entry.tag || '?'}）`
-                        : `合并失败：${String(entry.detail || '').slice(0, 60)}`
-                      : entry.action === 'judge'
-                        ? `建整合焦点 ${entry.id}${entry.reused ? '（复用）' : ''}`
-                        : `跳过：${String(entry.detail || '').slice(0, 60)}`
-                  }`,
-                ),
+                h('div', { key: `${entry.at}-${index}` }, `${agoText(entry.at)} · ${giteeLogLine(entry)}`),
               ),
             )
           : null,
