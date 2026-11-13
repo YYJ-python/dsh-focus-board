@@ -8855,10 +8855,13 @@ async function deployRun(project, part, tag, force) {
   }
 
   const restart = await sshRun(
-    'systemctl stop ' + target.systemd + ' 2>/dev/null; sleep 2; fuser -k ' + target.port + '/tcp 2>/dev/null; sleep 1; systemctl start ' + target.systemd + '; sleep 2; systemctl is-active ' + target.systemd,
+    'systemctl stop ' + target.systemd + ' 2>/dev/null; sleep 2; fuser -k ' + target.port + '/tcp 2>/dev/null; sleep 1; systemctl start ' + target.systemd + '; sleep 2; echo RESTARTED',
     120000,
   );
-  const state = (restart.out || '').trim().split(/\r?\n/).pop() || '';
+  // 单独查 active：fuser 会往 stdout 打 "19000/tcp: 771550"（不带换行），
+  // 混在重启输出最后一行里会变成 "771550active" —— 服务其实起来了却被判失败（2026-11-13 实测）。
+  const activeProbe = await sshRun('systemctl is-active ' + target.systemd, 30000);
+  const state = (activeProbe.out || '').trim().split(/\r?\n/).pop() || '';
   push('重启服务', state === 'active', target.systemd + ' → ' + (state || restart.err || '未知'));
   if (state !== 'active') return fail('服务未能启动（' + (state || '无输出') + '），看 journalctl -u ' + target.systemd);
 
@@ -10478,6 +10481,63 @@ function ensureDeployAlert(project, branch, tag, result) {
   return item.id;
 }
 
+/**
+ * f-930：工作区有已跟踪改动时的合并通道 —— 在临时 worktree 里从 origin/main 合并分支。
+ * 不 checkout 本地、不碰未提交改动；tag 在共享 refs 里，push 后 deploy 照常按 tag。
+ * 为什么需要：协作方的分支常常等不及别人把工作区清干净，旧逻辑一遇 dirty 就整仓跳过。
+ */
+function giteeMergeIsolated(project, branch, sha) {
+  const dir = repoDirOf(project);
+  const steps = [];
+  if (!dir) return { success: false, message: '本地没有这个仓库的 .git', steps };
+  const fetched = gitIn(dir, ['fetch', '--quiet', 'origin'], 240000);
+  if (!fetched.ok) return { success: false, message: `fetch 失败：${fetched.err}`, steps };
+  const main = mainBranchOf(dir);
+  const workdir = path.join(os.tmpdir(), `fb-merge-${project}-${Date.now().toString(36)}`);
+  const add = gitIn(dir, ['worktree', 'add', '--detach', workdir, `origin/${main}`], 120000);
+  if (!add.ok) return { success: false, message: `建临时 worktree 失败：${add.err}`, steps };
+  steps.push(`临时 worktree 基于 origin/${main}（本地工作区不动）`);
+  try {
+    const merged = gitIn(workdir, ['merge', '--no-ff', '--no-edit', textOf(sha) || `origin/${branch}`], 180000);
+    if (!merged.ok) {
+      const conflicts = String(gitIn(workdir, ['diff', '--name-only', '--diff-filter=U']).out || '')
+        .split(/\r?\n/)
+        .filter(Boolean);
+      gitIn(workdir, ['merge', '--abort']);
+      return { success: false, reason: 'conflict', message: `隔离合并被拒（${conflicts.length} 个冲突文件）`, conflicts, steps, detail: merged.err };
+    }
+    steps.push(`已在隔离 worktree 合并 ${branch} → ${main}`);
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    const base = `v${now.getFullYear()}.${pad(now.getMonth() + 1)}.${pad(now.getDate())}`;
+    const taken = new Set(String(gitIn(dir, ['tag', '--list', `${base}*`]).out || '').split(/\r?\n/).filter(Boolean));
+    let tag = base;
+    let index = 2;
+    while (taken.has(tag)) {
+      tag = `${base}.${index}`;
+      index += 1;
+    }
+    const made = gitIn(workdir, ['tag', '-a', tag, '-m', `${tag} @ ${now.toISOString().slice(0, 16).replace('T', ' ')} - merge ${branch} (isolated)`]);
+    if (!made.ok) return { success: false, message: `打 tag 失败：${made.err}`, steps };
+    steps.push(`已打 tag ${tag}`);
+    // 显式 refspec：只推隔离 worktree 的合并结果，不把本地分支/工作区状态带出去。
+    const pushMain = gitIn(workdir, ['push', 'origin', `HEAD:refs/heads/${main}`], 300000);
+    const pushTag = gitIn(workdir, ['push', 'origin', `refs/tags/${tag}`], 300000);
+    if (!pushMain.ok) gitIn(dir, ['tag', '-d', tag]);
+    steps.push(pushMain.ok && pushTag.ok ? `已推送 ${main} 与 ${tag}` : '推送失败');
+    return {
+      success: pushMain.ok && pushTag.ok,
+      tag,
+      steps,
+      isolated: true,
+      message: pushMain.ok && pushTag.ok ? '' : `推送失败：${(pushMain.err || '') || (pushTag.err || '')}`,
+      pushed: { main: pushMain.ok, tag: pushTag.ok },
+    };
+  } finally {
+    gitIn(dir, ['worktree', 'remove', '--force', workdir]);
+  }
+}
+
 async function giteeRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -10910,11 +10970,31 @@ async function giteeAutoTick(reason, opts = {}) {
           actions.push({ at: Date.now(), project, branch: row.branch, action: 'push-hold', detail: `推送未授权：${push.why}` });
           continue;
         }
-        const merged = giteeMerge(project, row.branch, row.sha);
+        let merged = giteeMerge(project, row.branch, row.sha);
+        let isolated = false;
         if (!merged.success && merged.reason === 'dirty') {
-          const dirty = ensureDirtyItem(project, dirtyCount, snap.main);
-          actions.push({ at: Date.now(), project, action: 'dirty', id: dirty.id, detail: merged.message });
-          continue;
+          // f-930：本地工作区脏不再整仓跳过 —— 到临时 worktree 里合，不碰别人未提交的改动。
+          merged = giteeMergeIsolated(project, row.branch, row.sha);
+          isolated = true;
+          if (!merged.success && merged.reason === 'conflict') {
+            const created = createGiteeJudgeItem(project, snap.main || 'main', { ...row, conflict: true, conflicts: merged.conflicts || [] }, '');
+            actions.push({
+              at: Date.now(),
+              project,
+              branch: row.branch,
+              action: 'judge',
+              id: created.id,
+              reused: Boolean(created.reused),
+              files: (merged.conflicts || []).length,
+              isolated: true,
+            });
+            continue;
+          }
+          if (!merged.success) {
+            const dirty = ensureDirtyItem(project, dirtyCount, snap.main);
+            actions.push({ at: Date.now(), project, action: 'dirty', id: dirty.id, detail: merged.message });
+            continue;
+          }
         }
         const action = {
           at: Date.now(),
@@ -10923,6 +11003,7 @@ async function giteeAutoTick(reason, opts = {}) {
           action: 'merge',
           ok: Boolean(merged.success),
           tag: merged.tag || '',
+          isolated,
           detail: merged.message || (merged.steps || []).join('；').slice(0, 300),
         };
         if (merged.success && deployEnabled) {
