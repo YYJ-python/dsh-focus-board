@@ -9,7 +9,7 @@ text; it does not hold an authoritative list of *what is still open and what the
 This plugin owns that list: a plain JSON ledger on disk, a `focus` tool the agent writes through, and
 a strip above the composer that the human reads — both of you looking at the same rows.
 
-> **Since 0.178.0 this is the lean edition (f-991).** Directions, the machine lane, the host
+> **Since 0.178.0 this is the lean edition (f-988).** Directions, the machine lane, the host
 > scheduler, self-diagnosis and the tool registry cost more noise and load than they were worth in
 > practice, so they are gone; the digest is no longer an exhaustive inventory but a short summary
 > anchored on what the human said most recently. The full edition lives in git history (≤ 0.177.0).

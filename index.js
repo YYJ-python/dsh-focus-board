@@ -24,7 +24,7 @@ import YAML from 'yaml';
 
 const NS = 'dsh-focus-board';
 const BOARD_VERSION = 1;
-// f-991：500 条（1.18MB）里绝大部分是已收尾的历史；300 条仍能保住「未收尾 + 近期归档」。
+// f-988：500 条（1.18MB）里绝大部分是已收尾的历史；300 条仍能保住「未收尾 + 近期归档」。
 const MAX_ITEMS = 300;
 const MAX_NOTES = 8;
 const REVIEW_STALE_DAYS = 7;
@@ -38,7 +38,7 @@ const REJUDGE_PROMPT_MARK = '【重新判断】';
 const AUTO_PROMPT_MARK = '【自动推进】';
 
 // 规则全文：只给 `focus brief topic=rules` 与排查用，不再每步注入（每步注入的是下面的 RULES_COMPACT）。
-// f-991：随大方向 / 机机自动 / 自检 / 工具台账一起下线后，规则从 31 条收成 12 条 —— 留下的都是
+// f-988：随大方向 / 机机自动 / 自检 / 工具台账一起下线后，规则从 31 条收成 16 条 —— 留下的都是
 // 「不这样做就会真出事」的边界；机制类说明写进各自文档，不再塞进每一步的上下文。
 const RULES_FULL = `## 焦点台（Focus Board）
 你有一份持久、跨会话的任务账本，工具名 \`focus\`。它不是记忆检索：它是唯一权威的待办与结论清单，用户和你读同一份清单。规则：
@@ -124,7 +124,7 @@ function emptyBoard() {
 }
 
 /**
- * f-990（减负）：账本读盘的进程内缓存。
+ * f-988（减负）：账本读盘的进程内缓存。
  *
  * 实测（2026-11-20，5.58MB 真账本）：一次 `JSON.parse` 51ms。而 60 秒一次的定时器会
  * `loadBoard()` 4~5 次、每个模型步的注入段又会各读一次（未收尾/经验/工具三段 = 3 次），
@@ -165,7 +165,7 @@ function loadBoard() {
     // 账本里除了 items 还有一堆「账本级」字段（loop / choiceLog / gitee / rejudge / sched…）。
     // 这里以前只挑认识的那几个返回，结果新加的字段每次读盘就被静默丢掉 —— 踩过两次
     // （v0.18 的 choiceLog、2026-11-04 的 sched）。现在把不认识的顶层键原样带回来。
-    // f-991：大方向 / 工具台账 / 调度器退役后，这几类顶层键不再往回带（否则每写一次盘都把历史包袱抄一遍）。
+    // f-988：大方向 / 工具台账 / 调度器退役后，这几类顶层键不再往回带（否则每写一次盘都把历史包袱抄一遍）。
     const LEGACY_KEYS = new Set(['directions', 'dirSeq', 'dirBrief', 'dirBriefDay', 'tools', 'toolSeq', 'rejudge']);
     const known = new Set(['version', 'seq', 'loop', 'choiceLog', 'lessons', 'lessonSeq', 'secretIndex', 'items', 'recentHuman', 'sched', 'superFocus', 'hiddenChains', 'humanCursor', 'humanScanAt']);
     const extras = {};
@@ -363,7 +363,7 @@ function saveBoard(board) {
   // 因为 mergeBoardSidecar 只并旁路字段，不并 items。
   // 做法：落盘前先把磁盘上的 items 并回来（同 id 取 updatedAt 新的），再裁容量。
   try {
-    // f-990：走缓存（不再每次写盘都重解析 5.6MB）。缓存键是纳秒 mtime，外部写入照样能看见。
+    // f-988：走缓存（不再每次写盘都重解析 5.6MB）。缓存键是纳秒 mtime，外部写入照样能看见。
     const onDisk = readBoardDisk();
     // f-663：sched 的只增不减字段也要在写盘前并一次（不然 tick 的旧快照会把轮换记录抹掉）。
     mergeSchedAppendOnly(board, onDisk && onDisk.sched);
@@ -410,7 +410,7 @@ function saveBoard(board) {
     board.items = kept;
     if (dropped > 0) logAction(board, 'scheduler', 'items-evicted', { count: dropped });
   }
-  // f-991 瘦身：把退役功能的残余从账本里清掉（sched 只留三样旁路数据）。
+  // f-988 瘦身：把退役功能的残余从账本里清掉（sched 只留三样旁路数据）。
   // 实测旧账本 sched 占 0.54MB、actions 1.3MB；这两块对现在的插件已经没有任何用途。
   if (board.sched && typeof board.sched === 'object') {
     const keep = ['sessionLabels', 'machineSessions', 'labelTombstones'];
@@ -421,7 +421,7 @@ function saveBoard(board) {
   if (Array.isArray(board.actions) && board.actions.length > ACTION_LOG_MAX) {
     board.actions = board.actions.slice(-ACTION_LOG_MAX);
   }
-  // f-990：不再缩进写（实测 5.58MB → 3.3MB，落盘与下次解析都更快）。
+  // f-988：不再缩进写（实测 5.58MB → 3.3MB，落盘与下次解析都更快）。
   // 账本是机器状态，人看的是面板；要看排版可 `node -e "console.log(JSON.stringify(require(...),null,2))"`。
   const tmp = `${file}.${process.pid}.tmp`;
   const payload = `${JSON.stringify(board)}\n`;
@@ -442,7 +442,7 @@ function openItems(board) {
 
 /** 未收尾条目，超级焦点排第一。 */
 function humanOpen(board) {
-  // f-991：车道（lane）概念已下线 —— 未收尾就是未收尾，不再分「人的」与「机机的」。
+  // f-988：车道（lane）概念已下线 —— 未收尾就是未收尾，不再分「人的」与「机机的」。
   const list = openItems(board);
   // 超级焦点永远排第一：面板与注入都按这个顺序取第一条。
   const superId = textOf(board && board.superFocus && board.superFocus.id);
@@ -463,7 +463,7 @@ function oneLine(item) {
   const progress = planProgress(item.plan);
   const stage = progress.total > 0 ? ` (${progress.done}/${progress.total})` : '';
   const tail = next ? `下一步 ${next}` : conclusion ? `结论 ${conclusion}` : '';
-  // f-991：车道已下线，list 里不再有「机机 / 已被方向收录」前缀。
+  // f-988：车道已下线，list 里不再有「机机 / 已被方向收录」前缀。
   return `${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
 }
 
@@ -554,7 +554,7 @@ function reviewMark(state) {
   return '';
 }
 
-/* ── 超级焦点（f-991 精简）──────────────────────────────────────────
+/* ── 超级焦点（f-988 精简）──────────────────────────────────────────
  * 人的注意力是稀缺资源，账本再全也需要一条「现在最该看这条」的指针。
  * 精简后只保留**人指定**这一档（f-831 就是人指定在用）：
  *  · 唯一：账本里最多一条；
@@ -603,7 +603,7 @@ function superAction(board, args, now = Date.now()) {
 }
 
 /**
- * 注入用摘要（f-991「求精」）：不再全量盘点，只回答一件事 ——
+ * 注入用摘要（f-988「求精」）：不再全量盘点，只回答一件事 ——
  * **人最近说了什么，那些话现在走到哪了。**
  *
  * 取数口径（全部来自账本事实，不猜）：
@@ -4012,7 +4012,7 @@ async function deployRoute(req, res) {
 function statusRoute(req, res) {
   if (!isLoopback(req)) return sendJson(res, 403, { error: 'forbidden' });
   const busy = [...BUSY.values()].map((entry) => ({ label: entry.label, startedAt: entry.startedAt }));
-  // 只报「现在在干什么」：调度/队列在 f-991 已随自动化一起下线。
+  // 只报「现在在干什么」：调度/队列在 f-988 已随自动化一起下线。
   let boardInfo = null;
   try {
     const board = loadBoard();
@@ -6004,7 +6004,7 @@ function humanPromptsOf(sessionId, sinceSeq) {
  * 只扫最近两天有动静的会话；插件注入与运行时上下文一律跳过；每条方向积压满额就不再收。
  */
 /**
- * 扫一轮「人自己说的话」，只记账、不再自动建条目（f-991）。
+ * 扫一轮「人自己说的话」，只记账、不再自动建条目（f-988）。
  *
  * 为什么要它：注入摘要要以**人的原始提示词**为中心（而不是机器归纳过的标题），
  * 所以需要一份近期的真人原话。以前的实现（intakeScan）会按方向关键词把话拆成条目，
@@ -6103,7 +6103,7 @@ async function chainHideRoute(req, res) {
   return sendJson(res, 200, { ok: true, hiddenChains: board.hiddenChains });
 }
 
-// f-991：动作日志只用来解释「最近发生了什么」，8000 条（1.3MB）对排查没有额外价值；2000 条足够回溯。
+// f-988：动作日志只用来解释「最近发生了什么」，8000 条（1.3MB）对排查没有额外价值；2000 条足够回溯。
 const ACTION_LOG_MAX = 2000;
 
 /** 记一条动作。actor: human | machine | scheduler。 */
@@ -6337,4 +6337,4 @@ export function apply(ctx) {
     ctx.effect(() => ctx.webServer.register({ kind: 'exact', path: `${prefix}/deploy`, handler: deployRoute }));
   }
 }
-// f-991 recompose：精简版（切大方向 / 机机自动 / 自检 / 工具台账，注入改「以人话为中心」）
+// f-988 recompose：精简版（切大方向 / 机机自动 / 自检 / 工具台账，注入改「以人话为中心」）
