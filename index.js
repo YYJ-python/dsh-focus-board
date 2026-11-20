@@ -440,16 +440,11 @@ function openItems(board) {
   return board.items.filter(isOpen).sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
 }
 
-/**
- * 两条车道：human（人机协作，进「焦点」页）+ auto（机器自留地，进「机机」页）。
- * 机机条目由大方向驱动、不需要人介入，所以绝不能混进人的待办计数与晨报建议里。
- *
- * 例外：人提的方向内问题（lane:'auto' 但 origin:'human'）**进焦点页** ——
- * 它是人自己写下的具体需求，必须被看见，而且允许人直接插手（不套机机那条紧箍咒）。
- */
+/** 未收尾条目，超级焦点排第一。 */
 function humanOpen(board) {
-  const list = openItems(board).filter((item) => item.lane !== 'auto' || item.origin === 'human');
-  // 超级焦点永远排第一（f-362/f-368）：人、连发循环、面板都按这个顺序取第一条。
+  // f-991：车道（lane）概念已下线 —— 未收尾就是未收尾，不再分「人的」与「机机的」。
+  const list = openItems(board);
+  // 超级焦点永远排第一：面板与注入都按这个顺序取第一条。
   const superId = textOf(board && board.superFocus && board.superFocus.id);
   if (!superId) return list;
   const idx = list.findIndex((item) => item.id === superId);
@@ -468,16 +463,8 @@ function oneLine(item) {
   const progress = planProgress(item.plan);
   const stage = progress.total > 0 ? ` (${progress.done}/${progress.total})` : '';
   const tail = next ? `下一步 ${next}` : conclusion ? `结论 ${conclusion}` : '';
-  // 机器自留地的条目标一下：读 list 的时候一眼能分清「人的待办」和「机器在干的活」。
-  // 人提的方向内问题要标清「已被哪条方向收录、机器在推、你仍可直接插手」——不然它会看起来
-  // 像机器自己派的活，人就不敢动了。
-  const lane =
-    item.lane === 'auto' && item.origin === 'human'
-      ? `[🙋已被 ${item.directionId || '大方向'} 收录｜机机在推｜你可直接插手] `
-      : item.lane === 'auto'
-        ? `[机机${item.directionId ? ` ${item.directionId}` : ''}] `
-        : '';
-  return `${lane}${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
+  // f-991：车道已下线，list 里不再有「机机 / 已被方向收录」前缀。
+  return `${item.id} ${item.status} ${item.title}${stage}${tail ? `｜${tail}` : ''}`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -884,7 +871,6 @@ function chainNodeOf(item) {
     id: row.id,
     title: String(row.title || '').slice(0, 40),
     status: row.status,
-    lane: row.lane || 'human',
     origin: textOf(row.origin) || '',
     progress: planProgress(row.plan),
     next: textOf(row.next).replace(/\s+/g, ' ').trim().slice(0, 120),
@@ -2847,7 +2833,6 @@ function itemTone(item, now, liveAt) {
     (kind === 'choice' && !item.decision);
   if (waiting) return 'attention';
   if (liveAt && now - liveAt < LIVE_WINDOW_MS) return 'active';
-  if (item.lane === 'auto') return 'machine';
   if (now - Number(item.updatedAt || 0) > 3 * DAY_MS) return 'idle';
   const text = `${textOf(item.title)} ${textOf(item.next)} ${textOf(item.intent)}`;
   if (OPS_HINT_RE.test(text)) return 'ops';
