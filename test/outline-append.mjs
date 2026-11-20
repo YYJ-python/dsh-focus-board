@@ -26,12 +26,13 @@ export {
   parseOutlineSections as __parse,
   outlinePayload as __payload,
   loadBoard as __load,
-  OUTLINE_APPEND_RE as __re,
+  CREED as __CREED,
+  MAXIMS as __MAXIMS,
 };
 `,
   'utf8',
 );
-const { __append, __parse, __payload, __load, __re } = await import(copyPath.href);
+const { __append, __parse, __payload, __load, __CREED, __MAXIMS } = await import(copyPath.href);
 
 let pass = 0;
 const ok = (cond, name) => {
@@ -99,19 +100,8 @@ process.env.DSH_HOME = home2;
 const seeded = __append({ section: 'maxim', name: '种子后的新句', line: '说明。' });
 ok(seeded.ok && seeded.existed === false, '没有大纲文件时也能追加');
 const seededPayload = __payload();
-ok(seededPayload.creed.length === 3, '种子文件保留灵魂三条');
-ok(seededPayload.maxims.length === 13, '种子文件 = 12 条兜底格言（含 BE WATER）+ 新加的 1 条');
+ok(seededPayload.creed.length === __CREED.length + __MAXIMS.length + 1, `种子文件是一节信条并续编号（${__CREED.length + __MAXIMS.length} + 1）`);
+ok(seededPayload.drift.counts.total === __CREED.length + __MAXIMS.length + 1, '追加后总数 = 种子 15 + 新加 1');
 ok(seededPayload.sectionsFromFile === true, 'payload 读的是种子文件');
 
-// 8) 语料路由：命中「加到大纲/加一句语录」，不误伤「再加一条规则」
-const shouldHit = [
-  '你帮我在焦点台大纲中新增如下：举一反三',
-  '加到大纲：时间就是生命',
-  '加一句语录：欲速则不达',
-  '大纲里再加一条格言',
-];
-const shouldMiss = ['再加一条规则：所有 SQL 必须带 WHERE', '把这条经验加到 lessons 里', '大纲页的样式再调一下'];
-ok(shouldHit.every((s) => __re.test(s)), '四种「加到大纲」说法都命中');
-ok(shouldMiss.every((s) => !__re.test(s)), '普通需求不被劫走');
-
-console.log(pass > 0 ? `\n全部通过（${pass} 断言）` : '\n没有断言');
+console.log(process.exitCode ? `\n有失败（${pass} 通过）` : pass > 0 ? `\n全部通过（${pass} 断言）` : '\n没有断言');

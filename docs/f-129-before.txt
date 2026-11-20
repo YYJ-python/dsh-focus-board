@@ -1,8 +1,0 @@
-焦点台调度体检 · 2026/11/6 10:32:33
-账本 C:\Users\tieshou\.dsh\focus-board\board.json（1214 KB）· 模式 collab · 上次盘点 0 分钟前
-动作 1200 条｜tick 883（74%，其中心跳保底 0）  ← 偏多，日志窗口被心跳吃掉
-空转残留 0 条
-机机条目 52 条：blocked 13 / done 29 / dropped 7 / open 2 / doing 1
-队列空
-死会话嫌疑 35 条（seen.at 超 6 小时没动）：f-6(seq 16905, 11.0 小时前)、f-48(seq 1422, 10.4 小时前)、f-49(seq 1422, 10.4 小时前)、f-50(seq 1422, 10.4 小时前)、f-51(seq 300, 1.4 天前)、f-52(seq 300, 1.4 天前)
-真信号：direction-queued×3、auto-revived×3、auto-stuck×1

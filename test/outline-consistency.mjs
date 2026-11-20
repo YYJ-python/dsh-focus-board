@@ -54,31 +54,33 @@ const full = __payload();
 ok(full.drift.fromFile === true, '文件完整时 fromFile=true');
 ok(full.drift.missingInFile.length === 0, '文件完整时没有「文件里找不到」的条目');
 ok(full.drift.fallbackSections.length === 0, '文件完整时没有缺节兜底');
+ok((full.maxims || []).length === 0 && (full.creed || []).length > 0, '信条-only 时 payload 不再用旧格言常量补一遍（面板不重复）');
 ok(__brief().text.includes('[大纲漂移]') === false, '正常时 brief 不出现漂移提示');
 
-// 2) 删掉一条格言：这一条会从注入里消失 → 漂移必须点名
+// 2) 删掉一条：这一条会从注入里消失 → 漂移必须点名（信条是 N. 编号格式）
 const missingName = __MAXIMS[0].name;
 const withoutOne = seed
   .split(/\r?\n/)
-  .filter((line) => !(line.startsWith('- **') && line.includes(missingName)))
+  .filter((line) => !line.includes(missingName))
   .join('\n');
 fs.writeFileSync(outlinePath, withoutOne, 'utf8');
 const partial = __payload();
 ok(partial.drift.missingInFile.length === 1, '少一条 → missingInFile 恰好 1 条');
 ok(partial.drift.missingInFile[0].includes(missingName), `missingInFile 点名了「${missingName}」`);
 ok(__brief().text.includes('[大纲漂移]') && __brief().text.includes(missingName), 'brief 带漂移提示且点名缺的那条');
-ok(partial.maxims.length === __MAXIMS.length - 1, '注入也确实少了这一条（不是假报警）');
+ok(partial.drift.counts.total === __CREED.length + __MAXIMS.length - 1, '注入也确实少了这一条（不是假报警）');
 
-// 3) 两节都没了：注入回退常量，但要明确说是兜底
+// 3) 一条都没解析到：注入回退常量，但要明确说是兜底
 fs.writeFileSync(outlinePath, '# 焦点台大纲\n\n## 目标\n\n只有目标\n', 'utf8');
 const fallback = __payload();
 ok(fallback.drift.fromFile === false, '缺节时 fromFile=false');
-ok(fallback.drift.fallbackSections.join(',') === 'creed,maxims', '两节都标成 fallback');
+ok(fallback.drift.fallbackSections.join(',') === 'creed', '没有可解析条目时标成 fallback');
 ok(fallback.creed.length === __CREED.length && fallback.maxims.length === __MAXIMS.length, '兜底时注入仍是完整的常量');
 ok(__brief().text.includes('文件缺节'), 'brief 说明是代码兜底');
 
 // 4) 纯函数直接喂文本，结论一致
 ok(__drift(seed).missingInFile.length === 0, '__drift(完整文本) 无漂移');
-ok(__drift('## 格言\n- **只有一条。** 说明\n').fallbackSections.join(',') === 'creed', '单节体检出缺的灵魂节');
+ok(__drift('## 格言\n- **只有一条。** 说明\n').fallbackSections.length === 0, '有一条可解析就不算缺节');
+ok(__drift('## 格言\n- **只有一条。** 说明\n').missingInFile.length === __CREED.length + __MAXIMS.length, '常量里那些条目全部会被漂移点名');
 
-console.log(pass > 0 ? `\n全部通过（${pass} 断言）` : '\n没有断言');
+console.log(process.exitCode ? `\n有失败（${pass} 通过）` : pass > 0 ? `\n全部通过（${pass} 断言）` : '\n没有断言');

@@ -9,10 +9,7 @@
  *     从 f-774 派生却没挂父 —— closeAction 的「子项未收尾、主线不许沉默收尾」闸
  *     （index.js 的 derivedOpen 段）只认 parentId/links，不挂父就永远不触发。
  *
- * 两条判据拆成纯函数测：
- *   ① inferParentFromRuns —— 机机会话开新条目时，从 sched.runs 找「本会话正在跑、
- *      30 分钟内派过、仍在办」的那条当父；窗口外/已收尾/别的会话一律不推断。
- *   ② missingChainLinks —— 结论点名了未收尾 f-N，图里没有边就返回缺边的 id。
+ * 判据： *   missingChainLinks —— 结论点名了未收尾 f-N，图里没有边就返回缺边的 id。
  *
  * 跑法：node test/chain-link.mjs
  */
@@ -31,10 +28,10 @@ fs.mkdirSync(tmpDir, { recursive: true });
 const copyPath = new URL(`./index-chain-link-${process.pid}.mjs`, tmpDir);
 fs.writeFileSync(
   copyPath,
-  `${src}\nexport { inferParentFromRuns as __inferParent, missingChainLinks as __missingLinks, chainEdges as __chainEdges };\n`,
+  `${src}\nexport { missingChainLinks as __missingLinks, chainEdges as __chainEdges };\n`,
   'utf8',
 );
-const { __inferParent, __missingLinks, __chainEdges } = await import(`${copyPath.href}?t=${Date.now()}`);
+const { __missingLinks, __chainEdges } = await import(`${copyPath.href}?t=${Date.now()}`);
 
 let pass = 0;
 const ok = (cond, name, extra = '') => {
@@ -50,48 +47,6 @@ const ok = (cond, name, extra = '') => {
 const now = Date.now();
 const MIN = 60 * 1000;
 
-/* ── ① inferParentFromRuns ───────────────────────────────────────────── */
-
-const machineBoard = {
-  items: [
-    { id: 'f-a', status: 'open' },
-    { id: 'f-b', status: 'doing' },
-    { id: 'f-c', status: 'done' },
-    { id: 'f-d', status: 'open' },
-  ],
-  sched: {
-    runs: {
-      'f-a': { autoSessionId: 'sess-1', autoSentAt: now - 5 * MIN },
-      'f-c': { autoSessionId: 'sess-1', autoSentAt: now - 3 * MIN },
-      'f-d': { autoSessionId: 'sess-2', autoSentAt: now - 50 * MIN },
-      'f-b': { autoSessionId: 'sess-2', autoSentAt: now - 10 * MIN },
-    },
-  },
-};
-
-ok(
-  __inferParent(machineBoard, 'sess-1', now) === 'f-a',
-  '本会话 5 分钟前派过、仍在办 → 推断为父',
-  __inferParent(machineBoard, 'sess-1', now),
-);
-ok(
-  __inferParent(machineBoard, 'sess-1', now) !== 'f-c',
-  '已收尾条目不当父（f-c 3 分钟前派过但 done）',
-  __inferParent(machineBoard, 'sess-1', now),
-);
-ok(__inferParent(machineBoard, 'sess-2', now) === 'f-b', '同会话多条时取最近派发的那条');
-ok(__inferParent(machineBoard, 'sess-3', now) === '', '没被派过的会话（人机的）不推断');
-ok(
-  __inferParent({ items: [{ id: 'f-x', status: 'open' }], sched: { runs: { 'f-x': { autoSessionId: 'sess-9', autoSentAt: now - 240 * MIN } } } }, 'sess-9', now) === '',
-  '超过 3 小时窗口不推断（宁可没链，不挂错父）',
-);
-ok(
-  __inferParent({ items: [{ id: 'f-x', status: 'open' }], sched: { runs: { 'f-x': { autoSessionId: 'sess-9', autoSentAt: now - 60 * MIN } } } }, 'sess-9', now) === 'f-x',
-  '长任务跑 1 小时再开条目也要挂上父（f-792 实测：首版 30 分钟窗口漏掉）',
-);
-ok(__inferParent({ items: [], sched: {} }, 'sess-1', now) === '', '空账本不炸');
-
-/* ── ② missingChainLinks ─────────────────────────────────────────────── */
 
 const board = {
   items: [
@@ -165,8 +120,6 @@ ok(deduped.filter((e) => e.from === 'f-742' && e.to === 'f-760').length === 1, '
 
 /* ── ④ 源码级装配断言（纯函数没人调用 = 白改）──────────────────────────── */
 
-ok(/enforceMachineLane\(item\);\s*\n\s*\/\/ f-786/.test(src), 'openAction 在 enforceMachineLane 之后接了 f-786 推断');
-ok(/inferParentFromRuns\(board, sessionId, now\)/.test(src), 'openAction 真的调用了 inferParentFromRuns');
 ok(/missingChainLinks\(board, item, live\)/.test(src), 'closeAction 真的调用了 missingChainLinks');
 ok(/const edges = chainEdges\(board, graph\.edges\)/.test(src), 'payload 的图真的改用 chainEdges');
 

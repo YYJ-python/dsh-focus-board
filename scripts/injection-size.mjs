@@ -22,7 +22,7 @@ const copy = path.join(tmpDir, `index-size-${Date.now()}.mjs`);
 fs.writeFileSync(
   copy,
   fs.readFileSync(SRC, 'utf8') +
-    '\nexport { RULES_COMPACT as RULES, RULES_FULL, digest, outlineDigest, grantsDigest, lessonDigest, toolDigest, loadBoard, loadOutline, creedBlock };\n',
+    '\nexport { RULES_COMPACT as RULES, RULES_FULL, digest, outlineDigest, grantsDigest, lessonDigest, loadBoard, loadOutline, creedBlock };\n',
 );
 const m = await import('file://' + copy.replace(/\\/g, '/').replace(/^\//, ''));
 const board = m.loadBoard();
@@ -33,7 +33,6 @@ const parts = [
   ['open-items（未收尾清单）', m.digest(board)],
   ['grants（授权摘要）', m.grantsDigest()],
   ['lessons（经验标题）', m.lessonDigest(board)],
-  ['tools（工具留档）', m.toolDigest(board)],
 ];
 let total = 0;
 for (const [name, text] of parts) {

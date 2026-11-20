@@ -102,7 +102,8 @@ const close = (items, id, args) => {
   ok(/f-\d|编号/.test(result.text), 'B2 拒绝信息要提到「编号」');
 }
 {
-  const next = item('f-742', { origin: 'machine', lane: 'auto', directionId: 'd-23' });
+  // f-786 之后：点名了还不够，账本里必须有那条边（这里子项 links 指回本条）。
+  const next = item('f-742', { origin: 'machine', links: [{ to: 'f-11', kind: 'relates', note: '接棒' }] });
   const { result } = close([item('f-11', { origin: 'human' }), next], 'f-11', {
     conclusion: '怎么验：打开货盘看板看合计。下一步：f-742 继续冲刷财务预测。',
   });

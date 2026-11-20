@@ -114,48 +114,6 @@ if (!window.__dshFocusBoardBooted) {
       }
     }
 
-    /** 连发状态落账本：F5 之后、或下一个会话里，都还读得到「停在哪一轮、为什么停」。 */
-    async function postLoop(payload) {
-      try {
-        const response = await fetch(`${API}loop`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!response.ok) return null;
-        return await response.json();
-      } catch {
-        return null;
-      }
-    }
-
-    /** 大方向：留档 / 启停 / 退役 / 删除（卡片上默认只露查阅，管理动作在 ⚙ 里）。 */
-    async function postDirection(payload) {
-      try {
-        const response = await fetch(`${API}directions`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const data = await response.json().catch(() => null);
-        // 校验不过（例如工作空间不合格）也要把原因带回来，不能只显示「保存失败」。
-        if (!response.ok) return { error: (data && data.error) || `HTTP ${response.status}` };
-        return data;
-      } catch {
-        return null;
-      }
-    }
-
-    /** 大方向：读一次（顺手拿工作空间候选）。 */
-    async function getDirections() {
-      try {
-        const response = await fetch(`${API}directions`);
-        if (!response.ok) return null;
-        return await response.json();
-      } catch {
-        return null;
-      }
-    }
 
     async function getGrants() {
       try {
@@ -274,7 +232,7 @@ function ensureFocusPulseStyle() {
 function framePrompt(item, body) {
   const text = String(body == null ? '' : body).trim();
   if (text.startsWith('【焦点 ')) return text;
-  const meta = [item && item.status ? item.status : 'open', (item && item.directionId) || '无方向', (item && item.kind) || 'task'].join(' · ');
+  const meta = [item && item.status ? item.status : 'open', (item && item.kind) || 'task'].join(' · ');
   const head = `【焦点 ${(item && item.id) || '?'}】${(item && item.title) || ''}\n（${meta}）`;
   return text ? `${head}\n\n${text}` : head;
 }
@@ -617,15 +575,14 @@ function useBoard() {
      * 审核发生在点击之前（话摆在按钮旁边），点击本身就是发送，不再有「复制→粘贴→回车」。
      */
     function PromptSend(props) {
-      const { text, editing, busy, compact, sentAt, onChange, onToggleEdit, onReset, onSend, loop, lockWhy } = props;
+      const { text, editing, busy, compact, sentAt, onChange, onToggleEdit, onReset, onSend, lockWhy } = props;
       const label = '发给这条会话的提示词';
       const locked = typeof lockWhy === 'string' && lockWhy !== '';
       // 卡上另一个写操作在跑：整张卡一起锁，连「发送」也不许叠进去。
       const cardLocked = Boolean(props.cardLocked);
       const cardLockWhy = typeof props.cardLockWhy === 'string' ? props.cardLockWhy : '';
       const cardLockLabel = typeof props.cardLockLabel === 'string' ? props.cardLockLabel : '';
-      // 「停止连发」永远可点（它是刹车），其余情况三选一都真正禁用按钮。
-      const blocked = loop && loop.on ? false : busy || cardLocked || locked;
+      const blocked = busy || cardLocked || locked;
       const blockWhy = busy
         ? '正在发送，等这次返回再点'
         : cardLocked
@@ -703,45 +660,25 @@ function useBoard() {
               disabled: Boolean(blocked),
               onClick: () => {
                 if (blocked) return;
-                if (!loop) {
-                  onSend();
-                  return;
-                }
-                if (loop.on) {
-                  loop.stop();
-                  return;
-                }
-                // 能自动推进的：发 + 连续推进；否则只能单发（等你/缺授权/待回填/结论过期）。
-                if (loop.ok) loop.start();
-                else onSend();
+                onSend();
               },
-              title: blocked
-                ? `${blockWhy}（按钮已禁用，点不动）`
-                : loop && loop.on
-                  ? '停止这一条的自动推进'
-                  : loop && loop.ok
-                    ? '发出去后自动接着推进：发 → 等它跑完 → 按账本重算 → 再发，直到卡在你身上或账本没有下一步'
-                    : `发出去（这条现在只能单发：${(loop && loop.why) || '原因不明'}）`,
+              title: blocked ? `${blockWhy}（按钮已禁用，点不动）` : '发出去（只发这一次）',
               style: {
                 ...BUTTON_STYLE,
-                border: `1px solid ${loop && loop.on ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
-                color: loop && loop.on ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)',
+                border: '1px solid var(--dsw-alias-brand-primary)',
+                color: 'var(--dsw-alias-brand-primary)',
                 fontWeight: 600,
                 opacity: blocked ? 0.45 : 1,
                 cursor: blocked ? 'not-allowed' : 'pointer',
               },
             },
-            loop && loop.on
-              ? `■ 停止自动推进（第 ${loop.round} 轮）`
-              : busy
-                ? '发送中…'
-                : cardLocked
-                  ? `等待「${cardLockLabel || '当前动作'}」…`
-                  : locked
-                    ? '▶ 发到这条会话（同对话在跑）'
-                    : loop && loop.ok
-                      ? '▶ 发到这条会话（之后自动接着推进）'
-                      : '▶ 发到这条会话',
+            busy
+              ? '发送中…'
+              : cardLocked
+                ? `等待「${cardLockLabel || '当前动作'}」…`
+                : locked
+                  ? '▶ 发到这条会话（同对话在跑）'
+                  : '▶ 发到这条会话',
           ),
           h(
             'button',
@@ -835,7 +772,7 @@ function useBoard() {
         const body = cleanPromptBody(item, raw);
         const next = String(item.next || '').trim();
         const filler = body || (next ? `下一步：${next}` : '按账本上的下一步继续。');
-        const meta = [item.status || 'open', item.directionId || '无方向', item.kind || 'task'].join(' · ');
+        const meta = [item.status || 'open', item.kind || 'task'].join(' · ');
         return `【焦点 ${item.id}】${item.title}\n（${meta}）\n\n${filler}`;
       };
 
@@ -1027,58 +964,51 @@ function useBoard() {
     }
 
     /* ---------------------------------------------------------------- */
-    /* 持续推进：单发变连发                                              */
+    /* 卡内状态的 UI 通知（f-991：连发状态机退役，只留重渲染总线）        */
     /* ---------------------------------------------------------------- */
 
-    /**
-     * 连发状态机放在模块级：面板切走/重挂载不丢，只有 F5 才会断（断点记录在账本里，
-     * 轮次与「上次发给谁」都还在，不会算错账）。
-     * 每轮的动作固定为：取最新账本 → 挑一条 loop.ok 的 → 发它的（实时重算的）提示词
-     * → 等该会话跑完 → 用 status:'round' 记一轮 → 再取最新账本挑下一条。
-     */
-    const LOOP = {
-      on: false,
-      round: 0,
-      itemId: '',
-      // 连发钉在哪一条上：空 = 按账本挑最该推进的；有值 = 只跑这条，它一卡就停。
-      pin: '',
-      // 连续几轮账本零变化；超过 SPIN_LIMIT 才停（不是为了省轮数，是为了别对着空气转）。
-      spin: 0,
-      nudge: '',
-      phase: 'idle',
-      stop: { kind: '', why: '', at: 0, round: 0 },
-      log: [],
+    // 同一个对话里「谁在跑」与「谁在重新判断」是模块级 Map/Set，改动不会自己触发 React 重渲染；
+    // 这些通知就是让卡片立刻变灰/解锁的那一下。它不做任何发送，只是 UI 总线。
+    const UI_TICK = {
       listeners: new Set(),
       emit() {
         [...this.listeners].forEach((fn) => {
           try {
             fn();
           } catch {
-            /* 面板刷新失败不该影响连发本身 */
+            /* 某个订阅者失败不该影响别的卡片 */
           }
         });
       },
-      say(text) {
-        this.log.push(`${new Date().toLocaleTimeString('zh-CN', { hour12: false })} ${text}`);
-        while (this.log.length > 12) this.log.shift();
-        this.emit();
-      },
-      stop(reason) {
-        this.on = false;
-        this.phase = 'idle';
-        if (reason) this.say(reason);
-        else this.emit();
-      },
     };
 
-    function useLoop() {
+    function useUiTick() {
       const [, bump] = React.useState(0);
       React.useEffect(() => {
         const fn = () => bump((n) => n + 1);
-        LOOP.listeners.add(fn);
-        return () => LOOP.listeners.delete(fn);
+        UI_TICK.listeners.add(fn);
+        return () => UI_TICK.listeners.delete(fn);
       }, []);
-      return LOOP;
+      return UI_TICK;
+    }
+
+    /** 推进中卡片的停因（只列「谁正占着它」，不再有连发那一档）。 */
+    function pullingReasons(item) {
+      if (!item || !item.id) return [];
+      const reasons = [];
+      const op = cardOpOf(item.id);
+      if (op) reasons.push(`正在执行「${op.label}」`);
+      if (judgingOf(item.id)) reasons.push('正在重新判断');
+      const holder = busyOf(sessionOf(item));
+      if (holder && holder.itemId === item.id && !op) reasons.push('这个对话正在推进它');
+      if (item.live && (item.tone || '') !== 'attention') reasons.push('它的会话 5 分钟内刚有动静');
+      return reasons;
+    }
+
+    /** 推进中卡片上统一的一句话：为什么点不动、在等什么。 */
+    function pullingHint(reasons) {
+      const why = (reasons || []).slice(0, 2).join('、');
+      return `${why || '它正在被推进'}：这张卡已锁住并折叠（防止两个动作叠在一起），等这一轮跑完自动放开`;
     }
 
     /* ---------------------------------------------------------------- */
@@ -1103,7 +1033,7 @@ function useBoard() {
       if (!itemId) return;
       if (on) JUDGING.add(itemId);
       else JUDGING.delete(itemId);
-      LOOP.emit();
+      UI_TICK.emit();
     }
 
     function busyOf(sessionId) {
@@ -1114,7 +1044,7 @@ function useBoard() {
     function setBusy(sessionId, itemId) {
       if (!sessionId) return;
       SESSION_BUSY.set(sessionId, { itemId, at: Date.now() });
-      LOOP.emit();
+      UI_TICK.emit();
     }
 
     function clearBusy(sessionId, itemId) {
@@ -1124,7 +1054,7 @@ function useBoard() {
       // 只有占用者本人能清，避免把别人刚接手的占用清掉
       if (itemId && current.itemId !== itemId) return;
       SESSION_BUSY.delete(sessionId);
-      LOOP.emit();
+      UI_TICK.emit();
     }
 
     /** 这一个对话此刻是不是正在跑一轮（只能看见已挂载的那个会话）。 */
@@ -1180,7 +1110,7 @@ function useBoard() {
       if (current) return current;
       const op = { label, at: Date.now() };
       CARD_OP.set(itemId, op);
-      LOOP.emit();
+      UI_TICK.emit();
       return op;
     }
 
@@ -1190,40 +1120,10 @@ function useBoard() {
       // 只让发起者解锁：万一期间被别的动作接手，不要误清别人的锁。
       if (label && current.label !== label) return;
       CARD_OP.delete(itemId);
-      LOOP.emit();
+      UI_TICK.emit();
     }
 
-    /**
-     * 「这条此刻正被推着走」——推进中的卡要变灰、自动折叠、不许展开，
-     * 把人的注意力让给真正等他动手的条目（望月 2026-11-05）。
-     *
-     * 只认四类能同时被两个座位拿到的证据，不猜：
-     *   1) 本页有写操作在途（CARD_OP，含发送 / 回填 / 决策 / 收尾 / 切待定 / 复核 / 连发）；
-     *   2) 本页「自动推进（连发）」正钉在这条上（LOOP.pin）；
-     *   3) 这条正在被重新判断（JUDGING，发出去到会话跑完之间）；
-     *   4) 宿主说它的会话 5 分钟内有动静（item.live）且不是「等你」的条目
-     *      —— 「等你」的条目哪怕刚有动静也必须可读可展开，否则人没法接着动手。
-     * 返回原因数组：空数组 = 没在推进。
-     */
-    function pullingReasons(item, loop) {
-      if (!item || !item.id) return [];
-      const reasons = [];
-      const op = cardOpOf(item.id);
-      if (op) reasons.push(`正在执行「${op.label}」`);
-      if (judgingOf(item.id)) reasons.push('正在重新判断');
-      const pinned = loop && loop.on && loop.pin === item.id;
-      if (pinned) reasons.push(`正在自动推进（第 ${Number(loop.round || 0) + 1} 轮）`);
-      const holder = busyOf(sessionOf(item));
-      if (holder && holder.itemId === item.id && !op && !pinned) reasons.push('这个对话正在推进它');
-      if (item.live && (item.tone || '') !== 'attention') reasons.push('它的会话 5 分钟内刚有动静');
-      return reasons;
-    }
 
-    /** 推进中卡片上统一的一句话：为什么点不动、在等什么。 */
-    function pullingHint(reasons) {
-      const why = (reasons || []).slice(0, 2).join('、');
-      return `${why || '它正在被推进'}：这张卡已锁住并折叠（防止两个动作叠在一起），等这一轮跑完自动放开`;
-    }
 
     async function pollUntil(pred, timeoutMs, stepMs) {
       const start = Date.now();
@@ -1274,199 +1174,12 @@ function useBoard() {
       ledger_unreadable: '账本读不到',
     };
 
-    /** 可推进的条目按优先级排：有步骤链的先（那是真在动的事），其次最久没轮到的。 */
-    function orderPool(snapshot) {
-      // 超级焦点永远第一个被连发（f-368）：连发循环按这个顺序取，取到它就一直推到底。
-      const superId = (snapshot && snapshot.superFocus && snapshot.superFocus.id) || '';
-      return (snapshot.open || [])
-        .filter((item) => item.loop && item.loop.ok)
-        .sort((a, b) => {
-          const nearSuper = (item) => (superId && item.id === superId ? 1 : 0);
-          if (nearSuper(a) !== nearSuper(b)) return nearSuper(b) - nearSuper(a);
-          const stepsA = (a.progress && a.progress.total) || 0;
-          const stepsB = (b.progress && b.progress.total) || 0;
-          if (stepsB !== stepsA) return stepsB - stepsA;
-          return (a.lastRoundAt || 0) - (b.lastRoundAt || 0);
-        });
-    }
 
-    /** 账本里的停因画像：谁还能跑，谁分别卡在哪种"人"身上。 */
-    function blockersOf(snapshot) {
-      const blockers = (snapshot && snapshot.loop && snapshot.loop.blockers) || {};
-      const ids = (list) => (Array.isArray(list) ? list.map((entry) => entry.id) : []);
-      return {
-        human: ids(blockers.human),
-        authorization: ids(blockers.authorization),
-        policy: ids(blockers.policy),
-        verify: ids(blockers.verify),
-        review: ids(blockers.review),
-        waiting: ids(blockers.waiting),
-      };
-    }
 
-    function blockerSentence(map) {
-      const parts = [];
-      if (!map) return '';
-      if (map.human.length) parts.push(`等你决策或确认 ${map.human.join('、')}`);
-      if (map.authorization.length) parts.push(`缺你授权 ${map.authorization.join('、')}`);
-      if (map.policy.length) parts.push(`规则或禁区拦住 ${map.policy.join('、')}`);
-      if (map.verify.length) parts.push(`等你回填 ${map.verify.join('、')}`);
-      if (map.review.length) parts.push(`待你复核 ${map.review.join('、')}`);
-      if (map.waiting.length) parts.push(`等前置条件 ${map.waiting.join('、')}`);
-      return parts.join('；');
-    }
 
-    /** 一轮前后比对用的指纹：状态、下一步、进展、步骤链。 */
-    function itemDigest(item) {
-      const steps = Array.isArray(item.plan) ? item.plan.map((step) => step.state).join('') : '';
-      return [item.status, item.next, item.lastNote, item.decision ? item.decision.optionId : '', steps].join('|');
-    }
 
-    /** 跑一轮。返回 {ok:true} 或 {stop, why}。 */
-    async function loopRound(props) {
-      const snapshot = await getBoard();
-      if (!snapshot) return { stop: 'ledger_unreadable', why: '读不到账本，停' };
-      const pool = orderPool(snapshot).filter((entry) => (LOOP.pin ? entry.id === LOOP.pin : true));
-      if (pool.length === 0) {
-        if (LOOP.pin) {
-          // 钉住的这条不再合格：说清它为什么停，而不是含糊地「没有条目」。
-          const pinned = (snapshot.open || []).find((entry) => entry.id === LOOP.pin);
-          if (!pinned) return { stop: 'all_done', why: `${LOOP.pin} 已经不在未收尾清单里了` };
-          const why = (pinned.loop && pinned.loop.why) || '这条已不能自动推进';
-          return { stop: 'need_human', why: `${LOOP.pin} 停下：${why}` };
-        }
-        const empty = (snapshot.open || []).length === 0;
-        return {
-          stop: empty ? 'all_done' : 'need_human',
-          why: empty ? '账本里没有未收尾的条目' : `没有能自动推进的条目：${blockerSentence(blockersOf(snapshot)) || '都在等前置条件'}`,
-        };
-      }
 
-      const item = pool[0];
-      LOOP.itemId = item.id;
-      LOOP.phase = 'sending';
-      LOOP.emit();
-      const before = itemDigest(item);
-      // 提示词每轮都重新取：Host 每次按账本现状生成，上一轮的 next 已经写进去了。
-      // 上一轮零变化的话，把这件事附在后面一起发过去。
-      const text = framePrompt(item, LOOP.nudge ? `${item.resumePrompt}\n\n${LOOP.nudge}` : item.resumePrompt);
-      try {
-        await sendIntoSession(props, item, text);
-      } catch (error) {
-        return { stop: 'send_failed', why: `发到 ${item.id} 失败：${String((error && error.message) || error)}` };
-      }
-      diag({ event: 'loop-send', id: item.id, round: LOOP.round + 1, chars: String(text || '').length });
-      const sid = sessionOf(item);
-      await postItem({ id: item.id, status: 'sent', prompt: text, sessionId: sid });
-      // 这个对话被本轮占住：同对话的其它焦点在这一轮结束前都是锁的。
-      setBusy(sid, item.id);
-      const done = (result) => {
-        clearBusy(sid, item.id);
-        return result;
-      };
 
-      LOOP.phase = 'waiting';
-      LOOP.say(`第 ${LOOP.round + 1} 轮：已发 ${item.id}，等它跑完…`);
-      let outcome;
-      try {
-        outcome = await waitSessionIdle(props, sid, 30 * 60 * 1000);
-      } catch (error) {
-        return done({ stop: 'wait_failed', why: `等 ${item.id} 跑完时出错：${String((error && error.message) || error)}` });
-      }
-      if (!outcome.finished) {
-        return done({ stop: 'round_timeout', why: `${item.id} 30 分钟还没跑完，会话仍在跑（不能叠第二条）` });
-      }
-      if (!outcome.started) LOOP.say(`${item.id}：没观察到它跑起来，按已完成处理`);
-
-      // 这一轮推没推动：拉最新账本，比对状态/下一步/进展/步骤链。
-      const after = await getBoard();
-      const fresh = after && (after.open || []).find((entry) => entry.id === item.id);
-      const changed = Boolean(fresh) && itemDigest(fresh) !== before;
-      await postItem({
-        id: item.id,
-        status: 'round',
-        changed,
-        note: changed ? '' : '这一轮账本没有变化（next / 进展 / 步骤都没动）',
-      });
-      LOOP.round += 1;
-      LOOP.phase = 'idle';
-      if (changed) {
-        LOOP.spin = 0;
-        LOOP.nudge = '';
-        LOOP.say(`第 ${LOOP.round} 轮完成：${item.id}（账本已更新）`);
-        return done({ ok: true });
-      }
-      // 没推动也不立刻停：把「上一轮白跑了」这件事告诉它，让它换做法或写清卡在哪。
-      LOOP.spin += 1;
-      LOOP.nudge =
-        '上一轮账本没有任何变化（next / 进展 / 步骤都没动）。这次别重复上一轮的做法：要么换一个具体的动作把它推进一格，要么用 focus update 把「到底卡在哪、缺什么」写清楚，让人一眼能接手。';
-      LOOP.say(`第 ${LOOP.round} 轮完成：${item.id}，账本没变化（连续 ${LOOP.spin} 轮）`);
-      if (LOOP.spin >= SPIN_LIMIT) {
-        return done({
-          stop: 'no_progress',
-          why: `${item.id} 连续 ${LOOP.spin} 轮在账本上零变化：它没在推进，先停下由人看一眼卡在哪`,
-        });
-      }
-      return done({ ok: true });
-    }
-
-    /** 连发驱动：一直跑到真的没有下一步为止（没有轮数上限，只有真实终点）。 */
-    async function loopRun(props) {
-      let end = null;
-      while (LOOP.on) {
-        // eslint-disable-next-line no-await-in-loop
-        const result = await loopRound(props);
-        if (!result.ok) {
-          end = result;
-          break;
-        }
-      }
-      if (!end) end = { stop: 'stopped', why: '你点了停止' };
-      LOOP.on = false;
-      LOOP.phase = 'idle';
-      LOOP.stop = { kind: end.stop, why: end.why, at: Date.now(), round: LOOP.round };
-      LOOP.say(`${STOP_KIND[end.stop] || '结束'}：${end.why}`);
-      const snapshot = await getBoard();
-      const tail = blockerSentence(blockersOf(snapshot));
-      await postLoop({
-        on: false,
-        round: LOOP.round,
-        max: 0,
-        stopKind: end.stop,
-        stopWhy: tail ? `${end.why}｜还差人：${tail}` : end.why,
-        itemId: LOOP.itemId,
-      });
-      LOOP.pin = '';
-      LOOP.emit();
-    }
-
-    /** 对某一条开始连发：一直推进，直到它卡在人身上或账本没有下一步。 */
-    function startLoopFor(props, item, say) {
-      if (LOOP.on) {
-        say('已经在连发中，先停掉当前这条');
-        return;
-      }
-      if (!item.loop || !item.loop.ok) {
-        say(`「${item.id}」现在不能自动推进：${(item.loop && item.loop.why) || '原因不明'}`);
-        return;
-      }
-      const lockedBy = lockReasonFor(item, '', liveRunningSession(props));
-      if (lockedBy) {
-        say(lockedBy);
-        return;
-      }
-      LOOP.pin = item.id;
-      LOOP.round = 0;
-      LOOP.spin = 0;
-      LOOP.nudge = '';
-      LOOP.itemId = item.id;
-      LOOP.on = true;
-      LOOP.phase = 'sending';
-      LOOP.stop = { kind: '', why: '', at: 0, round: 0 };
-      LOOP.say(`对 ${item.id} 开始持续推进，不设轮数上限；它一卡在人身上就停`);
-      postLoop({ on: true, round: 0, max: 0, stopKind: '', stopWhy: '', itemId: item.id });
-      loopRun(props);
-    }
 
     /* ---------------------------------------------------------------- */
     /* Seat 1: the composer dock strip                                    */
@@ -1687,126 +1400,6 @@ function useBoard() {
     // f-235：与宿主侧同步收到 10 分钟 —— 排队超过 10 分钟的提示词，内容多半已经不合时宜。
     const RUNNER_DEAD_JOB_MS = 10 * 60 * 1000;
 
-    function useJobRunner(props, items, setBoard, say) {
-      const itemsRef = React.useRef(items);
-      itemsRef.current = items;
-      // 回调一律走 ref：面板每 5 秒轮询一次会重渲染，若把 props / say 放进 effect deps，
-      // 15 秒定时器会被反复重置、永远轮不到触发（2026-11-06 抽共享执行器时查到）。
-      const propsRef = React.useRef(props);
-      propsRef.current = props;
-      const setBoardRef = React.useRef(setBoard);
-      setBoardRef.current = setBoard;
-      const sayRef = React.useRef(say);
-      sayRef.current = say;
-      React.useEffect(() => {
-        const timer = setInterval(async () => {
-          if (RUNNER_BUSY) return;
-          RUNNER_BUSY = true;
-          const props = propsRef.current;
-          try {
-            const response = await fetch(`${API}sched`);
-            if (!response.ok) return;
-            const data = await response.json();
-            const cfg = (data && data.cfg) || {};
-            if (!cfg.enabled) return;
-            // 宿主自己执行的任务不在面板这边排队，直接跳过（否则会把它们误判成 dropped）。
-            const jobs = (cfg.jobs || [])
-              .filter((entry) => entry && entry.executor !== 'host')
-              .slice()
-              .sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
-            const job = jobs[0];
-            if (!job) return;
-            const report = async (result, note) => {
-              try {
-                await fetch(`${API}sched`, {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ report: true, jobId: job.id, result, note }),
-                });
-              } catch {
-                /* 下一轮重来 */
-              }
-            };
-            // 队首卡死会堵住整条队列：超过 30 分钟未执行的直接判 stale 出队。
-            // 大方向例外：0 点排的活儿，人早上打开面板照样该跑（但超过一天就作废）。
-            const staleLimit = job.kind === 'direction' ? 24 * 60 * 60 * 1000 : RUNNER_DEAD_JOB_MS;
-            if (Date.now() - Number(job.at || 0) > staleLimit) {
-              diag({ event: 'runner-stale', job: job.id, item: job.itemId });
-              await report(
-                'stale',
-                job.kind === 'direction' ? '排了一整天都没被执行，作废' : '超过 30 分钟没被执行，判过期出队',
-              );
-              return;
-            }
-            // 大方向默认由宿主自己发（不需要浏览器）；只在显式交回面板时才在这里处理。
-            // 大方向：没有 item，直接按 direction 记录的目标会话发。
-            // 它就是要发进「当前这条会话」，所以不能套下面「防自激」那条限制。
-            if (job.kind === 'direction' && job.executor !== 'host') {
-              const dir =
-                (data.directions || []).find((entry) => entry && entry.id === job.directionId) || null;
-              const text = String(job.prompt || (dir && dir.prompt) || '');
-              if (!text) return report('skipped', '这条大方向没有提示词');
-              const target = String((dir && dir.sessionId) || props.sessionId || '');
-              if (!target) return report('skipped', '没有可用的会话');
-              diag({ event: 'runner-direction', job: job.id, direction: job.directionId, target });
-              await sendIntoSession(props, { sendSessionId: target }, text);
-              await report('done', 'direction');
-              sayRef.current(`大方向已发起：「${(dir && dir.title) || job.directionId}」`);
-              return;
-            }
-            // 机机：大方向派出来的活。条目在 board.machine（人的 open 里没有它），
-            // 所以按需拉一次整块面板，拿它的 resumePrompt 与会话。
-            if (job.kind === 'auto') {
-              const full = await fetch(`${API}board`)
-                .then((response) => (response.ok ? response.json() : null))
-                .catch(() => null);
-              const target = ((full && full.machine) || []).find((row) => row.id === job.itemId);
-              if (!target) return report('dropped', '账本里没有这条了');
-              // f-335：排队期间条目被改过（updatedAt 变大）→ 这轮不发，直接出队。
-              if (job.itemUpdatedAt && Number(target.updatedAt || 0) > Number(job.itemUpdatedAt)) {
-                return report('dropped', '排队期间条目被改过（updatedAt 变大）');
-              }
-              if (!target.sessionId) return report('skipped', '没有会话归属');
-              const text = framePrompt(target, String(target.resumePrompt || '') || continuePrompt(target));
-              diag({ event: 'runner-auto', job: job.id, item: target.id, round: job.round, status: target.status, chars: text.length });
-              await sendIntoSession(props, { sendSessionId: target.sessionId }, text);
-              await report('done', 'auto');
-              sayRef.current(`机机推进：${target.id}「${target.title}」第 ${job.round || 1} 轮`);
-              return;
-            }
-            const item = itemsRef.current.find((row) => row.id === job.itemId);
-            if (!item) return report('dropped', '账本里没有这条了');
-            const target = sessionOf(item);
-            if (!target) return report('skipped', '没有会话归属');
-            if (target === props.sessionId) return report('skipped', '目标是当前会话（防自激）');
-            if (job.kind === 'rejudge') {
-              // 关键补丁：对话变了才排得出 rejudge，但同一对话里我自己刚说过话也算「变了」，
-              // 所以发送前再验一次「还有没有活可干」，没活就直接收尾，避免空转烧 token。
-              const text =
-                item.rejudgePrompt ||
-                `【重新判断】${item.id}「${item.title}」：请结合当下的代码与文档重新判断一次；结论写在答复里，该变的用 focus update / close 反映到账本。`;
-              diag({ event: 'runner-rejudge', job: job.id, item: item.id });
-              await sendIntoSession(props, item, text);
-              const next = await postItem({ id: item.id, lastJudgeAt: Date.now() });
-              if (next) setBoardRef.current(next);
-              await report('done', 'rejudge');
-              sayRef.current(`自动重新判断已发出：「${item.id}」`);
-              return;
-            }
-            if (job.kind === 'send') {
-              diag({ event: 'runner-send', job: job.id, item: item.id });
-              startLoopFor(props, item, say);
-              await report('done', 'send');
-              return;
-            }
-            await report('skipped', `未知动作 ${job.kind}`);
-          } finally {
-            RUNNER_BUSY = false;
-          }
-        }, 15000);
-        return () => clearInterval(timer);
-      }, []);
-    }
 
     function FocusStrip(props) {
       const [board, setBoard, refresh] = useBoard();
@@ -1862,8 +1455,6 @@ function useBoard() {
         setBoard,
         flash,
       );
-      const loop = useLoop();
-
       /**
        * 条带这边同样「一张卡一次只许一个动作」：点 ✓ 之后到账本返回之前，
        * 这张卡的 ✓ / 展开 / 发送都点不动（以前 ✓ 没有任何在途状态，连点两下会写两次）。
@@ -1903,8 +1494,6 @@ function useBoard() {
       // 这样连"手动拖拽对话宽度"都会自动跟随（--dsh-composer-card-max-width 由 DSH 维护）。
       const [expandedId, setExpandedId] = React.useState('');
       // （活跃自动收缩在 FocusPanel 里做：条带没有 latest，放在这儿会 ReferenceError）
-      // 常驻执行器：对话页开着就能消费调度队列（不依赖「调度」子页是否被打开）
-      useJobRunner(props, items, setBoard, flash);
       const mine = items.filter((item) => sessionOf(item) && sessionOf(item) === props.sessionId);
       if (mine.length === 0 && status === '') return null;
 
@@ -1966,11 +1555,9 @@ function useBoard() {
             { style: { marginLeft: 'auto' } },
             status !== ''
               ? status
-              : LOOP.on
-                ? `连发中 · 第 ${LOOP.round + 1} 轮（去面板可停）`
-                : folded
-                  ? ''
-                  : '点「▶ 发到这条会话」直接送出提示词（不跳转）；全部条目在顶部「焦点台」页',
+              : folded
+                ? ''
+                : '点「▶ 发到这条会话」直接送出提示词（不跳转）；全部条目在顶部「焦点台」页',
           ),
           h(
             'button',
@@ -2005,7 +1592,7 @@ function useBoard() {
             item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total}` : '';
           const badge = ownerBadge(item);
           // 推进中：整条变灰、不许展开、右上角换成微动态图标（望月 2026-11-05）。
-          const pulling = pullingReasons(item, loop);
+          const pulling = pullingReasons(item);
           if (stripBusyId === item.id) pulling.push('正在收尾');
           const locked = pulling.length > 0;
           const lockHint = pullingHint(pulling);
@@ -2187,14 +1774,6 @@ function useBoard() {
               onToggleEdit: () => toggleEdit(item),
               onReset: () => resetDraft(item),
               onSend: () => send(item),
-              loop: {
-                on: loop.on && loop.pin === item.id,
-                round: loop.round,
-                ok: Boolean(item.loop && item.loop.ok),
-                why: (item.loop && item.loop.why) || '',
-                start: () => startLoopFor(props, item, flash),
-                stop: () => LOOP.stop('你点了停止'),
-              },
                   }),
                 )
               : null,
@@ -3045,7 +2624,6 @@ function useBoard() {
             ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `在等：${item.stall.note}`)
             : null,
           item.next ? h('div', { style: { fontSize: 12, lineHeight: '18px' } }, `下一步：${item.next}`) : null,
-        h(SubagentStrip, { list: item.subagents }),
           busy
             ? h(
                 'div',
@@ -3503,29 +3081,7 @@ function useBoard() {
       );
     }
 
-    async function getGiteeAuto() {
-      try {
-        const response = await fetch(`${API}gitee-auto`);
-        if (!response.ok) return null;
-        return await response.json();
-      } catch {
-        return null;
-      }
-    }
 
-    async function postGiteeAuto(payload) {
-      try {
-        const response = await fetch(`${API}gitee-auto`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        if (!response.ok) return null;
-        return await response.json();
-      } catch {
-        return null;
-      }
-    }
 
     async function getGitee(view, repo) {
       try {
@@ -3565,9 +3121,6 @@ function useBoard() {
       const [armed, setArmed] = React.useState('');
       const [unpushed, setUnpushed] = React.useState({});
       const [onlyActive, setOnlyActive] = React.useState(false);
-      const [auto, setAuto] = React.useState(null);
-      const [autoBusy, setAutoBusy] = React.useState(false);
-      const [slotText, setSlotText] = React.useState('');
       const timerRef = React.useRef(null);
 
       const say = (text) => {
@@ -3586,68 +3139,7 @@ function useBoard() {
           if (showAt) say(`已重扫 ${data.rows.length} 个项目`);
         } else say('读取 git 状态失败');
       };
-      React.useEffect(() => { loadStatus(false); }, []);
-      React.useEffect(() => {
-        let alive = true;
-        (async () => {
-          const data = await getGiteeAuto();
-          if (alive && data) setAuto(data.cfg);
-        })();
-        return () => { alive = false; };
-      }, []);
-      // 自动合并时刻由服务端算（slots 去重/升序），输入框只做镜像。
-      const slotKey = auto && Array.isArray(auto.slots) ? auto.slots.join(',') : '';
-      React.useEffect(() => {
-        if (slotKey) setSlotText(slotKey);
-      }, [slotKey]);
 
-      const toggleAuto = async (enabled) => {
-        const data = await postGiteeAuto({ enabled });
-        if (data) { setAuto(data.cfg); say(enabled ? `自动合并已开启（${slotsLabel(data.cfg)}）` : '自动合并已关闭'); }
-        else say('改自动合并开关失败');
-      };
-
-      const saveSlots = async () => {
-        setAutoBusy(true);
-        const data = await postGiteeAuto({ slots: slotText });
-        setAutoBusy(false);
-        if (data) {
-          setAuto(data.cfg);
-          say(data.cfg.slots.length ? `自动合并时刻已改为：${data.cfg.slots.join(' / ')}` : '时刻已清空：回到按间隔盘查');
-        } else say('保存自动合并时刻失败');
-      };
-
-      const toggleDeploy = async () => {
-        const next = !(auto && auto.deploy);
-        const data = await postGiteeAuto({ deploy: next });
-        if (data) { setAuto(data.cfg); say(next ? '合并成功后自动部署：开' : '合并成功后自动部署：关'); }
-        else say('改自动部署开关失败');
-      };
-
-      const runAuto = async () => {
-        setAutoBusy(true);
-        const data = await postGiteeAuto({ run: true });
-        setAutoBusy(false);
-        if (!data) { say('盘查请求失败'); return; }
-        setAuto(data.cfg);
-        const actions = (data.result && data.result.actions) || [];
-        const deploys = (data.result && data.result.deploys) || [];
-        if (!actions.length) { say('盘查完成：没有需要处理的分支'); }
-        else {
-          const merges = actions.filter((a) => a.action === 'merge');
-          const judges = actions.filter((a) => a.action === 'judge');
-          const held = actions.filter((a) => a.action === 'push-hold');
-          const okMerges = merges.filter((a) => a.ok).length;
-          const okDeploys = deploys.filter((d) => d.ok).length;
-          say(
-            `盘查完成：合并 ${okMerges}/${merges.length} 条，部署 ${okDeploys}/${deploys.length} 个${
-              judges.length ? `，建冲突整合焦点 ${judges.map((j) => j.id).join('、')}` : ''
-            }${held.length ? `，推送待授权 ${held.map((h) => h.project).join('、')}` : ''}`,
-          );
-        }
-        loadStatus(false);
-        setBranches({});
-      };
 
       const loadBranches = async (repo, refresh) => {
         if (!refresh && openRepo === repo) { setOpenRepo(''); return; }
@@ -3728,83 +3220,7 @@ function useBoard() {
       return h(
         'div',
         { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              flexWrap: 'wrap',
-              padding: '8px 10px',
-              border: '1px solid var(--dsw-alias-border-l1)',
-              borderRadius: 8,
-              background: 'var(--dsw-alias-bg-layer-1)',
-            },
-          },
-          h(
-            'span',
-            { style: { fontWeight: 600, color: auto && auto.autoMerge ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)' } },
-            `自动合并：${auto && auto.autoMerge ? '开' : '关'}（${auto ? slotsLabel(auto) : '…'}）· 部署${auto && auto.deploy ? '开' : '关'}`,
-          ),
-          h('button', { type: 'button', onClick: () => toggleAuto(!(auto && auto.autoMerge)), style: BUTTON_STYLE }, auto && auto.autoMerge ? '关掉' : '开启'),
-          h('button', { type: 'button', onClick: runAuto, style: { ...BUTTON_STYLE, border: '1px solid var(--dsw-alias-border-l2)' } }, autoBusy ? '执行中…' : '立即执行一次'),
-          h(
-            'span',
-            { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
-            `无冲突 → 合并到 main（打 tag 并推）${auto && auto.deploy ? ' + 按 tag 部署' : ''}；有冲突 → 建「整合」焦点交给 DSH${auto && auto.lastRun ? ` · 上次 ${agoText(auto.lastRun)}` : ''}`,
-          ),
-        ),
-        auto
-          ? h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 12 } },
-              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '每天的执行时刻：'),
-              h('input', {
-                type: 'text',
-                value: slotText,
-                onChange: (event) => setSlotText(event.target.value),
-                placeholder: '11:30, 15:00, 18:00（留空 = 按间隔盘查）',
-                style: {
-                  width: 220,
-                  padding: '4px 8px',
-                  border: '1px solid var(--dsw-alias-border-l1)',
-                  borderRadius: 6,
-                  background: 'var(--dsw-alias-bg-base)',
-                  color: 'var(--dsw-alias-label-primary)',
-                  fontFamily: 'inherit',
-                  fontSize: 12,
-                },
-              }),
-              h('button', { type: 'button', onClick: saveSlots, style: BUTTON_STYLE }, autoBusy ? '保存中…' : '保存时刻'),
-              h('button', { type: 'button', onClick: toggleDeploy, style: BUTTON_STYLE }, `合并后部署：${auto.deploy ? '开' : '关'}`),
-              auto.lastSlot ? h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `上次到点：${auto.lastSlot}`) : null,
-            )
-          : null,
-        auto && Array.isArray(auto.slotLog) && auto.slotLog.length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-              ...auto.slotLog.slice(0, 5).map((entry, index) =>
-                h(
-                  'div',
-                  { key: `${entry.at}-${index}` },
-                  `${entry.day || ''} ${entry.slot || ''} · 合并 ${entry.merged || 0} · 冲突任务 ${entry.judged || 0} · 待授权 ${entry.held || 0} · 部署成功 ${entry.deployOk || 0} / 失败 ${entry.deployFailed || 0} / 跳过 ${entry.deploySkipped || 0}${
-                    entry.missed && entry.missed.length > 1 ? `（补跑，漏掉的时刻：${entry.missed.join('、')}）` : ''
-                  }`,
-                ),
-              ),
-            )
-          : null,
-        auto && Array.isArray(auto.log) && auto.log.length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 2, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-              ...auto.log.slice(0, 5).map((entry, index) =>
-                h('div', { key: `${entry.at}-${index}` }, `${agoText(entry.at)} · ${giteeLogLine(entry)}`),
-              ),
-            )
-          : null,
+
         h(
           'div',
           { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
@@ -4301,237 +3717,6 @@ function useBoard() {
       );
     }
 
-    /** 调度子看板：只读。节奏全由宿主调度器决定，人这里只看不改（望月 2026-11-04）。 */
-    function SchedPanel() {
-      const [cfg, setCfg] = React.useState(null);
-      const [actions, setActions] = React.useState([]);
-      // f-734：截流丢下的人话。只读展示，不给「收编」按钮 —— 收编是 AI 那一步的事。
-      const [unclaimed, setUnclaimed] = React.useState(null);
-      React.useEffect(() => {
-        let alive = true;
-        const load = async () => {
-          try {
-            const response = await fetch(`${API}sched`);
-            if (response.ok) {
-              const data = await response.json();
-              if (alive && data && data.cfg) setCfg(data.cfg);
-              if (alive && data && data.unclaimed) setUnclaimed(data.unclaimed);
-            }
-            const logRes = await fetch(`${API}actions?limit=30`);
-            if (logRes.ok) {
-              const logData = await logRes.json();
-              if (alive && logData && Array.isArray(logData.rows)) setActions(logData.rows);
-            }
-          } catch {
-            /* 下一轮再说 */
-          }
-        };
-        load();
-        const timer = setInterval(load, 10000);
-        return () => { alive = false; clearInterval(timer); };
-      }, []);
-
-      if (!cfg) return h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '读取调度状态…');
-
-      const jobs = Array.isArray(cfg.jobs) ? cfg.jobs : [];
-      const runs = cfg.runs && typeof cfg.runs === 'object' ? cfg.runs : {};
-      const runRows = Object.entries(runs)
-        .map(([itemId, run]) => ({ itemId, run, at: Number((run.at || []).slice(-1)[0] || 0) }))
-        .sort((a, b) => b.at - a.at)
-        .slice(0, 14);
-      const chip = (text, tone) =>
-        h(
-          'span',
-          {
-            style: {
-              padding: '2px 8px',
-              borderRadius: 999,
-              border: `1px solid ${tone || 'var(--dsw-alias-border-l1)'}`,
-              color: tone || 'var(--dsw-alias-label-secondary)',
-              fontSize: 12,
-            },
-          },
-          text,
-        );
-
-      return h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-        h(
-          'div',
-          { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' } },
-          '调度器是唯一决定「什么时候该重新判断、什么时候该发送」的地方；客户端只负责执行并把结果回报回来。这里只读，不提供任何按钮。',
-        ),
-        h(
-          'div',
-          { style: { color: 'var(--dsw-alias-label-secondary)', lineHeight: '20px' } },
-          '触发条件（v0.61 起）：只认「新增的 AI 回答」—— 每条回答的正文拿去和各条焦点的关键词比对，命中够分才把那条排进「重新判断」；人发提示词、插件自己发包都不再触发，插件自己催出来的回答也会跳过。',
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
-          chip(cfg.enabled ? '调度：运行中' : '调度：已暂停', cfg.enabled ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-warn-primary)'),
-          chip(`当期模式：${cfg.modeLabel || (cfg.mode === 'collab' ? '人机协同' : '人类休息')}`, cfg.mode === 'collab' ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'),
-          chip(`每 ${cfg.tickSec}s 盘一次`),
-          chip(`最小间隔 ${cfg.minGapMin} 分钟`),
-          chip(`每条每小时最多 ${cfg.maxPerHour} 次`),
-          chip(`每轮最多产出 ${cfg.maxPerTick} 条`),
-          chip(`级联发送：${cfg.cascade ? '开' : '关'}`, cfg.cascade ? 'var(--dsw-alias-brand-primary)' : ''),
-          chip(`待执行 ${jobs.length}`, jobs.length ? 'var(--dsw-alias-state-warn-primary)' : ''),
-          chip(
-            cfg.machineWindow
-              ? `机器窗口 ${cfg.machineWindow.startHour}–${cfg.machineWindow.endHour}`
-              : '机器窗口 全天',
-            cfg.machineWindow ? 'var(--dsw-alias-brand-primary)' : '',
-          ),
-          chip(`上次 tick ${cfg.lastTick ? agoText(cfg.lastTick) : '尚未运行'}`),
-        ),
-        (() => {
-          const scan = cfg.scan || null;
-          if (!scan) return null;
-          const rows = Array.isArray(scan.rows) ? scan.rows.slice(-8).reverse() : [];
-          return h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-            h(
-              'div',
-              { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } },
-              `上一次回答扫描 · 命中 ${scan.matched || 0} 条${scan.at ? ` · ${agoText(scan.at)}` : ''}`,
-            ),
-            rows.length === 0
-              ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '最近没有新回答（人不说话、机器不答，就没有可判断的东西）')
-              : rows.map((row, index) =>
-                  h(
-                    'div',
-                    { key: `scan-${index}`, style: { display: 'flex', gap: 8, fontSize: 12 } },
-                    h('span', { style: { flex: '0 0 60px', color: 'var(--dsw-alias-label-secondary)' } }, row.itemId || '-'),
-                    h(
-                      'span',
-                      { style: { flex: '0 0 96px', color: row.matched ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)' } },
-                      row.matched ? '命中 · 排判断' : row.why === 'plugin' ? '插件所发 · 跳过' : '不相关 · 跳过',
-                    ),
-                    h('span', { style: { flex: '0 0 54px', color: 'var(--dsw-alias-label-secondary)' } }, `#${row.seq || 0}`),
-                    h(
-                      'span',
-                      { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } },
-                      (Array.isArray(row.hits) ? row.hits.join(' · ') : '').slice(0, 90) || '-',
-                    ),
-                  ),
-                ),
-          );
-        })(),
-        (() => {
-          if (!unclaimed) return null;
-          const rows = Array.isArray(unclaimed.rows) ? unclaimed.rows : [];
-          const openCount = Number(unclaimed.openRows || 0);
-          const over = openCount > Number(unclaimed.threshold || 0);
-          return h(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-            h(
-              'div',
-              {
-                style: {
-                  fontWeight: 600,
-                  fontSize: 12,
-                  color: over ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              `未收编 · 24h 池 ${Number(unclaimed.windowRows || 0)} 段，其中 ${openCount} 段没进任何条目（池内累计 ${Number(unclaimed.poolTotal || 0)} 条${over ? ' · 已超阈值，自检会开单' : ''}）`,
-            ),
-            h(
-              'div',
-              { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', lineHeight: '18px' } },
-              '截流只给「命中某条大方向关键词」的片段建条目，其余落在这里。这里只读：收编靠当轮 focus open 或方向归纳，不在面板上点。',
-            ),
-            rows.length === 0
-              ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '24h 内没有未收编的人话')
-              : rows.map((row, index) =>
-                  h(
-                    'div',
-                    { key: `unclaimed-${index}`, style: { display: 'flex', gap: 8, fontSize: 12 } },
-                    h('span', { style: { flex: '0 0 76px', color: 'var(--dsw-alias-label-secondary)' } }, agoText(row.at)),
-                    h(
-                      'span',
-                      {
-                        style: {
-                          flex: '0 0 62px',
-                          color: row.carried ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-brand-primary)',
-                        },
-                      },
-                      row.carried ? '已承载' : '没进条目',
-                    ),
-                    h('span', { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } }, (row.text || '').slice(0, 110)),
-                  ),
-                ),
-          );
-        })(),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `待执行队列 · ${jobs.length}`),
-          jobs.length === 0
-            ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '空（没有该跑的动作）')
-            : jobs.map((job) =>
-                h(
-                  'div',
-                  { key: job.id, style: { display: 'flex', gap: 8, fontSize: 12, color: 'var(--dsw-alias-label-primary)' } },
-                  h('span', { style: { flex: '0 0 60px', color: 'var(--dsw-alias-label-secondary)' } }, job.id),
-                  h('span', { style: { flex: '0 0 80px' } }, job.kind === 'rejudge' ? '重新判断' : '发送'),
-                  h('span', { style: { flex: '0 0 60px', color: 'var(--dsw-alias-label-secondary)' } }, job.itemId),
-                  h('span', { style: { flex: '1 1 auto' } }, (job.title || '').slice(0, 40)),
-                  h(
-                    'span',
-                    { style: { flex: '0 1 auto', fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                    job.kind === 'rejudge' && Array.isArray(job.hits) && job.hits.length ? `命中：${job.hits.join(' · ')}` : '',
-                  ),
-                  h('span', { style: { flex: '0 0 90px', color: 'var(--dsw-alias-label-secondary)' } }, agoText(job.at)),
-                ),
-              ),
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-          h('div', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `最近的调度执行 · ${runRows.length}`),
-          runRows.length === 0
-            ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '还没有执行记录')
-            : runRows.map((row) =>
-                h(
-                  'div',
-                  { key: row.itemId, style: { display: 'flex', gap: 8, fontSize: 12 } },
-                  h('span', { style: { flex: '0 0 60px' } }, row.itemId),
-                  h('span', { style: { flex: '0 0 80px', color: 'var(--dsw-alias-label-primary)' } }, row.run.lastKind === 'rejudge' ? '重新判断' : row.run.lastKind === 'send' ? '发送' : row.run.lastKind || '-'),
-                  h('span', { style: { flex: '0 0 110px', color: 'var(--dsw-alias-label-secondary)' } }, `${(row.run.at || []).length} 次记录`),
-                  h('span', { style: { flex: '1 1 auto', color: 'var(--dsw-alias-label-secondary)' } }, row.run.lastResult || '-'),
-                  h('span', { style: { flex: '0 0 90px', color: 'var(--dsw-alias-label-secondary)' } }, row.at ? agoText(row.at) : '-'),
-                  h(
-                    'span',
-                    { style: { flex: '0 0 130px', color: 'var(--dsw-alias-state-warn-primary)' } },
-                    Number(row.run.nextAt || 0) > Date.now() ? `冷静至 ${agoText(row.run.nextAt)}` : '可调度',
-                  ),
-                ),
-              ),
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-          h('div', { style: { fontWeight: 600, color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, `动作日志 · 最近 ${actions.length} 条（对话外的动态也在这里）`),
-          actions.length === 0
-            ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 12 } }, '暂无日志')
-            : actions.map((entry, index) =>
-                h(
-                  'div',
-                  { key: `${entry.at}-${index}`, style: { display: 'flex', gap: 8, fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-                  h('span', { style: { flex: '0 0 80px' } }, agoText(entry.at)),
-                  h('span', { style: { flex: '0 0 70px' } }, entry.actor || '-'),
-                  h('span', { style: { flex: '0 0 90px', color: 'var(--dsw-alias-label-primary)' } }, entry.type || '-'),
-                  h('span', { style: { flex: '0 0 60px' } }, entry.itemId || ''),
-                  h('span', { style: { flex: '1 1 auto' } }, JSON.stringify(Object.assign({}, entry, { at: undefined, actor: undefined, type: undefined, itemId: undefined })).slice(0, 90)),
-                ),
-              ),
-        ),
-      );
-    }
     /* ---------------------------------------------------------------- */
     /* 部署子看板：选项目 → 选版本 → 确认 → 执行（人类交互）               */
     /* ---------------------------------------------------------------- */
@@ -4979,17 +4164,14 @@ function useBoard() {
       }, []);
 
       const busy = status && Array.isArray(status.busy) ? status.busy : [];
-      const sched = (status && status.sched) || null;
-      const queued = sched && Number(sched.queued) > 0 ? Number(sched.queued) : 0;
-      if (busy.length === 0 && queued === 0) return null;
+      const queued = 0;
+      if (busy.length === 0) return null;
 
       const labels = busy.map((entry) => entry.label).join('、');
       const startedAt = busy.length ? Math.min(...busy.map((entry) => Number(entry.startedAt) || now)) : 0;
       const elapsed = startedAt ? Math.max(1, Math.round((now - startedAt) / 1000)) : 0;
       const head = busy.length ? '焦点台正在做：' + labels : '焦点台待办';
-      const tail = busy.length
-        ? (elapsed ? '已 ' + elapsed + ' 秒' : '') + (queued ? ' · 另有 ' + queued + ' 条自动动作排队' : '')
-        : queued + ' 条自动动作排队中（' + (sched && sched.mode === 'night' ? '夜里自主' : '人机协同') + '节奏）';
+      const tail = busy.length ? (elapsed ? '已 ' + elapsed + ' 秒' : '') : '';
 
       return h(
         'div',
@@ -5178,82 +4360,6 @@ function useBoard() {
       );
     }
 
-    /**
-     * 看全貌：把某条会话最近发生的事摊开 —— 发了什么提示词、调了哪些工具、回了什么。
-     * 只读；按需拉一次，不轮询。
-     */
-    /**
- * 子代理小条：一条活派出去几路、各自到哪一步，直接在卡片上看得见。
- * 数据来自 host 的 board.open[].subagents / board.machine[].subagents（sched.subagents 的投影）。
- */
-function SubagentStrip(props) {
-  const list = Array.isArray(props.list) ? props.list : [];
-  if (!list.length) return null;
-  const toneOf = (status) => {
-    if (status === 'running') return { text: '推进中', color: '#0a7', bg: 'rgba(0,170,119,0.10)' };
-    if (status === 'done') return { text: '已回填', color: '#2563eb', bg: 'rgba(37,99,235,0.10)' };
-    if (status === 'timeout') return { text: '超时中断', color: '#b45309', bg: 'rgba(180,83,9,0.12)' };
-    if (status === 'failed') return { text: '失败', color: '#b91c1c', bg: 'rgba(185,28,28,0.10)' };
-    return { text: status || '未知', color: 'var(--dsw-alias-label-secondary)', bg: 'transparent' };
-  };
-  return h(
-    'div',
-    { style: { display: 'flex', flexDirection: 'column', gap: 4, margin: '2px 0 2px' } },
-    h(
-      'div',
-      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-      `子代理 ${list.length} 路`,
-    ),
-    ...list.map((entry) =>
-      h(
-        'div',
-        {
-          key: entry.id,
-          style: {
-            display: 'flex',
-            gap: 6,
-            alignItems: 'baseline',
-            fontSize: 11,
-            lineHeight: 1.5,
-            padding: '3px 6px',
-            borderRadius: 5,
-            background: 'var(--dsw-alias-bg-base)',
-            border: '1px solid var(--dsw-alias-border-l1)',
-          },
-        },
-        h(
-          'span',
-          {
-            style: {
-              flex: '0 0 auto',
-              padding: '0 5px',
-              borderRadius: 4,
-              color: toneOf(entry.status).color,
-              background: toneOf(entry.status).bg,
-              fontWeight: 600,
-            },
-          },
-          toneOf(entry.status).text,
-        ),
-        h('span', { style: { flex: '0 0 auto', color: 'var(--dsw-alias-label-secondary)' } }, entry.kind || 'probe'),
-        h(
-          'span',
-          {
-            style: {
-              flex: '1 1 auto',
-              color: 'var(--dsw-alias-label-primary)',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-              whiteSpace: 'nowrap',
-            },
-            title: entry.task || '',
-          },
-          entry.conclusion || entry.task || entry.id,
-        ),
-      ),
-    ),
-  );
-}
 function TraceBlock(props) {
       const [data, setData] = React.useState(null);
       const [busy, setBusy] = React.useState(true);
@@ -5391,907 +4497,7 @@ function TraceBlock(props) {
       );
     }
 
-    /**
-     * 机机：大方向派出来的活，机器自己一轮轮推进。
-     * 只读：卡片上只留查阅（看全貌 / 运行记录）。「收回人工」已删 —— 机器把自己的活转给人类＝倒反天罡
-     * （望月 2026-11-07 第三次提同一类问题，口径同 l-421 / f-528）；唯一的刹车「叫停」收进默认收起的 ⚙。
-     */
-    function MachinePanel(props) {
-      const board = props.board;
-      const list = board && Array.isArray(board.machine) ? board.machine : [];
-      const dirs = board && Array.isArray(board.directions) ? board.directions : [];
-      const say = props.say || (() => {});
-      const refresh = props.refresh || (() => {});
-      const [busy, setBusy] = React.useState('');
-      const [traceOf, setTraceOf] = React.useState('');
-      // 否决权：默认收起，不进日常路径（同大方向的 ⚙，f-528）。
-      const [vetoOf, setVetoOf] = React.useState('');
-      const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
-      // f-750：机器的「下一次什么时候动」必须是可见事实。
-      // 主机早已算好 board.open[].sched.nextRoundInSec（index.js:7199-7203），面板却从没渲染它 ——
-      // 望月看到的是一页静止的卡片，于是合理地问「等啥啊」。没有下一轮时间，就没有「在等」的证据。
-      const nextRoundText = (item) => {
-        const s = item && item.sched;
-        if (!s) return '';
-        if (s.queued) return `排队中 ${Number(s.waitedSec || 0)}s`;
-        const sec = Number(s.nextRoundInSec || 0);
-        if (sec <= 0) return '下一轮随时';
-        if (sec < 60) return `下一轮 ${sec}s 后`;
-        const min = Math.round(sec / 60);
-        return min >= 120 ? `下一轮 ${Math.round(min / 60)}h 后` : `下一轮 ${min} 分钟后`;
-      };
 
-      const labelOf = (id) => {
-        const dir = dirs.find((entry) => entry && entry.id === id);
-        return dir ? `${dir.id}　${dir.title}` : id ? id : '未归到大方向';
-      };
-      const groups = [];
-      const index = new Map();
-      for (const item of list) {
-        const key = item.directionId || '';
-        if (!index.has(key)) {
-          const group = { key, title: labelOf(key), items: [] };
-          index.set(key, group);
-          groups.push(group);
-        }
-        index.get(key).items.push(item);
-      }
-      // 人提的活单独置顶：机器自己派的可以排队，人自己写下来的问题不能被埋进几十条里。
-      // 排序按「该看的先看」：受阻 > 在跑 > 其它，同档按最近动静。
-      const humanItems = list
-        .filter((item) => item.origin === 'human')
-        .sort((a, b) => {
-          const rank = (item) => (item.status === 'blocked' ? 0 : item.status === 'open' || item.status === 'doing' ? 1 : 2);
-          return rank(a) - rank(b) || Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
-        });
-
-      const act = async (item, payload, note) => {
-        setBusy(item.id);
-        await postItem(payload);
-        setBusy('');
-        say(note);
-        refresh();
-      };
-
-      return h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h(
-          'div',
-          {
-            style: {
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: '1px solid var(--dsw-alias-border-l1)',
-              background: 'var(--dsw-alias-bg-layer-2)',
-              fontSize: 12,
-              lineHeight: 1.6,
-              color: 'var(--dsw-alias-label-secondary)',
-            },
-          },
-          h(
-            'div',
-            { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
-            `机器自留地 · ${list.length} 条`,
-          ),
-          '这些是大方向派出来的活：机器自己调查、自己改、自己验，一轮接一轮往下推，不需要你介入。它们不占「焦点」页的待办，也不进你早上的建议清单。',
-          schedOff
-            ? h(
-                'div',
-                { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary)' } },
-                '注意：调度总开关现在是「暂停」，机机也会停。',
-              )
-            : null,
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '它不会来找你要授权，也不会叫你拍板。卡住时只有三种结局：自己重试、停下等某个条件、放弃这条路径（停下来的原因写在卡片上）。',
-          ),
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '标着「🙋 你提的」是**你自己**写下的具体问题（在大方向卡片里填的，或你在对话里提到、被关键词识别后收进来的）。它们放在「焦点」页、带徽章，机器同样优先推；不过它们不套机机这条「不许向人要东西」的规矩 —— 你随时可以直接改、叫停或自己接手。',
-          ),
-          // 望月 2026-11-07 第三次提同一类问题（前两次：经验/工具 l-421、大方向 f-528）：
-          // 这一页只读，机器不向人要东西，也不把活转给人。否决权收进 ⚙，接手只走对话。
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '这一页只读：机器不向你要东西，也不会把它的活退回给你（「收回人工」已去掉）。要否决某一条，点卡片上的 ⚙（默认收起，平时不用点）；真要自己接手，就在对话里说一句，机器会把条目移到人工车道。',
-          ),
-        ),
-        humanItems.length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-              h(
-                'div',
-                {
-                  style: {
-                    fontSize: 12,
-                    fontWeight: 600,
-                    color: 'var(--dsw-alias-label-primary)',
-                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
-                    paddingBottom: 4,
-                  },
-                },
-                `🙋 你提的具体问题 · ${humanItems.length} 条（机器优先处理）`,
-              ),
-              ...humanItems.map((item) => {
-                const progress = item.progress && item.progress.total ? `${item.progress.done}/${item.progress.total} 步` : '还没拆步';
-                const blocker = item.status === 'blocked' ? item.stallNote || (item.loop && item.loop.why) || '受阻' : '';
-                // 超级焦点（f-370）：不另开区，就在它自己这张卡上做特别显示。
-                const isSuper = Boolean(board && board.superFocus && board.superFocus.id === item.id);
-                return h(
-                  'div',
-                  {
-                    key: `human-${item.id}`,
-                    style: {
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                      padding: '10px 12px',
-                      borderRadius: 10,
-                      border: isSuper
-                        ? '2px solid #f59e0b'
-                        : `1px solid ${item.status === 'blocked' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)'}`,
-                      background: isSuper
-                        ? 'linear-gradient(90deg, rgba(245,158,11,.14), rgba(245,158,11,.03))'
-                        : 'var(--dsw-alias-bg-layer-1)',
-                      boxShadow: isSuper ? '0 0 0 1px rgba(245,158,11,.22), 0 6px 18px rgba(245,158,11,.14)' : 'none',
-                    },
-                  },
-                  h(
-                    'div',
-                    { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                    h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
-                    // 超级焦点（f-376）：★ 必须醒目 —— 大号金星 + 来源标签，就在这一行上。
-                    isSuper
-                      ? h(
-                          'span',
-                          {
-                            title:
-                              (board.superFocus && board.superFocus.by === 'human'
-                                ? '人工指定：机器不会换它，直到它收尾或搁置'
-                                : '机器自选：出现更急的会自动换') + '（在「焦点」页这张卡的标题行点「☆ 设为超焦」切换）',
-                            style: {
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4,
-                              padding: '0 8px 0 4px',
-                              borderRadius: 999,
-                              background: 'rgba(245,158,11,.18)',
-                              border: '1px solid #f59e0b',
-                              color: '#b45309',
-                              fontWeight: 800,
-                              whiteSpace: 'nowrap',
-                            },
-                          },
-                          h('span', { style: { fontSize: 17, lineHeight: 1.1 } }, '★'),
-                          h(
-                            'span',
-                            { style: { fontSize: 11, letterSpacing: 0.5 } },
-                            board.superFocus && board.superFocus.by === 'human' ? '超级焦点·人工指定' : '超级焦点·机器自选',
-                          ),
-                        )
-                      : null,
-                    h('span', { style: { fontSize: 12, fontWeight: 600 } }, labelOf(item.directionId)),
-                    h(
-                      'span',
-                      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                      `${item.status} · 第 ${item.rounds || 0}/${6} 轮 · ${progress}`,
-                    ),
-                    h(
-                      'span',
-                      {
-                        style: {
-                          fontSize: 11,
-                          marginLeft: 'auto',
-                          color: item.loop && item.loop.ok ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-state-warn-primary)',
-                        },
-                      },
-                      blocker ? `障碍点：${blocker}` : item.loop && item.loop.ok ? '机器在推你这条' : `停在：${(item.loop && item.loop.why) || '未知'}`,
-                    ),
-                  ),
-                  h(
-                    'div',
-                    {
-                      style: {
-                        fontSize: 12,
-                        lineHeight: 1.55,
-                        whiteSpace: 'pre-wrap',
-                        padding: '6px 8px',
-                        borderRadius: 6,
-                        background: 'var(--dsw-alias-bg-base)',
-                        border: '1px solid var(--dsw-alias-border-l1)',
-                        color: 'var(--dsw-alias-label-primary)',
-                      },
-                    },
-                    `你原话：${item.humanAsk || item.title}`,
-                  ),
-                  item.next
-                    ? h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, `它接下来要做：${item.next}`)
-                    : null,
-                  item.lastAnswer
-                    ? h(
-                        'div',
-                        { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.5 } },
-                        `它最后一轮说：${item.lastAnswer}`,
-                      )
-                    : null,
-                  h(
-                    'div',
-                    { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                    // 查阅：只留这一个。其余动作不解决人类的问题，机器自己会做（望月 2026-11-07）。
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        onClick: () => setTraceOf(traceOf === item.id ? '' : item.id),
-                        style: { ...BUTTON_STYLE, fontWeight: 600 },
-                      },
-                      traceOf === item.id ? '收起全貌' : '看全貌',
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        onClick: () => setVetoOf(vetoOf === item.id ? '' : item.id),
-                        title: '否决权（平时不用点）：只能叫停这一条',
-                        style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
-                      },
-                      vetoOf === item.id ? '收起 ⚙' : '⚙',
-                    ),
-                  ),
-                  vetoOf === item.id
-                    ? h(
-                        'div',
-                        {
-                          style: {
-                            display: 'flex',
-                            gap: 8,
-                            alignItems: 'center',
-                            flexWrap: 'wrap',
-                            fontSize: 11,
-                            color: 'var(--dsw-alias-label-secondary)',
-                          },
-                        },
-                        h('span', null, '机器不请你管这条；真要停就点这里（或在对话里说一句）：'),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            disabled: busy === item.id,
-                            onClick: () =>
-                              act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
-                            style: BUTTON_STYLE,
-                          },
-                          '⏸ 叫停这条',
-                        ),
-                      )
-                    : null,
-                );
-              }),
-            )
-          : null,
-        groups.length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 14 } },
-              ...groups.map((group) =>
-                h(
-                  'div',
-                  { key: group.key || 'none', style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-                  h(
-                    'div',
-                    {
-                      style: {
-                        fontSize: 12,
-                        fontWeight: 600,
-                        color: 'var(--dsw-alias-label-primary)',
-                        borderBottom: '1px solid var(--dsw-alias-border-l1)',
-                        paddingBottom: 4,
-                      },
-                    },
-                    `${group.title} · ${group.items.length} 条`,
-                  ),
-                  ...group.items.map((item) =>
-                    h(
-                      'div',
-                      {
-                        key: item.id,
-                        style: {
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 6,
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          // 超级焦点（f-370）：原地高亮，不另开区。
-                          border:
-                            board && board.superFocus && board.superFocus.id === item.id
-                              ? '2px solid #f59e0b'
-                              : '1px solid var(--dsw-alias-border-l1)',
-                          background:
-                            board && board.superFocus && board.superFocus.id === item.id
-                              ? 'linear-gradient(90deg, rgba(245,158,11,.14), rgba(245,158,11,.03))'
-                              : 'var(--dsw-alias-bg-layer-1)',
-                        },
-                      },
-                      h(
-                        'div',
-                        { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                        h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, item.id),
-                        board && board.superFocus && board.superFocus.id === item.id
-                          ? h(
-                              'span',
-                              {
-                                title: '超级焦点（全账本唯一，最高调度优先）',
-                                style: {
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: 4,
-                                  padding: '0 8px 0 4px',
-                                  borderRadius: 999,
-                                  background: 'rgba(245,158,11,.18)',
-                                  border: '1px solid #f59e0b',
-                                  color: '#b45309',
-                                  fontWeight: 800,
-                                  whiteSpace: 'nowrap',
-                                },
-                              },
-                              h('span', { style: { fontSize: 16, lineHeight: 1.1 } }, '★'),
-                              h('span', { style: { fontSize: 10 } }, board.superFocus.by === 'human' ? '超级焦点' : '超级焦点·自选'),
-                            )
-                          : null,
-                        h('span', { style: { fontSize: 13, fontWeight: 600 } }, item.title),
-                        item.origin === 'human'
-                          ? h(
-                              'span',
-                              {
-                                style: {
-                                  fontSize: 10,
-                                  padding: '0 6px',
-                                  borderRadius: 999,
-                                  border: '1px solid var(--dsw-alias-brand-primary)',
-                                  color: 'var(--dsw-alias-brand-primary)',
-                                },
-                              },
-                              '🙋 人提的',
-                            )
-                          : null,
-                        h(
-                          'span',
-                          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                          `${item.status}${item.progress && item.progress.total ? ` · ${item.progress.done}/${item.progress.total}` : ''}${item.rounds ? ` · 第 ${item.rounds} 轮` : ''}${nextRoundText(item) ? ` · ${nextRoundText(item)}` : ''}`,
-                        ),
-                        h(
-                          'span',
-                          {
-                            style: {
-                              fontSize: 11,
-                              marginLeft: 'auto',
-                              color:
-                                item.loop && item.loop.ok
-                                  ? 'var(--dsw-alias-brand-primary)'
-                                  : 'var(--dsw-alias-state-warn-primary)',
-                            },
-                          },
-                          item.loop && item.loop.ok ? '机器在推' : `停在：${(item.loop && item.loop.why) || '未知'}`,
-                        ),
-                      ),
-                      item.humanAsk
-                        ? h(
-                            'div',
-                            {
-                              style: {
-                                fontSize: 12,
-                                lineHeight: 1.55,
-                                whiteSpace: 'pre-wrap',
-                                padding: '6px 8px',
-                                borderRadius: 6,
-                                background: 'var(--dsw-alias-bg-base)',
-                                border: '1px solid var(--dsw-alias-border-l1)',
-                                color: 'var(--dsw-alias-label-primary)',
-                              },
-                            },
-                            `你原话：${item.humanAsk}`,
-                          )
-                        : null,
-                      item.next
-                        ? h(
-                            'div',
-                            { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', lineHeight: 1.5 } },
-                            `下一步：${item.next}`,
-                          )
-                        : null,
-                      item.lastNote
-                        ? h(
-                            'div',
-                            { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                            `最近进展：${item.lastNote}`,
-                          )
-                        : null,
-                      item.lastAnswer
-                        ? h(
-                            'div',
-                            {
-                              style: {
-                                fontSize: 12,
-                                lineHeight: 1.55,
-                                whiteSpace: 'pre-wrap',
-                                padding: '6px 8px',
-                                borderRadius: 6,
-                                background: 'var(--dsw-alias-bg-base)',
-                                border: '1px solid var(--dsw-alias-border-l1)',
-                                color: 'var(--dsw-alias-label-primary)',
-                                maxHeight: 120,
-                                overflowY: 'auto',
-                              },
-                            },
-                            `它最后一轮说：${item.lastAnswer}`,
-                          )
-                        : null,
-                      h(SubagentStrip, { list: item.subagents }),
-                      h(
-                        'div',
-                        { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                        // 查阅：只留这一个。其余动作不解决人类的问题，机器自己会做（望月 2026-11-07）。
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => setTraceOf(traceOf === item.id ? '' : item.id),
-                            style: { ...BUTTON_STYLE, fontWeight: 600 },
-                          },
-                          traceOf === item.id ? '收起全貌' : '看全貌',
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            onClick: () => setVetoOf(vetoOf === item.id ? '' : item.id),
-                            title: '否决权（平时不用点）：只能叫停这一条',
-                            style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
-                          },
-                          vetoOf === item.id ? '收起 ⚙' : '⚙',
-                        ),
-                      ),
-                      vetoOf === item.id
-                        ? h(
-                            'div',
-                            {
-                              style: {
-                                display: 'flex',
-                                gap: 8,
-                                alignItems: 'center',
-                                flexWrap: 'wrap',
-                                fontSize: 11,
-                                color: 'var(--dsw-alias-label-secondary)',
-                              },
-                            },
-                            h('span', null, '机器不请你管这条；真要停就点这里（或在对话里说一句）：'),
-                            h(
-                              'button',
-                              {
-                                type: 'button',
-                                disabled: busy === item.id,
-                                onClick: () =>
-                                  act(item, { id: item.id, status: 'blocked', note: '人在机机页叫停' }, `已叫停 ${item.id}`),
-                                style: BUTTON_STYLE,
-                              },
-                              '⏸ 叫停这条',
-                            ),
-                          )
-                        : null,
-                      traceOf === item.id
-                        ? h(
-                            'div',
-                            { style: { display: 'flex', flexDirection: 'column', gap: 8 } },
-                            h(
-                              'div',
-                              {
-                                style: {
-                                  fontSize: 11,
-                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                                  color: 'var(--dsw-alias-label-secondary)',
-                                  display: 'flex',
-                                  flexDirection: 'column',
-                                  gap: 2,
-                                },
-                              },
-                              ...(item.runLog || []).length
-                                ? (item.runLog || []).map((entry, runIndex) =>
-                                    h(
-                                      'div',
-                                      { key: runIndex },
-                                      `${new Date(Number(entry.at)).toLocaleString('zh-CN', { hour12: false })} · 第 ${entry.round} 轮 · ${entry.result}${entry.note ? ` · ${entry.note}` : ''}`,
-                                    ),
-                                  )
-                                : [h('div', { key: 'none' }, '还没有轮次记录')],
-                            ),
-                            h(TraceBlock, { sessionId: item.sessionId, item: item.id, limit: 120 }),
-                          )
-                        : null,
-                    ),
-                  ),
-                ),
-              ),
-            )
-          : h(
-              'div',
-              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-              '还没有机机条目。等一条大方向到点跑一轮，它派出来的活会出现在这里。',
-            ),
-      );
-    }
-
-    /**
-     * 工具：CLI / MCP / 脚本 / 插件自带能力的留档。
-     * 只登记「怎么用」，不负责执行 —— 真跑还是走 shell 与授权。
-     */
-    function ToolboxPanel(props) {
-      const board = props.board;
-      const rows = board && Array.isArray(board.tools) ? board.tools : [];
-      const say = props.say || (() => {});
-      const refresh = props.refresh || (() => {});
-      const [mode, setMode] = React.useState('');
-      const [name, setName] = React.useState('');
-      const [kind, setKind] = React.useState('cli');
-      const [command, setCommand] = React.useState('');
-      const [cwd, setCwd] = React.useState('');
-      const [purpose, setPurpose] = React.useState('');
-      const [example, setExample] = React.useState('');
-      const [tags, setTags] = React.useState('');
-      const [query, setQuery] = React.useState('');
-      const [kindFilter, setKindFilter] = React.useState('');
-      const [busy, setBusy] = React.useState('');
-      const [showRetired, setShowRetired] = React.useState(false);
-
-      const startNew = () => {
-        setMode('new');
-        setName('');
-        setKind('cli');
-        setCommand('');
-        setCwd('');
-        setPurpose('');
-        setExample('');
-        setTags('');
-      };
-      const startEdit = (entry) => {
-        setMode(entry.id);
-        setName(entry.name || '');
-        setKind(entry.kind || 'cli');
-        setCommand(entry.command || '');
-        setCwd(entry.cwd || '');
-        setPurpose(entry.purpose || '');
-        setExample(entry.example || '');
-        setTags((entry.tags || []).join(' '));
-      };
-      const send = async (payload, note) => {
-        setBusy('all');
-        let data = null;
-        try {
-          const response = await fetch(`${API}toolbox`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(payload),
-          });
-          if (response.ok) data = await response.json();
-        } catch {
-          data = null;
-        }
-        setBusy('');
-        if (!data || data.ok === false) {
-          say((data && data.text) || '没成功（Host 没重载？）');
-          return null;
-        }
-        say(note || data.text || '已更新');
-        refresh();
-        return data;
-      };
-      const save = async () => {
-        if (!name.trim()) return say('先给这个工具一个名字');
-        const payload = {
-          action: mode === 'new' ? 'add' : 'update',
-          id: mode === 'new' ? undefined : mode,
-          name: name.trim(),
-          kind,
-          command: command.trim(),
-          cwd: cwd.trim(),
-          purpose: purpose.trim(),
-          example: example.trim(),
-          tags: tags.split(/[\s,，]+/).map((tag) => tag.trim()).filter(Boolean),
-        };
-        const data = await send(payload, '工具已留档');
-        if (data) setMode('');
-      };
-
-      const keyword = query.trim().toLowerCase();
-      const visible = rows
-        .filter((entry) => showRetired || entry.status === 'active')
-        .filter((entry) => !kindFilter || entry.kind === kindFilter)
-        .filter(
-          (entry) =>
-            !keyword ||
-            `${entry.name}\n${entry.purpose}\n${entry.command}\n${entry.example}\n${(entry.tags || []).join(' ')}`
-              .toLowerCase()
-              .includes(keyword),
-        );
-
-      const form = h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            padding: 12,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            borderRadius: 10,
-            background: 'var(--dsw-alias-bg-layer-2)',
-          },
-        },
-        h('div', { style: { fontSize: 13, fontWeight: 600 } }, mode === 'new' ? '留档一个工具' : `改工具 ${mode}`),
-        h('input', {
-          value: name,
-          onChange: (event) => setName(event.target.value),
-          placeholder: '名字：psql / mcp:github / deploy.sh',
-          style: INPUT_STYLE,
-        }),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 12 } },
-          ...['cli', 'mcp', 'script', 'internal', 'http'].map((key) =>
-            h(
-              'button',
-              {
-                key,
-                type: 'button',
-                onClick: () => setKind(key),
-                style: {
-                  ...BUTTON_STYLE,
-                  border: `1px solid ${kind === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                  color: kind === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              key,
-            ),
-          ),
-        ),
-        h('input', {
-          value: purpose,
-          onChange: (event) => setPurpose(event.target.value),
-          placeholder: '它能干什么、什么时候该用它（一句话）',
-          style: INPUT_STYLE,
-        }),
-        h('input', {
-          value: command,
-          onChange: (event) => setCommand(event.target.value),
-          placeholder: '完整命令 / 调用方式（含常用参数）',
-          style: { ...INPUT_STYLE, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
-        }),
-        h('input', {
-          value: cwd,
-          onChange: (event) => setCwd(event.target.value),
-          placeholder: '在哪个目录下用（可空）',
-          style: INPUT_STYLE,
-        }),
-        h('input', {
-          value: example,
-          onChange: (event) => setExample(event.target.value),
-          placeholder: '一条能直接照着跑的例子',
-          style: { ...INPUT_STYLE, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' },
-        }),
-        h('input', {
-          value: tags,
-          onChange: (event) => setTags(event.target.value),
-          placeholder: '标签（空格分隔）',
-          style: INPUT_STYLE,
-        }),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 8 } },
-          h('button', { type: 'button', onClick: save, disabled: busy !== '', style: { ...BUTTON_STYLE, fontWeight: 600 } }, busy ? '保存中…' : '保存'),
-          h('button', { type: 'button', onClick: () => setMode(''), style: BUTTON_STYLE }, '取消'),
-        ),
-      );
-
-      const cards = visible.map((entry) =>
-        h(
-          'div',
-          {
-            key: entry.id,
-            style: {
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-              padding: 12,
-              border: '1px solid var(--dsw-alias-border-l1)',
-              borderRadius: 10,
-              background: 'var(--dsw-alias-bg-layer-1)',
-              opacity: entry.status === 'active' ? 1 : 0.6,
-            },
-          },
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, entry.id),
-            h('span', { style: { fontSize: 13, fontWeight: 600 } }, entry.name),
-            h(
-              'span',
-              {
-                style: {
-                  fontSize: 11,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              entry.kind,
-            ),
-            entry.status !== 'active'
-              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, '已退役')
-              : null,
-            entry.verifiedAt
-              ? h(
-                  'span',
-                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' }, title: entry.lastResult || '' },
-                  `查过：${entry.lastResult || '—'}`,
-                )
-              : null,
-          ),
-          entry.purpose
-            ? h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-primary)', lineHeight: 1.5 } }, entry.purpose)
-            : null,
-          entry.command
-            ? h(
-                'div',
-                {
-                  style: {
-                    fontSize: 12,
-                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                    padding: '6px 8px',
-                    borderRadius: 6,
-                    background: 'var(--dsw-alias-bg-base)',
-                    border: '1px solid var(--dsw-alias-border-l1)',
-                    whiteSpace: 'pre-wrap',
-                    wordBreak: 'break-all',
-                  },
-                },
-                entry.command,
-              )
-            : null,
-          entry.example
-            ? h(
-                'div',
-                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                `例：${entry.example}`,
-              )
-            : null,
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
-            entry.command || entry.example
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      if (navigator.clipboard) navigator.clipboard.writeText(entry.command || entry.example);
-                      say('命令已复制');
-                    },
-                    style: BUTTON_STYLE,
-                  },
-                  '复制命令',
-                )
-              : null,
-            entry.kind === 'cli'
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    disabled: busy !== '',
-                    onClick: () => send({ action: 'check', id: entry.id }, `${entry.name} 查过了`),
-                    style: BUTTON_STYLE,
-                  },
-                  '查在不在 PATH',
-                )
-              : null,
-            h(
-              'span',
-              {
-                title:
-                  '退役由宿主自己判：不在 PATH 连续 3 次自动退役，60 天没人查的自动收的也退役；这里只显示结果',
-                style: {
-                  fontSize: 11,
-                  padding: '2px 8px',
-                  borderRadius: 999,
-                  border: '1px solid var(--dsw-alias-border-l1)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              '机器维护：异常自动退役',
-            ),
-          ),
-        ),
-      );
-
-      return h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h(
-          'div',
-          {
-            style: {
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: '1px solid var(--dsw-alias-border-l1)',
-              background: 'var(--dsw-alias-bg-layer-2)',
-              fontSize: 12,
-              lineHeight: 1.6,
-              color: 'var(--dsw-alias-label-secondary)',
-            },
-          },
-          h(
-            'div',
-            { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } },
-            `工具台账 · ${rows.filter((entry) => entry.status === 'active').length} 个在用`,
-          ),
-          'CLI / MCP / 可执行脚本 / 焦点台自带的工具都登记在这：名字、用途、完整命令、在哪个目录、能直接跑的例子。**这页只读**：宿主每天自己探 PATH、自动收新装的插件、连续 3 次不在就退役 —— 要补要改直接跟我说一句（「把 xxx 记进工具台账」「xxx 参数变了」），不用你填表。',
-        ),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-          h('input', {
-            value: query,
-            onChange: (event) => setQuery(event.target.value),
-            placeholder: '搜名字 / 用途 / 命令',
-            style: { ...INPUT_STYLE, flex: '1 1 200px' },
-          }),
-          ...['', 'cli', 'mcp', 'script', 'internal', 'http'].map((key) =>
-            h(
-              'button',
-              {
-                key: key || 'all',
-                type: 'button',
-                onClick: () => setKindFilter(key),
-                style: {
-                  ...BUTTON_STYLE,
-                  border: `1px solid ${kindFilter === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                  color: kindFilter === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              key || '全部',
-            ),
-          ),
-          h(
-            'button',
-            { type: 'button', onClick: () => setShowRetired((prev) => !prev), style: BUTTON_STYLE },
-            showRetired ? '只看在用' : '连退役一起看',
-          ),
-          h(
-            'button',
-            {
-              type: 'button',
-              disabled: busy !== '',
-              onClick: () => send({ action: 'scan' }, '已重新扫一遍本机'),
-              style: { ...BUTTON_STYLE, fontWeight: 600 },
-              title: '重新扫：装了的插件、env 变量名、该补的授权、能收的经验草稿',
-            },
-            '重新扫描本机',
-          ),
-        ),
-        // 工具表单同样不再渲染：台账机器维护，人不填表。
-        cards.length
-          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...cards)
-          : h(
-              'div',
-              { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-              query || kindFilter ? '没有匹配的工具。' : '台账是空的（正常安装会自动带一份底稿）。点上面那个按钮补一个。',
-            ),
-      );
-    }
 
     /**
      * 经验：踩过的坑 / 定下来的做法。攒够了可以升级成真正的 skill
@@ -6605,950 +4811,7 @@ function TraceBlock(props) {
       );
     }
 
-    /** 大方向的每日汇报：成功/失败/受阻统计 + 障碍点 + 建议人做什么。纯展示，不轮询。 */
-    function DirBriefCard(props) {
-      const brief = props.brief;
-      if (!brief || !brief.totals) return null;
-      const t = brief.totals;
-      const cell = { padding: '3px 8px', borderBottom: '1px solid var(--dsw-alias-border-l1)', fontSize: 11 };
-      const num = (value, color) => h('span', { style: { color: color || 'inherit' } }, String(value));
-      return h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 8,
-            padding: 12,
-            borderRadius: 10,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            background: 'var(--dsw-alias-bg-layer-2)',
-          },
-        },
-        h(
-          'div',
-          { style: { display: 'flex', gap: 10, alignItems: 'baseline', flexWrap: 'wrap' } },
-          h('span', { style: { fontSize: 13, fontWeight: 600 } }, `每日汇报 · ${brief.day || ''}`),
-          h(
-            'span',
-            { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-            `${t.directions} 条方向（启用 ${t.enabled}）· 今天 ${t.runsToday} 轮 · 发出 ${t.sent} · 失败 ${t.failed} · 新派 ${t.createdToday} 条 · 机机 ${t.rounds} 轮`,
-          ),
-          h(
-            'span',
-            {
-              style: {
-                marginLeft: 'auto',
-                fontSize: 11,
-                color: t.blocked > 0 ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-brand-primary)',
-              },
-            },
-            t.blocked > 0 ? `受阻 ${t.blocked} 条` : '无受阻',
-          ),
-        ),
-        h(
-          'table',
-          { style: { width: '100%', borderCollapse: 'collapse', fontSize: 11 } },
-          h(
-            'thead',
-            {},
-            h(
-              'tr',
-              {},
-              ...['方向', '今天轮次', '发出', '失败', '新派', '未收尾/受阻'].map((label) =>
-                h('th', { key: label, style: { ...cell, textAlign: 'left', color: 'var(--dsw-alias-label-secondary)' } }, label),
-              ),
-            ),
-          ),
-          h(
-            'tbody',
-            {},
-            ...(brief.directions || []).map((row) =>
-              h(
-                'tr',
-                { key: row.id },
-                h('td', { style: cell }, `${row.id} ${row.title}`),
-                h('td', { style: cell }, String(row.runsToday)),
-                h('td', { style: cell }, num(row.sent)),
-                h('td', { style: cell }, num(row.failed, row.failed ? 'var(--dsw-alias-state-warn-primary)' : 'inherit')),
-                h('td', { style: cell }, String(row.createdToday)),
-                h(
-                  'td',
-                  { style: cell },
-                  `${row.status.open + row.status.doing + row.status.blocked}/${row.status.blocked}`,
-                ),
-              ),
-            ),
-          ),
-        ),
-        // 可退役候选（f-333）：只提示，不自动退役；点卡片上的「⏹ 退役」才生效。
-        (brief.retireCandidates || []).length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-              h('div', { style: { fontSize: 12, fontWeight: 600 } }, `可退役候选（${brief.retireCandidates.length}）`),
-              ...(brief.retireCandidates || []).map((row) =>
-                h(
-                  'div',
-                  { key: row.id, style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  `${row.id} ${row.title} · 闲置 ${row.idleDays} 天 · 已收尾 ${row.closed} 条${
-                    row.pending ? ` · 待定 ${row.pending} 条` : ''
-                  } —— 目标已达成就可以退役`,
-                ),
-              ),
-            )
-          : null,
-        (brief.obstacles || []).length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '障碍点'),
-              ...(brief.obstacles || []).map((obstacle) =>
-                h(
-                  'div',
-                  { key: obstacle.reason, style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  `×${obstacle.count} ${obstacle.reason}（${obstacle.ids.join('、')}）`,
-                ),
-              ),
-            )
-          : null,
-        (brief.contradictions || []).length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 3 } },
-              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '矛盾点'),
-              ...(brief.contradictions || []).map((text, index) =>
-                h('div', { key: index, style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' } }, `· ${text}`),
-              ),
-            )
-          : null,
-        (brief.advice || []).length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 4 } },
-              h('div', { style: { fontSize: 12, fontWeight: 600 } }, '建议你做'),
-              ...(brief.advice || []).map((item, index) =>
-                h(
-                  'div',
-                  { key: index, style: { fontSize: 11, lineHeight: 1.6 } },
-                  h('div', { style: { color: 'var(--dsw-alias-label-primary)' } }, `${index + 1}. ${item.text}`),
-                  h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, `为什么：${item.why}`),
-                ),
-              ),
-            )
-          : null,
-      );
-    }
 
-    /**
-     * 大方向：人类留档一个目标（几个字就够）+ 一个运作时间。
-     * 到点由宿主排一条 direction 任务，面板把它发进会话 —— agent 自己调查（代码/文档/网络）、
-     * 列计划、用 focus 建焦点。它不改代码、不 push、不部署、不花钱。
-     */
-    function DirectionsPanel(props) {
-      const board = props.board;
-      const list = board && Array.isArray(board.directions) ? board.directions : [];
-      // 退役 ≠ 删除：活着的方向正常显示，已退役的收进折叠区，随时能恢复。
-      const liveDirections = list.filter((dir) => dir && dir.status !== 'retired');
-      const retiredDirections = list.filter((dir) => dir && dir.status === 'retired');
-      // 调度总开关关掉时大方向也不触发：这一点必须写在脸上，否则人会以为它坏了。
-      const schedOff = Boolean(board && board.sched && board.sched.enabled === false);
-      const [mode, setMode] = React.useState('');
-      const [title, setTitle] = React.useState('');
-      const [prompt, setPrompt] = React.useState('');
-      // 工作空间：机器的会话就在这个目录里跑命令，必填。
-      const [cwd, setCwd] = React.useState('');
-      const [workspaces, setWorkspaces] = React.useState([]);
-      const [type, setType] = React.useState('interval');
-      const [time, setTime] = React.useState('00:00');
-      const [weekdays, setWeekdays] = React.useState([1]);
-      const [intervalMin, setIntervalMin] = React.useState(60);
-      const [busy, setBusy] = React.useState(false);
-      const [runsOf, setRunsOf] = React.useState('');
-      const [traceOf, setTraceOf] = React.useState('');
-      // 工作空间体检：真建一个会话、真跑一句命令，过程直接摊在这张卡下面。
-      // 管理动作默认收起：日常路径只有查阅（望月 2026-11-07）
-      const [adminOf, setAdminOf] = React.useState('');
-      // 识别关键词：人在对话里提到这些词时，那句话会被截流进这条方向。
-      const [tags, setTags] = React.useState('');
-      // 人提的具体问题：展开哪张卡的输入框 + 正在写的内容。
-      const [askOpen, setAskOpen] = React.useState('');
-      const [askText, setAskText] = React.useState('');
-      // 已退役的方向默认收起：它们不再派活，但结论与运行史要能翻回来（f-332）。
-      const [showRetired, setShowRetired] = React.useState(false);
-      const say = props.say || (() => {});
-      const refresh = props.refresh || (() => {});
-
-      // 候选目录由宿主算（阵列工作区 + 各 git 仓库），这里只负责显示成下拉。
-      React.useEffect(() => {
-        let alive = true;
-        getDirections().then((data) => {
-          if (alive && data && Array.isArray(data.workspaces)) setWorkspaces(data.workspaces);
-        });
-        return () => {
-          alive = false;
-        };
-      }, []);
-
-      const pad = (n) => String(n).padStart(2, '0');
-      const stampText = (at) => {
-        if (!at) return '';
-        const d = new Date(Number(at));
-        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      };
-      const untilText = (at) => {
-        if (!at) return '未排期';
-        const diff = Number(at) - Date.now();
-        if (diff <= 0) return '到点了，等下一轮调度';
-        const min = Math.round(diff / 60000);
-        if (min < 60) return `${min} 分钟后`;
-        const hours = Math.floor(min / 60);
-        if (hours < 48) return `${hours} 小时 ${min % 60} 分后`;
-        return `${Math.round(hours / 24)} 天后`;
-      };
-
-      const startNew = () => {
-        setMode('new');
-        setTitle('');
-        setPrompt('');
-        // 默认就给第一个候选（阵列工作区）：它的属主是我自己，shell 起得来。
-        setCwd((workspaces[0] && workspaces[0].path) || '');
-        setTags('');
-        setType('interval');
-        setTime('00:00');
-        setWeekdays([1]);
-        setIntervalMin(60);
-      };
-      const startEdit = (dir) => {
-        setMode(dir.id);
-        setTitle(dir.title || '');
-        setPrompt(dir.prompt || '');
-        setCwd(dir.cwd || '');
-        setTags(Array.isArray(dir.tags) ? dir.tags.join('，') : '');
-        setType((dir.schedule && dir.schedule.type) || 'interval');
-        setTime((dir.schedule && dir.schedule.time) || '00:00');
-        setWeekdays((dir.schedule && dir.schedule.weekdays) || [1]);
-        setIntervalMin((dir.schedule && dir.schedule.intervalMin) || 60);
-      };
-
-      const save = async () => {
-        if (!title.trim()) return say('先给它一个名字');
-        if (!prompt.trim()) return say('先写一句大方向（几个字也行）');
-        if (!cwd.trim()) return say('先指定工作空间：机器会话在那个目录里跑命令，不填它就跑不动');
-        setBusy(true);
-        const data = await postDirection({
-          action: 'save',
-          id: mode === 'new' ? '' : mode,
-          title: title.trim(),
-          prompt: prompt.trim(),
-          cwd: cwd.trim(),
-          tags: tags.trim(),
-          schedule: { type, time, weekdays, intervalMin },
-          sessionId: props.sessionId || '',
-        });
-        setBusy(false);
-        if (!data) return say('保存失败（多半是 Host 还没重载）');
-        if (data.error) return say(data.error);
-        say(`已留档大方向「${title.trim()}」`);
-        setMode('');
-        refresh();
-      };
-      const act = async (payload, note) => {
-        setBusy(true);
-        const data = await postDirection(payload);
-        setBusy(false);
-        if (!data) return say('操作没成功');
-        if (data.error) return say(data.error);
-        say(note || '已更新');
-        refresh();
-      };
-
-      const weekdayButtons = [1, 2, 3, 4, 5, 6, 7].map((day) =>
-        h(
-          'button',
-          {
-            key: day,
-            type: 'button',
-            onClick: () =>
-              setWeekdays((prev) =>
-                prev.includes(day) ? prev.filter((value) => value !== day) : [...prev, day].sort((a, b) => a - b),
-              ),
-            style: {
-              ...BUTTON_STYLE,
-              padding: '2px 8px',
-              border: `1px solid ${weekdays.includes(day) ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-              color: weekdays.includes(day) ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-            },
-          },
-          `周${'一二三四五六日'[day - 1]}`,
-        ),
-      );
-
-      const form = h(
-        'div',
-        {
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            padding: 12,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            borderRadius: 10,
-            background: 'var(--dsw-alias-bg-layer-2)',
-          },
-        },
-        h('div', { style: { fontSize: 13, fontWeight: 600 } }, mode === 'new' ? '新增大方向' : '编辑大方向'),
-        h(
-          'label',
-          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-          '名字（只是给你自己看的）',
-        ),
-        h('input', {
-          value: title,
-          onChange: (event) => setTitle(event.target.value),
-          placeholder: '例如：UI 持续升级',
-          style: {
-            padding: '6px 8px',
-            borderRadius: 6,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-            fontFamily: 'inherit',
-            fontSize: 13,
-          },
-        }),
-        h(
-          'label',
-          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-          '大方向（留档原文，几个字就够：调查与拆解由焦点台自己补）',
-        ),
-        h('textarea', {
-          value: prompt,
-          onChange: (event) => setPrompt(event.target.value),
-          rows: 4,
-          placeholder: '例如：ui持续升级',
-          style: {
-            padding: '6px 8px',
-            borderRadius: 6,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-            fontFamily: 'inherit',
-            fontSize: 13,
-            resize: 'vertical',
-          },
-        }),
-        h(
-          'label',
-          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-          '工作空间（必填：机器的会话就在这个目录里跑命令。要选属主是你自己的目录 —— 阵列根不行，那里的 shell 起不来）',
-        ),
-        h('input', {
-          value: cwd,
-          onChange: (event) => setCwd(event.target.value),
-          list: 'fb-cwd-options',
-          placeholder: 'C:\\Users\\tieshou\\supertrend_array\\array',
-          style: {
-            padding: '6px 8px',
-            borderRadius: 6,
-            border: `1px solid ${cwd.trim() ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-state-warn-primary)'}`,
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-            fontSize: 12,
-          },
-        }),
-        h(
-          'datalist',
-          { id: 'fb-cwd-options' },
-          ...workspaces.map((ws) => h('option', { key: ws.path, value: ws.path }, ws.label)),
-        ),
-        workspaces.length
-          ? h(
-              'div',
-              { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 11 } },
-              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '常用：'),
-              ...workspaces.slice(0, 6).map((ws) =>
-                h(
-                  'button',
-                  {
-                    key: ws.path,
-                    type: 'button',
-                    title: ws.path,
-                    onClick: () => setCwd(ws.path),
-                    style: {
-                      ...BUTTON_STYLE,
-                      padding: '1px 6px',
-                      fontSize: 11,
-                      border: `1px solid ${cwd === ws.path ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                      color: cwd === ws.path ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                    },
-                  },
-                  ws.label,
-                ),
-              ),
-            )
-          : null,
-        h(
-          'label',
-          { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
-          '识别关键词（可选，逗号分隔）：你在对话里说到这些词，那句话会被自动收进这条方向',
-        ),
-        h('input', {
-          value: tags,
-          onChange: (event) => setTags(event.target.value),
-          placeholder: '例如：ui，页面，样式，对齐，九律',
-          style: {
-            padding: '6px 8px',
-            borderRadius: 6,
-            border: '1px solid var(--dsw-alias-border-l2)',
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-            fontFamily: 'inherit',
-            fontSize: 12,
-          },
-        }),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
-          h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '频率'),
-          ...['daily', 'weekly', 'interval'].map((key) =>
-            h(
-              'button',
-              {
-                key,
-                type: 'button',
-                onClick: () => setType(key),
-                style: {
-                  ...BUTTON_STYLE,
-                  border: `1px solid ${type === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                  color: type === key ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              key === 'daily' ? '每天' : key === 'weekly' ? '每周' : '每隔',
-            ),
-          ),
-        ),
-        type === 'interval'
-          ? h(
-              'div',
-              { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
-              h('input', {
-                type: 'number',
-                min: 30,
-                max: 1440,
-                value: intervalMin,
-                onChange: (event) => setIntervalMin(Number(event.target.value) || 60),
-                style: {
-                  width: 90,
-                  padding: '4px 6px',
-                  borderRadius: 6,
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  background: 'var(--dsw-alias-bg-base)',
-                  color: 'var(--dsw-alias-label-primary)',
-                  fontFamily: 'inherit',
-                  fontSize: 12,
-                },
-              }),
-              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '分钟一次（最少 30）'),
-            )
-          : h(
-              'div',
-              { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
-              h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '几点'),
-              h('input', {
-                type: 'time',
-                value: time,
-                onChange: (event) => setTime(event.target.value || '00:00'),
-                style: {
-                  padding: '4px 6px',
-                  borderRadius: 6,
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  background: 'var(--dsw-alias-bg-base)',
-                  color: 'var(--dsw-alias-label-primary)',
-                  fontFamily: 'inherit',
-                  fontSize: 12,
-                },
-              }),
-              type === 'weekly' ? h('span', { style: { display: 'flex', gap: 4 } }, ...weekdayButtons) : null,
-            ),
-        h(
-          'div',
-          { style: { display: 'flex', gap: 8 } },
-          h('button', { type: 'button', onClick: save, disabled: busy, style: { ...BUTTON_STYLE, fontWeight: 600 } }, busy ? '保存中…' : '保存'),
-          h('button', { type: 'button', onClick: () => setMode(''), style: BUTTON_STYLE }, '取消'),
-        ),
-      );
-
-      const renderCard = (dir) => {
-        const openRuns = runsOf === dir.id;
-        return h(
-          'div',
-          {
-            key: dir.id,
-            style: {
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 8,
-              padding: 12,
-              border: '1px solid var(--dsw-alias-border-l1)',
-              borderRadius: 10,
-              background: dir.enabled ? 'var(--dsw-alias-bg-layer-1)' : 'var(--dsw-alias-bg-layer-2)',
-              opacity: dir.enabled ? 1 : 0.7,
-            },
-          },
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-            h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, dir.id),
-            h('span', { style: { fontSize: 14, fontWeight: 600 } }, dir.title),
-            h(
-              'span',
-              {
-                style: {
-                  fontSize: 11,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  border: '1px solid var(--dsw-alias-border-l2)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              dir.scheduleLabel,
-            ),
-            // 工作空间就贴在卡片顶上：受阻时第一眼要能看出「它到底在哪个目录里跑」。
-            h(
-              'span',
-              {
-                title: dir.cwd || '还没有指定工作空间',
-                style: {
-                  fontSize: 11,
-                  padding: '1px 6px',
-                  borderRadius: 999,
-                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                  border: `1px solid ${dir.cwdOk === false ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-border-l2)'}`,
-                  color: dir.cwdOk === false ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              dir.cwd
-                ? `💻 ${dir.cwd.split(/[\\/]/).filter(Boolean).slice(-2).join('/')}`
-                : '💻 未指定工作空间',
-            ),
-            dir.pending && dir.status !== 'retired'
-              ? h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-brand-primary)' } }, '已排队，等面板发出')
-              : h(
-                  'span',
-                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  dir.status === 'proposed'
-                    ? '候选 · 还没采纳'
-                    : dir.status === 'retired'
-                      ? `已退役${dir.retiredAt ? ` · ${stampText(dir.retiredAt)}` : ''}`
-                      : dir.enabled
-                        ? `下次 ${untilText(dir.nextAt)}`
-                        : '已暂停',
-                ),
-            // 「评」：候选持续 24h 由机器自己退役（f-528），到这里只是让人看见倒计时，不需要点任何东西。
-            dir.retire && dir.retire.candidate
-              ? h(
-                  'span',
-                  {
-                    title: `判据：${(dir.retire.reasons || []).join(' · ')}`,
-                    style: { fontSize: 11, color: 'var(--dsw-alias-state-warn-primary)' },
-                  },
-                  dir.retire.autoRetireAt
-                    ? `可退役 · 闲置 ${dir.retire.idleDays} 天 · 机器 ${Math.max(
-                        0,
-                        Math.ceil((dir.retire.autoRetireAt - Date.now()) / 3600000),
-                      )}h 后自动退役`
-                    : `可退役 · 闲置 ${dir.retire.idleDays} 天`,
-                )
-              : null,
-            dir.lastRunAt
-              ? h(
-                  'span',
-                  { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                  `上次 ${stampText(dir.lastRunAt)} ${dir.lastResult || ''}`,
-                )
-              : null,
-          ),
-          h(
-            'div',
-            {
-              style: {
-                fontSize: 12,
-                lineHeight: 1.5,
-                color: 'var(--dsw-alias-label-primary)',
-                whiteSpace: 'pre-wrap',
-                maxHeight: 90,
-                overflowY: 'auto',
-                padding: '6px 8px',
-                borderRadius: 6,
-                background: 'var(--dsw-alias-bg-base)',
-                border: '1px solid var(--dsw-alias-border-l1)',
-              },
-            },
-            dir.prompt || '（还没有提示词）',
-          ),
-          (dir.tags || []).length
-            ? h(
-                'div',
-                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                `关键词：${(dir.tags || []).join('，')} —— 你在对话里说到它们，那句话会被自动收进这条方向`,
-              )
-            : null,
-          // 人提的具体问题：直接写在这里，收成机机条目由这条方向推 —— 不走对话。
-          dir.status !== 'retired' && askOpen === dir.id
-            ? h(
-                'div',
-                { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                h('textarea', {
-                  value: askText,
-                  onChange: (event) => setAskText(event.target.value),
-                  rows: 3,
-                  placeholder: '具体一点：哪个页面 / 哪个操作 / 什么现象 / 你希望变成什么样',
-                  style: {
-                    padding: '6px 8px',
-                    borderRadius: 6,
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'var(--dsw-alias-bg-base)',
-                    color: 'var(--dsw-alias-label-primary)',
-                    fontFamily: 'inherit',
-                    fontSize: 12,
-                    resize: 'vertical',
-                  },
-                }),
-                h(
-                  'div',
-                  { style: { display: 'flex', gap: 8 } },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      disabled: busy,
-                      onClick: async () => {
-                        if (askText.trim().length < 4) return say('写具体一点：哪个页面 / 什么现象');
-                        setBusy(true);
-                        const data = await postDirection({
-                          action: 'intake',
-                          id: dir.id,
-                          text: askText.trim(),
-                          sessionId: props.sessionId || '',
-                        });
-                        setBusy(false);
-                        if (!data) return say('没提交成功（Host 没重载？）');
-                        if (data.error) return say(data.error);
-                        setAskText('');
-                        setAskOpen('');
-                        say(`已收进机机页 ${data.itemId}，归「${dir.title}」推进；进度看「机机」页置顶那条`);
-                        refresh();
-                      },
-                      style: { ...BUTTON_STYLE, fontWeight: 600 },
-                    },
-                    '收进机机',
-                  ),
-                  h('button', { type: 'button', onClick: () => setAskOpen(''), style: BUTTON_STYLE }, '取消'),
-                ),
-              )
-            : dir.status === 'retired'
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      setAskOpen(dir.id);
-                      setAskText('');
-                    },
-                    style: { ...BUTTON_STYLE, alignSelf: 'flex-start' },
-                  },
-                  '🙋 我有个具体问题（收进这条方向，不用在对话里追）',
-                ),
-          h(
-            'div',
-            { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
-            // 查阅：只留这两个。其余手动按钮不解决任何人类的问题，机器自己会做（望月 2026-11-07）。
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setRunsOf(openRuns ? '' : dir.id),
-                style: BUTTON_STYLE,
-              },
-              `运行记录 ${(dir.runs || []).length}`,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                disabled: !dir.hostSessionId,
-                onClick: () => setTraceOf(traceOf === dir.id ? '' : dir.id),
-                style: BUTTON_STYLE,
-                title: dir.hostSessionId ? `会话 ${dir.hostSessionId}` : '还没跑过，没有会话',
-              },
-              traceOf === dir.id ? '收起全貌' : '看它跑过什么',
-            ),
-            // 管理口：到点自己跑、闲置自动退役、工作空间不好自己报 —— 这些机器自己会做。
-            // 「编辑 / 启停 / 退役 / 删除」只留作人类的否决权，默认收起，不进日常路径。
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: () => setAdminOf(adminOf === dir.id ? '' : dir.id),
-                style: { ...BUTTON_STYLE, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
-                title: '管理（平时不用点）：编辑 / 启停 / 退役 / 删除',
-              },
-              adminOf === dir.id ? '收起管理' : '⚙',
-            ),
-          ),
-          adminOf === dir.id
-            ? h(
-                'div',
-                { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' } },
-                h('button', { type: 'button', onClick: () => startEdit(dir), style: BUTTON_STYLE }, '编辑'),
-                dir.status === 'retired'
-                  ? h(
-                      'button',
-                      {
-                        type: 'button',
-                        disabled: busy,
-                        onClick: () => act({ action: 'restore', id: dir.id }, '已恢复'),
-                        style: { ...BUTTON_STYLE, fontWeight: 600 },
-                      },
-                      '↩ 恢复',
-                    )
-                  : h(
-                      'button',
-                      {
-                        type: 'button',
-                        onClick: () =>
-                          dir.status === 'proposed'
-                            ? act({ action: 'accept', id: dir.id }, '已采纳')
-                            : act({ action: 'toggle', id: dir.id, enabled: !dir.enabled }, dir.enabled ? '已暂停' : '已启用'),
-                        style: BUTTON_STYLE,
-                      },
-                      dir.status === 'proposed' ? '✔ 采纳' : dir.enabled ? '⏸ 暂停' : '▶ 启用',
-                    ),
-                dir.status === 'proposed' || dir.status === 'retired'
-                  ? null
-                  : h(
-                      'button',
-                      {
-                        type: 'button',
-                        disabled: busy,
-                        onClick: () => {
-                          if (!window.confirm(`退役「${dir.title}」？之后不再派活，历史与条目保留，可随时恢复。`)) return;
-                          act({ action: 'retire', id: dir.id }, '已退役');
-                        },
-                        style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
-                      },
-                      '⏹ 退役',
-                    ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => {
-                      if (!window.confirm(`删除大方向「${dir.title}」？留档的提示词也会一起删掉。`)) return;
-                      act({ action: 'delete', id: dir.id }, '已删除');
-                    },
-                    style: { ...BUTTON_STYLE, color: 'var(--dsw-alias-state-warn-primary)' },
-                  },
-                  '删除',
-                ),
-              )
-            : null,
-          openRuns && (dir.runs || []).length
-            ? h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 3,
-                    fontSize: 11,
-                    color: 'var(--dsw-alias-label-secondary)',
-                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                  },
-                },
-                ...(dir.runs || []).map((run, index) =>
-                  h(
-                    'div',
-                    { key: `${run.at}-${index}` },
-                    `${stampText(run.at)} · ${run.kind || ''}${run.result ? `:${run.result}` : ''}${run.note ? ` · ${run.note}` : ''}`,
-                  ),
-                ),
-              )
-            : null,
-          traceOf === dir.id
-            ? h(TraceBlock, { sessionId: dir.hostSessionId, limit: 80 })
-            : null,
-        );
-      };
-      const cards = liveDirections.map(renderCard);
-      const retiredCards = retiredDirections.map(renderCard);
-
-      return h(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: 12 } },
-        h(
-          'div',
-          {
-            style: {
-              padding: '10px 12px',
-              borderRadius: 10,
-              border: '1px solid var(--dsw-alias-border-l1)',
-              background: 'var(--dsw-alias-bg-layer-2)',
-              fontSize: 12,
-              lineHeight: 1.6,
-              color: 'var(--dsw-alias-label-secondary)',
-            },
-          },
-          h('div', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 600, marginBottom: 4 } }, '大方向 = 一句话目标 + 一个运作时间 + 一个工作空间'),
-          '到点焦点台会把这段提示词发进会话，由 agent 自己去找活干：先调查（项目文档与代码、DSH 记忆、网络），再列出计划、把活派到「机机」页。那些活机器自己一轮轮推进，不需要你介入 —— 它们不会出现在「焦点」页，也不会进你早上的建议清单。',
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '工作空间是必填的：机器会话在那个目录里跑命令（npm / git / build）。要选属主是你自己的目录（例如 …\\supertrend_array\\array 或它下面的某个仓库）—— 选到上级的阵列根，文件能改但 shell 起不来，机器就只能读不能跑。',
-          ),
-          schedOff
-            ? h(
-                'div',
-                { style: { marginTop: 6, color: 'var(--dsw-alias-state-warn-primary)' } },
-                '注意：调度总开关现在是「暂停」，大方向也不会触发。要它跑就去「调度」页打开。',
-              )
-            : null,
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '执行需要焦点台面板开着（任务由页面消费）；浏览器关着时它会一直排队，不会静默丢掉。',
-          ),
-          h(
-            'div',
-            { style: { marginTop: 6 } },
-            '几条撞在同一时间也没关系：一次只放一条，两条之间至少隔 10 分钟（都设 0 点就是 0:00 / 0:10 / 0:20…），排队顺序按原定时间。',
-          ),
-        ),
-        (() => {
-          const proposed = list.filter((dir) => dir.status === 'proposed');
-          if (!proposed.length) return null;
-          return h(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                padding: '10px 12px',
-                borderRadius: 10,
-                border: '1px dashed var(--dsw-alias-border-l2)',
-                background: 'var(--dsw-alias-bg-layer-1)',
-              },
-            },
-            [
-              h(
-                'div',
-                { style: { fontSize: 12, fontWeight: 600, color: 'var(--dsw-alias-label-primary)' } },
-                `AI 从你最近的提示词里归纳出的候选方向（${proposed.length}）`,
-              ),
-              h(
-                'div',
-                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                '它们还没启用、不会派活。采纳后由宿主「自动化任务」按节奏唤醒；不认同就直接忽略。',
-              ),
-              ...proposed.map((dir) =>
-                h(
-                  'div',
-                  {
-                    key: dir.id,
-                    style: {
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                      padding: '8px 10px',
-                      borderRadius: 8,
-                      background: 'var(--dsw-alias-bg-base)',
-                    },
-                  },
-                  [
-                    h(
-                      'div',
-                      { style: { fontSize: 12, fontWeight: 600 } },
-                      `${dir.id}　${dir.title}　· 置信度 ${Math.round(Number(dir.confidence || 0) * 100)}%`,
-                    ),
-                    h(
-                      'div',
-                      { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                      String(dir.prompt || '').slice(0, 200),
-                    ),
-                    Array.isArray(dir.evidence) && dir.evidence.length
-                      ? h(
-                          'div',
-                          { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                          `依据：${dir.evidence.slice(0, 3).join(' / ')}`,
-                        )
-                      : null,
-                    h('div', { style: { display: 'flex', gap: 8, marginTop: 2 } }, [
-                      h(
-                        'button',
-                        {
-                          key: 'accept',
-                          type: 'button',
-                          disabled: busy,
-                          onClick: () => act({ action: 'accept', id: dir.id }, `已采纳 ${dir.id}`),
-                          style: { ...BUTTON_STYLE, fontWeight: 600 },
-                        },
-                        '采纳',
-                      ),
-                      h(
-                        'button',
-                        {
-                          key: 'remove',
-                          type: 'button',
-                          disabled: busy,
-                          onClick: () => act({ action: 'remove', id: dir.id }, `已忽略 ${dir.id}`),
-                          style: BUTTON_STYLE,
-                        },
-                        '忽略',
-                      ),
-                    ]),
-                  ],
-                ),
-              ),
-            ],
-          );
-        })(),
-        mode === '' ? h('button', { type: 'button', onClick: startNew, style: { ...BUTTON_STYLE, alignSelf: 'flex-start', fontWeight: 600 } }, '＋ 新增大方向') : form,
-        h(DirBriefCard, { brief: board && board.dirBrief }),
-        list.length
-          ? h(
-              'div',
-              { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
-              ...cards,
-              retiredDirections.length
-                ? h(
-                    'div',
-                    { style: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 } },
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        onClick: () => setShowRetired((prev) => !prev),
-                        style: {
-                          ...BUTTON_STYLE,
-                          alignSelf: 'flex-start',
-                          color: 'var(--dsw-alias-label-secondary)',
-                        },
-                      },
-                      showRetired ? `收起已退役（${retiredDirections.length}）` : `已退役 ${retiredDirections.length} 条（点开查看 / 恢复）`,
-                    ),
-                    showRetired
-                      ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } }, ...retiredCards)
-                      : null,
-                  )
-                : null,
-            )
-          : h('div', { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } }, '还没有大方向。点上面那个按钮留档一条，例如「ui持续升级」，默认每 60 分钟（可改；机器车道要一天醒 24 次，不是醒一次）。'),
-      );
-    }
 
     function FocusPanel(props) {
       const [board, setBoard, refresh] = useBoard();
@@ -7663,7 +4926,6 @@ function TraceBlock(props) {
         };
       }, []);
       const timerRef = React.useRef(null);
-      const loop = useLoop();
 
       const say = (text) => {
         setNotice(text);
@@ -7782,9 +5044,7 @@ function TraceBlock(props) {
 
       const latest = (() => {
         const human = board && Array.isArray(board.open) ? board.open : [];
-        const machine = board && Array.isArray(board.machine) ? board.machine : [];
-        const seen = new Set(human.map((row) => row.id));
-        return [...human, ...machine.filter((row) => !seen.has(row.id))];
+        return human;
       })();
       // 活跃自动收缩：展开着的那条一旦「正在跑」，立刻收回去，版面让给还能动的事。
       // 只收展开的那一条，不动别的；跑完仍可手动展开（不代表锁死）。
@@ -7832,10 +5092,6 @@ function TraceBlock(props) {
         }
       }
       const items = ordered.map((row) => row.item);
-      // f-52：面板不再自带第二条执行器 —— 与条带共用同一个（模块级 busy + 过滤 executor==='host'
-      // + stale 出队）。否则两处各拿 cfg.jobs[0]：会双发同一条提示词，还会把宿主的 auto 任务
-      // 误报 dropped，把机机条目一路判死（2026-11-06 抽查确认第二条还在）。
-      useJobRunner(props, items, setBoard, say);
       const depthOf = (id) => {
         const row = ordered.find((entry) => entry.item.id === id);
         return row ? row.depth : 0;
@@ -7952,43 +5208,6 @@ function TraceBlock(props) {
        * 收尾条目不是「重开」，而是「重新判断」：把当初的初衷/过程/结论发给它，
        * 让它对当下的代码与文档重新判一遍，产出新条目——或者明确说不需要。
        */
-      /**
-       * 调度器客户端：只做执行与回报。
-       * 「该跑什么、多久跑一次、跑几次」全部由宿主（/focus-board/sched）决定，
-       * 客户端不自己判断要不要触发 —— 这样既不会自激循环，也能一眼看清队列。
-       */
-      const [sched, setSched] = React.useState(null);
-
-      const loadSched = async () => {
-        try {
-          const response = await fetch(`${API}sched`);
-          if (!response.ok) return;
-          const data = await response.json();
-          if (data && data.cfg) setSched(data.cfg);
-        } catch {
-          /* 读不到就跳过这一轮 */
-        }
-      };
-      React.useEffect(() => { loadSched(); }, []);
-
-      const toggleSched = async (enabled) => {
-        try {
-          const response = await fetch(`${API}sched`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ enabled }),
-          });
-          if (response.ok) {
-            const data = await response.json();
-            if (data && data.cfg) setSched(data.cfg);
-          }
-          say(enabled ? '调度器已开启（宿主决定节奏，客户端只执行）' : '调度器已暂停：重新判断与自动发送都停');
-        } catch {
-          say('改调度器开关失败');
-        }
-      };
-
-
       const rejudge = (entry) =>
         runOp(entry, '重新判断', async () => {
           if (!sessionOf(entry)) {
@@ -8019,24 +5238,8 @@ function TraceBlock(props) {
             setBusy(sid, entry.id);
             waitSessionIdle(props, sid, 30 * 60 * 1000)
               .catch(() => {})
-              .then(async () => {
-                // 触一发而动全身：判断完之后如果这条又能推进了，就顺手把「发送到对话」也点掉。
-                if (!cascadeRef.current) return;
-                try {
-                  const response = await fetch(`${API}board`);
-                  if (!response.ok) return;
-                  const fresh = await response.json();
-                  const item = (fresh.open || []).find((row) => row.id === entry.id);
-                  if (!item || !(item.loop && item.loop.ok)) return;
-                  const target = sessionOf(item);
-                  if (!target || target === props.sessionId) return;
-                  diag({ event: 'rejudge-cascade', id: item.id });
-                  say(`「${item.id}」判断完又能推进了，已顺手发出去`);
-                  startLoopFor(props, item, say);
-                } catch {
-                  /* 级联失败不影响主流程 */
-                }
-              })
+              // f-991：自动级联（判断完顺手再发一轮）随连发一起下线 —— 要接着做由人再点一次。
+              .then(() => {})
               .finally(() => {
                 clearBusy(sid, entry.id);
                 setJudging(entry.id, false);
@@ -8202,7 +5405,7 @@ function TraceBlock(props) {
         const cardBusy = Boolean(op);
         const busyLabel = op ? op.label : '';
         // 推进中的卡：整张变灰、自动折叠、不许展开（望月 2026-11-05 明确要求）。
-        const pulling = pullingReasons(item, loop);
+        const pulling = pullingReasons(item);
         const pullingLock = pulling.length > 0;
         const pullHint = pullingLock ? pullingHint(pulling) : '';
         const locked = cardBusy || pullingLock;
@@ -8215,13 +5418,11 @@ function TraceBlock(props) {
         const sessionHolder = busyOf(sessionOf(item));
         const judgeBlock = locked
           ? lockWhy
-          : loop.on
-            ? `连发进行中（${loop.itemId || '某条'}）：先按掉顶上的「■ 停止连发」，再单独重新判断`
-            : judgeState
-              ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁（结果会写回账本）'
-              : sessionHolder
-                ? `这个对话正在跑「${sessionHolder.itemId}」，等它这一轮跑完再判断（避免两条提示叠在一起）`
-                : '';
+          : judgeState
+            ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁（结果会写回账本）'
+            : sessionHolder
+              ? `这个对话正在跑「${sessionHolder.itemId}」，等它这一轮跑完再判断（避免两条提示叠在一起）`
+              : '';
         return h(
           'div',
           {
@@ -8368,11 +5569,9 @@ function TraceBlock(props) {
                   },
                   cardBusy
                     ? `⏳ ${busyLabel}中`
-                    : loop && loop.on && loop.pin === item.id
-                      ? '▶ 自动推进中'
-                      : judgingOf(item.id)
-                        ? '⟳ 判断中'
-                        : '◌ 刚有动静',
+                    : judgingOf(item.id)
+                      ? '⟳ 判断中'
+                      : '◌ 刚有动静',
                 )
               : null,
             // 推进中的微动态图标：这卡自己在动，不是卡住了；同时把展开箭头换掉。
@@ -8720,22 +5919,6 @@ function TraceBlock(props) {
                 item.lastNote,
               )
             : null,
-          // 「持续推进」会不会挑到它：不满足条件的写明卡在哪。
-          h(
-            'div',
-            {
-              style: {
-                fontSize: 12,
-                color:
-                  item.loop && item.loop.ok
-                    ? 'var(--dsw-alias-brand-primary)'
-                    : 'var(--dsw-alias-label-secondary)',
-              },
-            },
-            item.loop && item.loop.ok
-              ? `⚙ 可自动推进${item.rounds ? `（已连发 ${item.rounds} 轮）` : ''}`
-              : `⚙ 不自动推进：${(item.loop && item.loop.why) || '未知'}`,
-          ),
           /** 缺授权：直接把「授权台」那一行搬进卡片（四档 + 限时 + 备注），点一下立即生效。 */
           (() => {
             const cats = Array.isArray(item.grantCategories) ? item.grantCategories : [];
@@ -8780,14 +5963,6 @@ function TraceBlock(props) {
             onToggleEdit: () => toggleEdit(item),
             onReset: () => resetDraft(item),
             onSend: () => runOp(item, '发送', () => send(item)),
-            loop: {
-              on: loop.on && loop.pin === item.id,
-              round: loop.round,
-              ok: Boolean(item.loop && item.loop.ok),
-              why: (item.loop && item.loop.why) || '',
-              start: () => runOp(item, '连发', () => startLoopFor(props, item, say)),
-              stop: () => LOOP.stop('你点了停止'),
-            },
           }),
           h(
             'div',
@@ -8852,13 +6027,12 @@ function TraceBlock(props) {
                   'Gitee',
                 )
               : null,
-            // 人提的方向内问题：标清「已被哪条方向收录、机器在推、你仍可直接插手」。
+            // 人自己提出的问题：标一下出处，方便和机器派出来的活区分。
             item.origin === 'human'
               ? h(
                   'span',
                   {
-                    title:
-                      '这是你自己提的具体问题（在大方向卡片里填的，或被焦点台从对话里收进来的）。机器会优先推它，但你随时可以直接改、直接叫停、直接自己接手 —— 这类条目不套机机那条「不许向人要东西」的规矩。',
+                    title: '这是你在对话里提出的需求（原话收在账本里，随时可以改、可以自己接手）。',
                     style: {
                       padding: '1px 7px',
                       borderRadius: 999,
@@ -8867,7 +6041,7 @@ function TraceBlock(props) {
                       fontSize: 11,
                     },
                   },
-                  `🙋 你提的 · 已被 ${item.directionId || '大方向'} 收录 · 机机在推，你可插手`,
+                  '🙋 你提的',
                 )
               : null,
             // 超级焦点开关已上移到标题行（f-502）：活跃/锁住的卡也要能设，body 里不再重复放一个。
@@ -9183,45 +6357,6 @@ function TraceBlock(props) {
               `★ 超级焦点 ${sf.id} · ${sf.by === 'human' ? '人工指定' : '机器自选'}`,
             );
           })(),
-          (() => {
-            const eligible = latest.filter((item) => item.loop && item.loop.ok).length;
-            return h(
-              'span',
-              {
-                title: loop.on
-                  ? `正在连发：${loop.itemId || '挑条目中'}`
-                  : '每一轮：发一条→等它跑完→按账本重算下一轮；不可推进的条目会跳过并说明原因',
-                style: {
-                  padding: '1px 8px',
-                  borderRadius: 999,
-                  border: `1px solid ${eligible > 0 ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
-                  color: eligible > 0 ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                },
-              },
-              `可自动推进 ${eligible} 条`,
-            );
-          })(),
-          loop.on
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => LOOP.stop('你点了停止'),
-                  style: {
-                    padding: '3px 12px',
-                    borderRadius: 6,
-                    border: '1px solid var(--dsw-alias-state-warn-primary)',
-                    background: 'var(--dsw-alias-bg-layer-2)',
-                    color: 'var(--dsw-alias-state-warn-primary)',
-                    fontFamily: 'inherit',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  },
-                },
-                `■ 停止连发（${loop.itemId} · 第 ${loop.round} 轮）`,
-              )
-            : null,
           h(
             'button',
             {
@@ -9246,32 +6381,18 @@ function TraceBlock(props) {
         h(
           'div',
           { style: { display: 'flex', gap: 6, borderBottom: '1px solid var(--dsw-alias-border-l1)', paddingBottom: 8 } },
-          ...['items', 'directions', 'lessons', 'tools', 'pending', 'deploy', 'gitee', 'sched', 'grants', 'secrets', 'habits', 'outline'].map((key) => {
+          ...[
+            ['items', `焦点 ${latest.length}`],
+            ['lessons', `经验 ${(board && Array.isArray(board.lessons) ? board.lessons.filter((lesson) => lesson.status === 'active').length : 0)}`],
+            ['pending', `待定 ${(board && Array.isArray(board.pending) ? board.pending.length : 0)}`],
+            ['grants', '授权'],
+            ['outline', '大纲'],
+            ['habits', '习惯'],
+            ['gitee', 'Gitee'],
+            ['deploy', '部署'],
+            ['secrets', '凭据'],
+          ].map(([key, label]) => {
             const active = view === key;
-            const label =
-              key === 'items'
-                ? `焦点 ${latest.length}`
-                : key === 'tools'
-                  ? `工具 ${(board && Array.isArray(board.tools) ? board.tools.filter((entry) => entry.status === 'active').length : 0)}`
-                : key === 'lessons'
-                  ? `经验 ${(board && Array.isArray(board.lessons) ? board.lessons.filter((lesson) => lesson.status === 'active').length : 0)}`
-                : key === 'directions'
-                  ? `大方向 ${(board && Array.isArray(board.directions) ? board.directions.length : 0)}`
-                : key === 'pending'
-                  ? `待定 ${(board && Array.isArray(board.pending) ? board.pending.length : 0)}`
-                : key === 'deploy'
-                  ? '部署'
-                : key === 'gitee'
-                  ? 'Gitee'
-                  : key === 'sched'
-                    ? '调度'
-                    : key === 'grants'
-                      ? '授权'
-                    : key === 'secrets'
-                      ? '凭据'
-                      : key === 'habits'
-                        ? '习惯'
-                        : '大纲';
             return h(
               'button',
               {
@@ -9294,7 +6415,7 @@ function TraceBlock(props) {
             );
           }),
         ),
-        view === 'grants' || view === 'lessons' || view === 'tools' || view === 'directions' || view === 'pending' || view === 'deploy' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets' || view === 'sched'
+        view === 'grants' || view === 'lessons' || view === 'pending' || view === 'deploy' || view === 'habits' || view === 'outline' || view === 'gitee' || view === 'secrets'
           ? h(
               'div',
               {
@@ -9310,14 +6431,8 @@ function TraceBlock(props) {
                   background: 'var(--dsw-alias-bg-layer-1)',
                 },
               },
-              view === 'sched'
-                ? h(SchedPanel)
-                : view === 'lessons'
+              view === 'lessons'
                   ? h(LessonsPanel, { board: board, say: say, refresh: refresh })
-                : view === 'tools'
-                  ? h(ToolboxPanel, { board: board, say: say, refresh: refresh })
-                : view === 'directions'
-                  ? h(DirectionsPanel, { board: board, say: say, refresh: refresh, sessionId: props.sessionId })
                 : view === 'pending'
                   ? h(PendingPanel, { board: board })
                 : view === 'deploy'
@@ -9346,69 +6461,6 @@ function TraceBlock(props) {
         notice !== ''
           ? h('div', { style: { color: 'var(--dsw-alias-brand-primary)' } }, notice)
           : null,
-        loop.log.length > 0
-          ? h(
-              'div',
-              {
-                style: {
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 2,
-                  padding: '8px 10px',
-                  border: '1px dashed var(--dsw-alias-border-l1)',
-                  borderRadius: 8,
-                  color: 'var(--dsw-alias-label-secondary)',
-                  fontSize: 12,
-                },
-              },
-              h(
-                'div',
-                { style: { fontWeight: 600, color: loop.on ? 'var(--dsw-alias-brand-primary)' : undefined } },
-                loop.on
-                  ? `连发中 · 第 ${loop.round + 1} 轮 · ${
-                      loop.phase === 'waiting' ? `等 ${loop.itemId} 跑完` : '发送中'
-                    }`
-                  : `连发已停 · 完成 ${loop.round} 轮`,
-              ),
-              ...loop.log.slice(-4).map((line, index) => h('div', { key: `loop-log-${index}` }, line)),
-            )
-          : null,
-        // 连发终点：做完 / 卡在人身上——两种收场都要说清「谁在等、怎么解」。
-        (() => {
-          const state = board && board.loop && board.loop.state;
-          if (!state || state.on || !state.at || !state.stopKind) return null;
-          const kind = STOP_KIND[state.stopKind] || state.stopKind || '结束';
-          const map = blockersOf(board);
-          return h(
-            'div',
-            {
-              style: {
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4,
-                padding: '10px 12px',
-                border: `1px solid ${
-                  state.stopKind === 'all_done'
-                    ? 'var(--dsw-alias-state-success-primary)'
-                    : 'var(--dsw-alias-state-warn-primary)'
-                }`,
-                borderRadius: 8,
-                background: 'var(--dsw-alias-bg-layer-1)',
-              },
-            },
-            h(
-              'div',
-              { style: { fontWeight: 600 } },
-              `连发终点：${kind}（第 ${state.round} 轮 · ${agoText(state.at)}）`,
-            ),
-            state.stopWhy ? h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, state.stopWhy) : null,
-            h(
-              'div',
-              { style: { color: 'var(--dsw-alias-label-secondary)' } },
-              `下一步该谁：${blockerSentence(map) || '没有卡点，可以再点一次继续'}`,
-            ),
-          );
-        })(),
         h(
           'div',
           { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
@@ -9509,26 +6561,6 @@ function TraceBlock(props) {
                       : listMode === 'closed'
                         ? '收尾不等于删除：这里能翻到结论、时间与产物数'
                         : '只列「链上还有没收尾的」整条链；人发起的链全收尾了也一直留着，只有你能隐藏',
-                  ),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      onClick: () => toggleSched(!(sched && sched.enabled)),
-                      title: '宿主调度器：按间隔盘查对话变动 → 重新判断 → 能推进就发送；每条有最小间隔与每小时上限',
-                      style: {
-                        ...BUTTON_STYLE,
-                        marginLeft: 'auto',
-                        fontSize: 11,
-                        border: `1px solid ${sched && sched.enabled ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
-                        color: sched && sched.enabled ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-label-secondary)',
-                      },
-                    },
-                    `调度器：${sched && sched.enabled ? '开' : '暂停'} · 在途 ${(sched && Array.isArray(sched.jobs) && sched.jobs.length) || 0}${
-                      sched && sched.enabled === false && !(Array.isArray(sched.jobs) && sched.jobs.length)
-                        ? ' · 可重启/关机'
-                        : ''
-                    } · 每 ${(sched && sched.tickSec) || 60}s`,
                   ),
                 ),
         listMode === 'chain'
@@ -9757,9 +6789,7 @@ function TraceBlock(props) {
                                 ? `「${closedOp.label}」正在执行，等它返回`
                                 : closedJudge
                                   ? '已经发出去了，正在后台判断；这条会话跑完之前按钮不会解锁'
-                                  : loop.on
-                                    ? '连发进行中：先按掉顶上的「■ 停止连发」，再单独重新判断'
-                                    : '';
+                                  : '';
                               return h(
                                 'button',
                                 {

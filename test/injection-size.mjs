@@ -42,18 +42,14 @@ const ok = (cond, name) => {
   }
 };
 
-// f-263 第 6 步：核心 14 条每步发，其余 17 条按编号列出（brief 取全文）。
-// 判据：核心编号固定、按需编号固定、两者合起来 31 条不重不漏。
+// f-991：每步只发 10 条核心（不再有「按需编号」那一半，全文用 brief 取）。
+// 判据：核心 10 条编号固定、不重复；全文比注入段长得多。
 const numbered = __rules.split('\n').filter((line) => /^\d+\.\s/.test(line));
 const core = numbered.map((line) => Number(String(line).match(/^(\d+)\./)[1]));
-const EXPECT_CORE = [1, 2, 3, 4, 7, 9, 11, 12, 14, 16, 17, 24, 26, 30];
-const EXPECT_ONDEMAND = [5, 6, 8, 10, 13, 15, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29, 31];
+const EXPECT_CORE = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
 ok(JSON.stringify(core) === JSON.stringify(EXPECT_CORE), `核心 ${EXPECT_CORE.length} 条且编号固定（实际 ${core.join(',')}）`);
-const ondemandMatch = __rules.match(/按需（编号：([\d ]+)）/);
-const ondemand = ondemandMatch ? ondemandMatch[1].trim().split(/\s+/).map(Number) : [];
-ok(JSON.stringify(ondemand) === JSON.stringify(EXPECT_ONDEMAND), `按需编号固定（实际 ${ondemand.join(',') || '无'}）`);
-const allNumbers = [...core, ...ondemand];
-ok(allNumbers.length === 31 && new Set(allNumbers).size === 31, `核心 + 按需 = 31 条不重不漏（实际 ${allNumbers.length}/${new Set(allNumbers).size}）`);
+ok(core.length === new Set(core).size && core.length >= 10, `核心 ${core.length} 条且不重复（实际 ${core.join(',')}）`);
+ok(core.length === new Set(core).size && core.length >= 10, );
 ok(__rules.length < 1000, `规则段压缩到 1000 字以内（实际 ${__rules.length}）`);
 ok(__rulesFull.length > __rules.length * 2, `全文仍在（${__rulesFull.length} 字），只是不进每步注入`);
 ok(__brief({ topic: 'rules' }).text === __rulesFull.split('望月').join('用户'), 'focus brief topic=rules 取到全文');
