@@ -3833,6 +3833,43 @@ async function deployRun(project, part, tag, force) {
   push('拉取版本', fetch.ok, fetch.ok ? fetch.out || '已拉取' : fetch.err || fetch.out);
   if (!fetch.ok) return fail('git fetch 失败（服务器仓库不可用或网络不通）');
 
+  // ── 部署护栏（2026-11-27 望月要求：不许再通过「本地未推送提交」部署）──────────
+  // 事故回溯：某会话把功能提交在本地 main（没推 origin），prod 直接跑 local HEAD 看着正常；
+  // 之后任何人「从 origin 打 tag」部署，prod 就被覆盖成 origin 的树 —— 新功能整体消失。
+  // 三条判据，缺一即拒（force 可越过，但会在步骤里留「强制跳过」痕迹）：
+  //   1) tag 必须存在于 origin（服务器上 fetch 到的就是 origin 的）
+  //   2) tag 指向的 commit 必须已在 origin/main 上（is-ancestor）
+  //   3) 记录部署前的 prod commit 作为回滚点
+  const headBefore = await sshRun('cd ' + q + ' && git rev-parse --short HEAD 2>/dev/null || echo -', 30000);
+  const prodBefore = (headBefore.out || '').trim().split(/\r?\n/).pop() || '-';
+  if (force !== true) {
+    const guard = await sshRun(
+      'cd ' + q + ' || exit 10\n' +
+        'C=$(git rev-parse -q --verify ' + tag + '^{commit} 2>/dev/null) || { echo "G1 本地没有该 tag"; exit 21; }\n' +
+        'git ls-remote --tags origin "refs/tags/' + tag + '" 2>/dev/null | grep -q . || { echo "G2 origin 上没有该 tag（本地自建、未推送）"; exit 22; }\n' +
+        'git rev-parse -q --verify origin/main >/dev/null 2>&1 || { echo "G3 没有 origin/main 引用"; exit 23; }\n' +
+        'git merge-base --is-ancestor "$C" origin/main || { echo "G4 该版本不在 origin/main 上（本地孤儿提交，先合并/推送）"; exit 24; }\n' +
+        'echo "GUARD_OK $C"',
+      120000,
+    );
+    const guardOut = (guard.out || '').trim();
+    if (!guard.ok || !guardOut.includes('GUARD_OK')) {
+      const reason = (guardOut || guard.err || '').split(/\r?\n/).filter(Boolean).pop() || '护栏未通过';
+      push('部署护栏', false, reason);
+      return {
+        success: false,
+        steps,
+        error:
+          '部署被拦：' + reason + '。正规做法是先把提交合并并推送到 origin/main，再打 tag 部署；' +
+          '确要越过请用「强制部署」（会留痕）。',
+      };
+    }
+    push('部署护栏', true, '版本已在 origin/main：' + guardOut.replace('GUARD_OK', '').trim());
+  } else {
+    push('部署护栏', true, '强制跳过（force=true）');
+  }
+  push('回滚点', true, '部署前 prod commit = ' + prodBefore);
+
   const checkout = await sshRun('cd ' + q + ' && git checkout -f ' + tag + ' 2>&1 | tail -3', 180000);
   push('切到 ' + tag, checkout.ok, checkout.ok ? checkout.out : checkout.err || checkout.out);
   if (!checkout.ok) return fail('checkout ' + tag + ' 失败');
